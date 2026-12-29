@@ -17,7 +17,9 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { FullIssue, IssueExport } from "@/lib/domain";
 import {
   defaultLinearSettings,
+  linearOverrideKey,
   teamDefaultsFor,
+  withLinearOverride,
   type LinearFieldsOverride,
 } from "@/lib/linear-fields";
 import { trackerBody } from "@/lib/report/issue-text";
@@ -62,15 +64,9 @@ export function SendDialog({
   const linearTeamId = target === "linear" && destination ? destination.id : null;
   const metadataQuery = useLinearMetadata(linearTeamId);
 
-  function setOverride(issueId: string, next: LinearFieldsOverride) {
-    setOverrides((old) => {
-      if (Object.keys(next).length === 0) {
-        const copy = { ...old };
-        delete copy[issueId];
-        return copy;
-      }
-      return { ...old, [issueId]: next };
-    });
+  function setOverride(teamId: string, issueId: string, next: LinearFieldsOverride) {
+    const key = linearOverrideKey(teamId, issueId);
+    setOverrides((old) => withLinearOverride(old, key, next));
   }
 
   async function sendAll() {
@@ -79,7 +75,8 @@ export function SendDialog({
     for (const issue of waiting) {
       let text: string;
       try {
-        const override = target === "linear" ? overrides[issue.id] : undefined;
+        const override =
+          target === "linear" ? overrides[linearOverrideKey(destination.id, issue.id)] : undefined;
         const hasFields = override != null && Object.keys(override).length > 0;
         const result = await send({
           data: {
@@ -165,8 +162,8 @@ export function SendDialog({
                       teamId={linearTeamId}
                       metadata={metadataQuery.data.metadata}
                       defaults={teamDefaultsFor(linearSettings, linearTeamId)}
-                      override={overrides[issue.id]}
-                      onChange={(next) => setOverride(issue.id, next)}
+                      override={overrides[linearOverrideKey(linearTeamId, issue.id)]}
+                      onChange={(next) => setOverride(linearTeamId, issue.id, next)}
                       aiEnabled={linearSettings.aiSuggestions}
                     />
                   ) : metadataQuery.isPending ? (

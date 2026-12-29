@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { seal, unseal } from "@/lib/secret-box.server";
 import {
+  clearCachedLinearMetadata,
   createInTracker,
   fetchLinearTeamMetadata,
   getCachedLinearTeamMetadata,
@@ -131,112 +132,229 @@ it("leaves GitHub sends unchanged when Linear fields are supplied", async () => 
   });
 });
 
-const teamPage = (
-  labels: {
-    id: string;
-    name: string;
-    color: string | null;
-    isGroup: boolean;
-    team: { id: string } | null;
-  }[],
-  hasNextPage: boolean,
-  endCursor: string | null,
-) => ({
-  data: {
-    team: {
-      id: "team-1",
-      name: "Mobile",
-      projects: { nodes: [{ id: "p1", name: "Mobile App" }] },
-      members: {
-        nodes: [
-          { id: "m1", name: "Jan", displayName: "jan" },
-          { id: "m2", name: "", displayName: "Sam" },
-          { id: "m3", name: null, displayName: null },
-        ],
-      },
-      states: { nodes: [{ id: "s1", name: "Triage", type: "triage" }] },
-    },
-    issueLabels: {
-      nodes: labels,
-      pageInfo: { hasNextPage, endCursor },
-    },
-  },
+interface TestPage<T> {
+  nodes: T[];
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+}
+
+const endPage = <T>(nodes: T[]): TestPage<T> => ({
+  nodes,
+  pageInfo: { hasNextPage: false, endCursor: null },
 });
 
-it("fetches Linear team metadata, paginating labels and keeping workspace and team labels", async () => {
-  const pages: Record<string, unknown> = {
-    first: teamPage(
-      [
-        { id: "l1", name: "Bug", color: "#f00", isGroup: false, team: null },
-        { id: "l2", name: "iOS", color: null, isGroup: false, team: { id: "team-1" } },
-        { id: "l3", name: "Web", color: null, isGroup: false, team: { id: "team-2" } },
-        { id: "g1", name: "Group", color: null, isGroup: true, team: { id: "team-1" } },
-      ],
-      true,
-      "cursor-1",
-    ),
-    second: teamPage(
-      [{ id: "l4", name: "Crash", color: "#0f0", isGroup: false, team: null }],
-      false,
-      null,
-    ),
-  };
+const nextPage = <T>(nodes: T[], endCursor: string): TestPage<T> => ({
+  nodes,
+  pageInfo: { hasNextPage: true, endCursor },
+});
+
+type LabelNode = {
+  id: string;
+  name: string;
+  color: string | null;
+  isGroup: boolean;
+  team: { id: string } | null;
+};
+
+interface MetadataFixture {
+  team?: { id: string; name: string } | null;
+  projects?: Record<string, TestPage<{ id: string; name: string }>>;
+  members?: Record<
+    string,
+    TestPage<{ id: string; name: string | null; displayName: string | null }>
+  >;
+  states?: Record<string, TestPage<{ id: string; name: string; type: string }>>;
+  labels?: Record<string, TestPage<LabelNode>>;
+}
+
+/** Stubs the Linear GraphQL calls by query and cursor; "start" means no cursor yet. */
+function metadataFetch(fixture: MetadataFixture) {
+  const calls: { query: string; after: string | null }[] = [];
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
-    const body = JSON.parse(String(init.body)) as { variables: { after: string | null } };
-    return Response.json(body.variables.after ? pages["second"] : pages["first"]);
+    const body = JSON.parse(String(init.body)) as {
+      query: string;
+      variables: { teamId?: string; after?: string | null };
+    };
+    const after = body.variables.after ?? null;
+    calls.push({ query: body.query, after });
+    const page = <T>(pages: Record<string, TestPage<T>> | undefined) =>
+      pages?.[after ?? "start"] ?? endPage<T>([]);
+    if (body.query.includes("projects(first: 100")) {
+      return Response.json({ data: { team: { projects: page(fixture.projects) } } });
+    }
+    if (body.query.includes("members(first: 100")) {
+      return Response.json({ data: { team: { members: page(fixture.members) } } });
+    }
+    if (body.query.includes("states(first: 100")) {
+      return Response.json({ data: { team: { states: page(fixture.states) } } });
+    }
+    if (body.query.includes("issueLabels(first: 250")) {
+      return Response.json({ data: { issueLabels: page(fixture.labels) } });
+    }
+    return Response.json({
+      data: {
+        team: fixture.team === undefined ? { id: "team-1", name: "Mobile" } : fixture.team,
+      },
+    });
   });
   vi.stubGlobal("fetch", fetch);
+  return { fetch, calls };
+}
+
+function cursorsFor(calls: { query: string; after: string | null }[], needle: string) {
+  return calls.filter((call) => call.query.includes(needle)).map((call) => call.after);
+}
+
+it("fetches Linear team metadata across pages for every list and keeps workspace and team labels", async () => {
+  const { fetch, calls } = metadataFetch({
+    projects: {
+      start: nextPage([{ id: "p1", name: "Mobile App" }], "p-1"),
+      "p-1": endPage([{ id: "p2", name: "Web" }]),
+    },
+    members: {
+      start: nextPage(
+        [
+          { id: "m1", name: "Jan", displayName: "jan" },
+          { id: "m2", name: "", displayName: "Sam" },
+        ],
+        "m-1",
+      ),
+      "m-1": endPage([{ id: "m3", name: null, displayName: null }]),
+    },
+    states: {
+      start: nextPage([{ id: "s1", name: "Triage", type: "triage" }], "s-1"),
+      "s-1": endPage([{ id: "s2", name: "In Progress", type: "started" }]),
+    },
+    labels: {
+      start: nextPage(
+        [
+          { id: "l1", name: "Bug", color: "#f00", isGroup: false, team: null },
+          { id: "l2", name: "iOS", color: null, isGroup: false, team: { id: "team-1" } },
+          { id: "l3", name: "Web", color: null, isGroup: false, team: { id: "team-2" } },
+          { id: "g1", name: "Group", color: null, isGroup: true, team: { id: "team-1" } },
+        ],
+        "l-1",
+      ),
+      "l-1": nextPage(
+        [{ id: "l4", name: "Crash", color: "#0f0", isGroup: false, team: null }],
+        "l-2",
+      ),
+      "l-2": endPage([{ id: "l5", name: "UI", color: "#26b5ce", isGroup: false, team: null }]),
+    },
+  });
 
   const metadata = await fetchLinearTeamMetadata({ target: "linear", key: "k2" }, "team-1");
-  expect(fetch).toHaveBeenCalledTimes(2);
-  const firstBody = JSON.parse(String(fetch.mock.calls[0]![1].body)) as {
-    variables: { teamId: string; after: string | null };
-  };
-  const secondBody = JSON.parse(String(fetch.mock.calls[1]![1].body)) as {
-    variables: { teamId: string; after: string | null };
-  };
-  expect(firstBody.variables).toEqual({ teamId: "team-1", after: null });
-  expect(secondBody.variables).toEqual({ teamId: "team-1", after: "cursor-1" });
   expect(metadata).toEqual({
     teamId: "team-1",
     teamName: "Mobile",
-    projects: [{ id: "p1", name: "Mobile App" }],
+    projects: [
+      { id: "p1", name: "Mobile App" },
+      { id: "p2", name: "Web" },
+    ],
     labels: [
       { id: "l1", name: "Bug", color: "#f00" },
       { id: "l2", name: "iOS" },
       { id: "l4", name: "Crash", color: "#0f0" },
+      { id: "l5", name: "UI", color: "#26b5ce" },
     ],
     members: [
       { id: "m1", name: "Jan" },
       { id: "m2", name: "Sam" },
       { id: "m3", name: "m3" },
     ],
-    states: [{ id: "s1", name: "Triage", type: "triage" }],
+    states: [
+      { id: "s1", name: "Triage", type: "triage" },
+      { id: "s2", name: "In Progress", type: "started" },
+    ],
   });
+  expect(cursorsFor(calls, "projects(first: 100")).toEqual([null, "p-1"]);
+  expect(cursorsFor(calls, "members(first: 100")).toEqual([null, "m-1"]);
+  expect(cursorsFor(calls, "states(first: 100")).toEqual([null, "s-1"]);
+  expect(cursorsFor(calls, "issueLabels(first: 250")).toEqual([null, "l-1", "l-2"]);
+  // One team lookup plus five list pages each for projects, members, states and labels.
+  expect(fetch).toHaveBeenCalledTimes(1 + 2 + 2 + 2 + 3);
+  expect(calls[0]?.query).toContain("team(id: $teamId) { id name }");
+});
+
+it("stops paginating when a cursor repeats instead of looping forever", async () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { fetch, calls } = metadataFetch({
+      projects: {
+        start: nextPage([{ id: "p1", name: "Mobile App" }], "loop"),
+        loop: nextPage([{ id: "p-dup", name: "Duplicate" }], "loop"),
+      },
+      members: {
+        start: nextPage([{ id: "m1", name: "Jan", displayName: "jan" }], "loop"),
+        loop: nextPage([{ id: "m-dup", name: "Duplicate", displayName: null }], "loop"),
+      },
+      states: {
+        start: nextPage([{ id: "s1", name: "Triage", type: "triage" }], "loop"),
+        loop: nextPage([{ id: "s-dup", name: "Duplicate", type: "started" }], "loop"),
+      },
+      labels: {
+        start: nextPage(
+          [{ id: "l1", name: "Bug", color: null, isGroup: false, team: null }],
+          "loop",
+        ),
+        loop: nextPage(
+          [{ id: "l-dup", name: "Duplicate", color: null, isGroup: false, team: null }],
+          "loop",
+        ),
+      },
+    });
+    const metadata = await fetchLinearTeamMetadata({ target: "linear", key: "k2" }, "team-1");
+    expect(metadata.projects).toEqual([{ id: "p1", name: "Mobile App" }]);
+    expect(metadata.members).toEqual([{ id: "m1", name: "Jan" }]);
+    expect(metadata.states).toEqual([{ id: "s1", name: "Triage", type: "triage" }]);
+    expect(metadata.labels).toEqual([{ id: "l1", name: "Bug" }]);
+    expect(fetch).toHaveBeenCalledTimes(1 + 2 * 4);
+    for (const needle of [
+      "projects(first: 100",
+      "members(first: 100",
+      "states(first: 100",
+      "issueLabels(first: 250",
+    ]) {
+      expect(cursorsFor(calls, needle)).toEqual([null, "loop"]);
+    }
+    expect(error).toHaveBeenCalled();
+  } finally {
+    error.mockRestore();
+  }
 });
 
 it("rejects a missing Linear team as an access problem", async () => {
-  answer({
-    data: {
-      team: null,
-      issueLabels: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
-    },
-  });
+  metadataFetch({ team: null });
   await expect(
     fetchLinearTeamMetadata({ target: "linear", key: "k2" }, "missing"),
   ).rejects.toMatchObject({ problem: "access" });
 });
 
-it("caches team metadata briefly per user and team", async () => {
-  const fetch = answer(teamPage([], false, null));
+it("caches team metadata briefly per user and team and clears it per user", async () => {
   const access = { target: "linear" as const, key: "k2" };
+  const current = metadataFetch({});
   const first = await getCachedLinearTeamMetadata("cache-user", access, "team-1");
   const second = await getCachedLinearTeamMetadata("cache-user", access, "team-1");
   expect(second).toBe(first);
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(current.fetch).toHaveBeenCalledTimes(5);
+
+  // A different user has a separate cache entry.
+  const other = metadataFetch({});
   await getCachedLinearTeamMetadata("other-user", access, "team-1");
-  expect(fetch).toHaveBeenCalledTimes(2);
-  resetLinearMetadataCache();
+  expect(other.fetch).toHaveBeenCalledTimes(5);
+
+  // Clearing one user's cache leaves the other user's entry alone.
+  clearCachedLinearMetadata("cache-user");
+  const afterClear = metadataFetch({});
   await getCachedLinearTeamMetadata("cache-user", access, "team-1");
-  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(afterClear.fetch).toHaveBeenCalledTimes(5);
+  const otherAgain = metadataFetch({});
+  await getCachedLinearTeamMetadata("other-user", access, "team-1");
+  expect(otherAgain.fetch).toHaveBeenCalledTimes(0);
+
+  // Resetting all entries forces a fresh fetch.
+  resetLinearMetadataCache();
+  const fresh = metadataFetch({});
+  await getCachedLinearTeamMetadata("cache-user", access, "team-1");
+  expect(fresh.fetch).toHaveBeenCalledTimes(5);
+  expect(fresh.calls[0]?.query).toContain("team(id: $teamId)");
 });

@@ -192,46 +192,109 @@ export async function createInTracker(
 }
 
 const METADATA_TTL_MS = 60_000;
-const metadataCache = new Map<string, { at: number; metadata: LinearTeamMetadata }>();
+/** Safety cap for each Linear connection: 50 pages keeps a looping API from hanging a request. */
+export const MAX_LINEAR_METADATA_PAGES = 50;
+const metadataCache = new Map<
+  string,
+  { userId: string; at: number; metadata: LinearTeamMetadata }
+>();
 
-/** Forgets all cached Linear team metadata (tests, disconnect). */
+const metadataCacheKey = (userId: string, teamId: string) => JSON.stringify([userId, teamId]);
+
+/** Forgets all cached Linear team metadata (tests). */
 export function resetLinearMetadataCache(): void {
   metadataCache.clear();
 }
 
-interface LinearTeamPage {
-  team: {
-    id: string;
-    name: string;
-    projects: { nodes: { id: string; name: string }[] };
-    members: { nodes: { id: string; name: string | null; displayName: string | null }[] };
-    states: { nodes: { id: string; name: string; type: string }[] };
-  } | null;
-  issueLabels: {
-    nodes: {
-      id: string;
-      name: string;
-      color: string | null;
-      isGroup: boolean;
-      team: { id: string } | null;
-    }[];
-    pageInfo: { hasNextPage: boolean; endCursor: string | null };
-  };
+/** Forgets one user's cached metadata (connect, replace key, disconnect, settings save). */
+export function clearCachedLinearMetadata(userId: string): void {
+  for (const [key, entry] of metadataCache) {
+    if (entry.userId === userId) metadataCache.delete(key);
+  }
 }
 
-const LINEAR_TEAM_QUERY = `query($teamId: String!, $after: String) {
+interface LinearPageInfo {
+  hasNextPage: boolean;
+  endCursor: string | null;
+}
+
+interface LinearConnection<T> {
+  nodes: T[];
+  pageInfo: LinearPageInfo;
+}
+
+interface LinearProjectNode {
+  id: string;
+  name: string;
+}
+
+interface LinearMemberNode {
+  id: string;
+  name: string | null;
+  displayName: string | null;
+}
+
+interface LinearStateNode {
+  id: string;
+  name: string;
+  type: string;
+}
+
+interface LinearLabelNode {
+  id: string;
+  name: string;
+  color: string | null;
+  isGroup: boolean;
+  team: { id: string } | null;
+}
+
+const LINEAR_TEAM_QUERY = `query($teamId: String!) { team(id: $teamId) { id name } }`;
+const LINEAR_PROJECTS_QUERY = `query($teamId: String!, $after: String) {
   team(id: $teamId) {
-    id
-    name
-    projects(first: 100) { nodes { id name } }
-    members(first: 100) { nodes { id name displayName } }
-    states(first: 100) { nodes { id name type } }
+    projects(first: 100, after: $after) { nodes { id name } pageInfo { hasNextPage endCursor } }
   }
+}`;
+const LINEAR_MEMBERS_QUERY = `query($teamId: String!, $after: String) {
+  team(id: $teamId) {
+    members(first: 100, after: $after) { nodes { id name displayName } pageInfo { hasNextPage endCursor } }
+  }
+}`;
+const LINEAR_STATES_QUERY = `query($teamId: String!, $after: String) {
+  team(id: $teamId) {
+    states(first: 100, after: $after) { nodes { id name type } pageInfo { hasNextPage endCursor } }
+  }
+}`;
+const LINEAR_LABELS_QUERY = `query($after: String) {
   issueLabels(first: 250, after: $after) {
     nodes { id name color isGroup team { id } }
     pageInfo { hasNextPage endCursor }
   }
 }`;
+
+/** Follows a connection's cursors until the end, stopping on a cap or a repeated cursor. */
+async function collectLinearPages<T>(
+  label: string,
+  load: (after: string | null) => Promise<LinearConnection<T>>,
+): Promise<T[]> {
+  const items: T[] = [];
+  const seen = new Set<string>();
+  let after: string | null = null;
+  for (let page = 0; page < MAX_LINEAR_METADATA_PAGES; page++) {
+    const connection = await load(after);
+    const info = connection.pageInfo;
+    const nextCursor = info.hasNextPage && info.endCursor ? info.endCursor : null;
+    if (nextCursor !== null && (nextCursor === after || seen.has(nextCursor))) {
+      console.error(`linear ${label} pagination repeated cursor ${nextCursor}; stopping`);
+      return items;
+    }
+    items.push(...connection.nodes);
+    if (nextCursor === null) return items;
+    seen.add(nextCursor);
+    after = nextCursor;
+  }
+  console.error(`linear ${label} pagination reached ${MAX_LINEAR_METADATA_PAGES} pages; stopping`);
+  return items;
+}
 
 /** Fresh team metadata for validating fields right before a send. */
 export async function fetchLinearTeamMetadata(
@@ -241,42 +304,73 @@ export async function fetchLinearTeamMetadata(
   if (target !== "linear") {
     throw new TrackerError("failed", "Linear metadata needs a Linear connection");
   }
-  let team: LinearTeamPage["team"] = null;
-  const labels: LinearLabel[] = [];
-  let after: string | null = null;
-  for (let page = 0; page < 10; page++) {
-    const result: LinearTeamPage = await linear<LinearTeamPage>(key, LINEAR_TEAM_QUERY, {
-      teamId,
-      after,
-    });
-    if (page === 0) {
-      team = result.team;
-      if (!team) throw new TrackerError("access", `Linear team ${teamId} was not found`);
-    }
-    for (const label of result.issueLabels.nodes) {
-      if (label.isGroup) continue;
-      if (label.team && label.team.id !== teamId) continue;
-      labels.push({
-        id: label.id,
-        name: label.name,
-        ...(label.color ? { color: label.color } : {}),
-      });
-    }
-    const info: LinearTeamPage["issueLabels"]["pageInfo"] = result.issueLabels.pageInfo;
-    if (!info.hasNextPage || !info.endCursor) break;
-    after = info.endCursor;
-  }
+  const identity: { team: { id: string; name: string } | null } = await linear(
+    key,
+    LINEAR_TEAM_QUERY,
+    { teamId },
+  );
+  const team = identity.team;
   if (!team) throw new TrackerError("access", `Linear team ${teamId} was not found`);
+
+  const projectNodes = await collectLinearPages<LinearProjectNode>("projects", async (after) => {
+    const data: { team: { projects: LinearConnection<LinearProjectNode> } | null } = await linear(
+      key,
+      LINEAR_PROJECTS_QUERY,
+      { teamId, after },
+    );
+    if (!data.team) throw new TrackerError("access", `Linear team ${teamId} was not found`);
+    return data.team.projects;
+  });
+
+  const memberNodes = await collectLinearPages<LinearMemberNode>("members", async (after) => {
+    const data: { team: { members: LinearConnection<LinearMemberNode> } | null } = await linear(
+      key,
+      LINEAR_MEMBERS_QUERY,
+      { teamId, after },
+    );
+    if (!data.team) throw new TrackerError("access", `Linear team ${teamId} was not found`);
+    return data.team.members;
+  });
+
+  const stateNodes = await collectLinearPages<LinearStateNode>("states", async (after) => {
+    const data: { team: { states: LinearConnection<LinearStateNode> } | null } = await linear(
+      key,
+      LINEAR_STATES_QUERY,
+      { teamId, after },
+    );
+    if (!data.team) throw new TrackerError("access", `Linear team ${teamId} was not found`);
+    return data.team.states;
+  });
+
+  const labelNodes = await collectLinearPages<LinearLabelNode>("labels", async (after) => {
+    const data: { issueLabels: LinearConnection<LinearLabelNode> } = await linear(
+      key,
+      LINEAR_LABELS_QUERY,
+      { after },
+    );
+    return data.issueLabels;
+  });
+  const labels: LinearLabel[] = [];
+  for (const label of labelNodes) {
+    if (label.isGroup) continue;
+    if (label.team && label.team.id !== teamId) continue;
+    labels.push({
+      id: label.id,
+      name: label.name,
+      ...(label.color ? { color: label.color } : {}),
+    });
+  }
+
   return {
     teamId: team.id,
     teamName: team.name,
-    projects: team.projects.nodes.map((project) => ({ id: project.id, name: project.name })),
+    projects: projectNodes.map((project) => ({ id: project.id, name: project.name })),
     labels,
-    members: team.members.nodes.map((member) => ({
+    members: memberNodes.map((member) => ({
       id: member.id,
       name: member.name?.trim() || member.displayName?.trim() || member.id,
     })),
-    states: team.states.nodes.map((state) => ({
+    states: stateNodes.map((state) => ({
       id: state.id,
       name: state.name,
       type: state.type,
@@ -290,11 +384,11 @@ export async function getCachedLinearTeamMetadata(
   access: Access,
   teamId: string,
 ): Promise<LinearTeamMetadata> {
-  const cacheKey = `${userId}:${teamId}`;
+  const cacheKey = metadataCacheKey(userId, teamId);
   const hit = metadataCache.get(cacheKey);
   if (hit && Date.now() - hit.at < METADATA_TTL_MS) return hit.metadata;
   const metadata = await fetchLinearTeamMetadata(access, teamId);
-  metadataCache.set(cacheKey, { at: Date.now(), metadata });
+  metadataCache.set(cacheKey, { userId, at: Date.now(), metadata });
   return metadata;
 }
 

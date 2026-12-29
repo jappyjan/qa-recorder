@@ -25,7 +25,7 @@ import { getLinearMetadata, suggestLinearFields } from "@/lib/trackers.functions
 
 const NONE = "__none";
 const DEFAULT_PRIORITY = "__default";
-type SuggestionProblem = TrackerProblem | "balance" | "busy";
+type SuggestionProblem = TrackerProblem | "balance" | "busy" | "disabled";
 
 function problemText(problem: SuggestionProblem): string {
   switch (problem) {
@@ -37,6 +37,8 @@ function problemText(problem: SuggestionProblem): string {
       return "Your DeepSeek balance is used up.";
     case "busy":
       return "DeepSeek is busy. Please try again.";
+    case "disabled":
+      return "AI suggestions are turned off in Settings.";
     default:
       return "Suggestions could not be loaded. Please try again.";
   }
@@ -56,7 +58,7 @@ const PRIORITY_OPTIONS = [
   { value: "0", label: "No priority" },
   { value: "1", label: "Urgent" },
   { value: "2", label: "High" },
-  { value: "3", label: "Normal" },
+  { value: "3", label: "Medium" },
   { value: "4", label: "Low" },
 ];
 

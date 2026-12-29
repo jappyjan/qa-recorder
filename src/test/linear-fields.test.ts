@@ -3,6 +3,8 @@ import {
   defaultLinearSettings,
   emptyTeamDefaults,
   linearFieldsSummary,
+  linearOverrideKey,
+  linearSuggestionBlocked,
   needsLinearMetadata,
   normalizeLinearSettings,
   policyPriority,
@@ -10,6 +12,7 @@ import {
   resolveLinearIssueFields,
   teamDefaultsFor,
   validateLinearSuggestion,
+  withLinearOverride,
   type LinearTeamDefaults,
   type LinearTeamMetadata,
 } from "@/lib/linear-fields";
@@ -68,7 +71,7 @@ describe("normalizeLinearSettings", () => {
           projectId: "p1",
           projectName: "Mobile App",
           labelIds: ["l1", "l1", "l2", ""],
-          labelNames: ["Bug", "", "iOS"],
+          labelNames: ["Bug", "Duplicate", "iOS"],
           assigneeId: "m1",
           assigneeName: "Jan",
           stateId: "s1",
@@ -86,7 +89,7 @@ describe("normalizeLinearSettings", () => {
       projectId: "p1",
       projectName: "Mobile App",
       labelIds: ["l1", "l2"],
-      labelNames: ["Bug", "l2"],
+      labelNames: ["Bug", "iOS"],
       assigneeId: "m1",
       assigneeName: "Jan",
       stateId: "s1",
@@ -100,6 +103,50 @@ describe("normalizeLinearSettings", () => {
   it("gives a missing team its empty defaults", () => {
     const settings = normalizeLinearSettings({});
     expect(teamDefaultsFor(settings, "unknown")).toEqual(emptyTeamDefaults());
+  });
+
+  it("keeps label names aligned with their ids when stored ids repeat or names are missing", () => {
+    const settings = normalizeLinearSettings({
+      teams: {
+        "team-1": {
+          labelIds: ["l1", "l1", "l2", "l3", "l3"],
+          labelNames: ["Bug", "Duplicate", "iOS", ""],
+        },
+      },
+    });
+    expect(settings.teams["team-1"]?.labelIds).toEqual(["l1", "l2", "l3"]);
+    expect(settings.teams["team-1"]?.labelNames).toEqual(["Bug", "iOS", "l3"]);
+  });
+
+  it("reports whether AI suggestions are disabled", () => {
+    expect(linearSuggestionBlocked(defaultLinearSettings())).toBeNull();
+    expect(linearSuggestionBlocked(normalizeLinearSettings({ aiSuggestions: false }))).toBe(
+      "disabled",
+    );
+  });
+});
+
+describe("team-scoped overrides", () => {
+  it("keys overrides by team and issue, stores non-empty overrides and clears emptied ones", () => {
+    const keyA = linearOverrideKey("team-a", "issue-1");
+    const keyB = linearOverrideKey("team-b", "issue-1");
+    expect(keyA).not.toBe(keyB);
+
+    let overrides = withLinearOverride({}, keyA, { projectId: "p1" });
+    overrides = withLinearOverride(overrides, keyA, {
+      ...(overrides[keyA] ?? {}),
+      labelIds: ["l1"],
+    });
+    expect(overrides[keyA]).toEqual({ projectId: "p1", labelIds: ["l1"] });
+    expect(overrides[keyB]).toBeUndefined();
+
+    overrides = withLinearOverride(overrides, keyB, { projectId: null });
+    expect(overrides[keyA]).toEqual({ projectId: "p1", labelIds: ["l1"] });
+    expect(overrides[keyB]).toEqual({ projectId: null });
+
+    overrides = withLinearOverride(overrides, keyA, {});
+    expect(overrides[keyA]).toBeUndefined();
+    expect(overrides[keyB]).toEqual({ projectId: null });
   });
 });
 
@@ -195,7 +242,7 @@ describe("resolveLinearIssueFields", () => {
       "No priority",
       "Urgent",
       "High",
-      "Normal",
+      "Medium",
       "Low",
     ]);
   });

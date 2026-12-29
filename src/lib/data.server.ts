@@ -801,14 +801,20 @@ export async function saveLinearTeamDefaults(
   defaults: LinearTeamDefaults,
 ): Promise<void> {
   const sql = await getSql();
-  const current = await getLinearSettings(userId);
-  const next: LinearSettings = {
-    ...current,
-    teams: { ...current.teams, [teamId]: defaults },
-  };
+  // One atomic UPDATE: merge this team into linear_settings.teams without overwriting sibling keys.
   const rows = await sql<{ target: string }[]>`
     UPDATE tracker_connections
-    SET linear_settings = ${sql.json(next as unknown as Json)}
+    SET linear_settings = (
+      CASE WHEN jsonb_typeof(linear_settings) = 'object' THEN linear_settings ELSE '{}'::jsonb END
+    ) || jsonb_build_object(
+      'teams',
+      (
+        CASE
+          WHEN jsonb_typeof(linear_settings -> 'teams') = 'object' THEN linear_settings -> 'teams'
+          ELSE '{}'::jsonb
+        END
+      ) || jsonb_build_object(${teamId}::text, ${sql.json(defaults as unknown as Json)}::jsonb)
+    )
     WHERE user_id = ${userId} AND target = 'linear'
     RETURNING target
   `;
@@ -817,11 +823,11 @@ export async function saveLinearTeamDefaults(
 
 export async function setLinearAiSuggestions(userId: string, enabled: boolean): Promise<void> {
   const sql = await getSql();
-  const current = await getLinearSettings(userId);
-  const next: LinearSettings = { ...current, aiSuggestions: enabled };
   const rows = await sql<{ target: string }[]>`
     UPDATE tracker_connections
-    SET linear_settings = ${sql.json(next as unknown as Json)}
+    SET linear_settings = (
+      CASE WHEN jsonb_typeof(linear_settings) = 'object' THEN linear_settings ELSE '{}'::jsonb END
+    ) || jsonb_build_object('aiSuggestions', ${enabled}::boolean)
     WHERE user_id = ${userId} AND target = 'linear'
     RETURNING target
   `;

@@ -6,6 +6,7 @@ import { requireUser } from "./auth-middleware";
 import type { AiProblem } from "./deepseek.server";
 import {
   LINEAR_PRIORITY_POLICIES,
+  linearSuggestionBlocked,
   needsLinearMetadata,
   resolveLinearIssueFields,
   teamDefaultsFor,
@@ -39,9 +40,10 @@ export interface LinearSuggestionValue {
   priority: number | null;
 }
 
+export type LinearSuggestionProblem = TrackerProblem | AiProblem | "disabled";
+
 export type LinearSuggestionResult =
-  | { ok: true; suggestion: LinearSuggestionValue }
-  | { ok: false; problem: TrackerProblem | AiProblem };
+  { ok: true; suggestion: LinearSuggestionValue } | { ok: false; problem: LinearSuggestionProblem };
 
 /** Checks a key with its service and keeps it, encrypted, for the signed-in account. */
 export const connectTracker = createServerFn({ method: "POST" })
@@ -59,7 +61,8 @@ export const connectTracker = createServerFn({ method: "POST" })
   )
   .handler(
     async ({ data, context }): Promise<{ ok: true } | { ok: false; problem: TrackerProblem }> => {
-      const { keyPurpose, TrackerError, whoOwns } = await import("./trackers.server");
+      const { clearCachedLinearMetadata, keyPurpose, TrackerError, whoOwns } =
+        await import("./trackers.server");
       const { seal } = await import("./secret-box.server");
       const { upsertTrackerConnection } = await import("./data.server");
       let account: string;
@@ -74,6 +77,7 @@ export const connectTracker = createServerFn({ method: "POST" })
         account,
         await seal(data.key, keyPurpose(context.user.id, data.target)),
       );
+      if (data.target === "linear") clearCachedLinearMetadata(context.user.id);
       return { ok: true };
     },
   );
@@ -281,9 +285,9 @@ export const setLinearDefaults = createServerFn({ method: "POST" })
       .parse(input),
   )
   .handler(async ({ data, context }): Promise<LinearSettingsResult> => {
-    const { fetchLinearTeamMetadata, loadAccess, resetLinearMetadataCache, TrackerError } =
+    const { clearCachedLinearMetadata, fetchLinearTeamMetadata, loadAccess, TrackerError } =
       await import("./trackers.server");
-    const { saveLinearTeamDefaults } = await import("./data.server");
+    const { getLinearSettings, saveLinearTeamDefaults } = await import("./data.server");
     let access;
     try {
       access = await loadAccess(context.user.id, "linear");
@@ -300,6 +304,12 @@ export const setLinearDefaults = createServerFn({ method: "POST" })
       throw failure;
     }
 
+    const stored = teamDefaultsFor(await getLinearSettings(context.user.id), data.teamId);
+    const storedLabelName = (id: string) => {
+      const index = stored.labelIds.indexOf(id);
+      return index >= 0 ? (stored.labelNames[index] ?? id) : id;
+    };
+
     const { projectId, assigneeId, stateId, priorityPolicy } = data.defaults;
     const labelIds: string[] = [];
     for (const id of data.defaults.labelIds) {
@@ -308,27 +318,34 @@ export const setLinearDefaults = createServerFn({ method: "POST" })
 
     const project = projectId ? metadata.projects.find((item) => item.id === projectId) : undefined;
     if (projectId && !project) {
-      return { ok: false, message: `Project "${projectId}" is no longer available in Linear.` };
+      const name = (projectId === stored.projectId && stored.projectName) || projectId;
+      return { ok: false, message: `Project "${name}" is no longer available in Linear.` };
     }
     const labelNames = new Map(metadata.labels.map((label) => [label.id, label.name]));
     const invalidLabels = labelIds.filter((id) => !labelNames.has(id));
     if (invalidLabels.length > 0) {
+      const names = invalidLabels.map(storedLabelName);
       return {
         ok: false,
-        message: `Labels no longer available in Linear: ${invalidLabels.join(", ")}.`,
+        message:
+          names.length === 1
+            ? `Label "${names.join("")}" is no longer available in Linear.`
+            : `Labels no longer available in Linear: ${names.join(", ")}.`,
       };
     }
     const assignee = assigneeId
       ? metadata.members.find((item) => item.id === assigneeId)
       : undefined;
     if (assigneeId && !assignee) {
-      return { ok: false, message: `Assignee "${assigneeId}" is no longer available in Linear.` };
+      const name = (assigneeId === stored.assigneeId && stored.assigneeName) || assigneeId;
+      return { ok: false, message: `Assignee "${name}" is no longer available in Linear.` };
     }
     const state = stateId ? metadata.states.find((item) => item.id === stateId) : undefined;
     if (stateId && !state) {
+      const name = (stateId === stored.stateId && stored.stateName) || stateId;
       return {
         ok: false,
-        message: `Workflow state "${stateId}" is no longer available in Linear.`,
+        message: `Workflow state "${name}" is no longer available in Linear.`,
       };
     }
 
@@ -344,7 +361,7 @@ export const setLinearDefaults = createServerFn({ method: "POST" })
       priorityPolicy,
     };
     await saveLinearTeamDefaults(context.user.id, data.teamId, defaults);
-    resetLinearMetadataCache();
+    clearCachedLinearMetadata(context.user.id);
     return { ok: true };
   });
 
@@ -372,7 +389,7 @@ export const suggestLinearFields = createServerFn({ method: "POST" })
   .handler(async ({ data, context }): Promise<LinearSuggestionResult> => {
     const { getCachedLinearTeamMetadata, loadAccess, TrackerError } =
       await import("./trackers.server");
-    const { getIssueForSend } = await import("./data.server");
+    const { getIssueForSend, getLinearSettings } = await import("./data.server");
     const userId = context.user.id;
     let access;
     try {
@@ -382,6 +399,8 @@ export const suggestLinearFields = createServerFn({ method: "POST" })
       throw failure;
     }
     if (!access) return { ok: false, problem: "key" };
+    const blocked = linearSuggestionBlocked(await getLinearSettings(userId));
+    if (blocked) return { ok: false, problem: blocked };
     const loaded = await getIssueForSend(userId, data.issueId);
     if (!loaded) throw new Error("Issue not found");
     let metadata: LinearTeamMetadata;
@@ -422,4 +441,8 @@ export const disconnectTracker = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { removeTrackerConnection } = await import("./data.server");
     await removeTrackerConnection(context.user.id, data.target);
+    if (data.target === "linear") {
+      const { clearCachedLinearMetadata } = await import("./trackers.server");
+      clearCachedLinearMetadata(context.user.id);
+    }
   });

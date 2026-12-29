@@ -81,6 +81,30 @@ export interface LinearIssueFields {
   priority: number;
 }
 
+/** Overrides belong to one Linear team, so switching teams never carries fields over. */
+export function linearOverrideKey(teamId: string, issueId: string): string {
+  return `${teamId}:${issueId}`;
+}
+
+/** Stores or clears one issue's override under its team-scoped key. */
+export function withLinearOverride(
+  overrides: Record<string, LinearFieldsOverride>,
+  key: string,
+  next: LinearFieldsOverride,
+): Record<string, LinearFieldsOverride> {
+  if (Object.keys(next).length === 0) {
+    const copy = { ...overrides };
+    delete copy[key];
+    return copy;
+  }
+  return { ...overrides, [key]: next };
+}
+
+/** Server-side guard: suggestions are opt-in and can be switched off in Settings. */
+export function linearSuggestionBlocked(settings: LinearSettings): "disabled" | null {
+  return settings.aiSuggestions ? null : "disabled";
+}
+
 const PRIORITY_BY_SEVERITY: Record<string, number> = {
   critical: 1,
   high: 2,
@@ -92,7 +116,7 @@ const PRIORITY_LABELS: Record<number, string> = {
   0: "No priority",
   1: "Urgent",
   2: "High",
-  3: "Normal",
+  3: "Medium",
   4: "Low",
 };
 
@@ -184,13 +208,17 @@ function stringOrNull(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value : null;
 }
 
-function stringList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  const out: string[] = [];
-  for (const item of value) {
-    if (typeof item === "string" && item.trim() && !out.includes(item)) out.push(item);
-  }
-  return out;
+function labelPairs(idsRaw: unknown, namesRaw: unknown): { ids: string[]; names: string[] } {
+  const ids = Array.isArray(idsRaw) ? idsRaw : [];
+  const names = Array.isArray(namesRaw) ? namesRaw : [];
+  const outIds: string[] = [];
+  const outNames: string[] = [];
+  ids.forEach((rawId, index) => {
+    if (typeof rawId !== "string" || !rawId.trim() || outIds.includes(rawId)) return;
+    outIds.push(rawId);
+    outNames.push(stringOrNull(names[index]) ?? rawId);
+  });
+  return { ids: outIds, names: outNames };
 }
 
 function isPriorityPolicy(value: unknown): value is LinearPriorityPolicy {
@@ -205,14 +233,13 @@ function normalizeTeamDefaults(raw: unknown): LinearTeamDefaults {
   const projectId = stringOrNull(record["projectId"]);
   const assigneeId = stringOrNull(record["assigneeId"]);
   const stateId = stringOrNull(record["stateId"]);
-  const labelIds = stringList(record["labelIds"]);
-  const rawNames = Array.isArray(record["labelNames"]) ? record["labelNames"] : [];
+  const labels = labelPairs(record["labelIds"], record["labelNames"]);
   const policy = record["priorityPolicy"];
   return {
     projectId,
     projectName: projectId ? stringOrNull(record["projectName"]) : null,
-    labelIds,
-    labelNames: labelIds.map((id, index) => stringOrNull(rawNames[index]) ?? id),
+    labelIds: labels.ids,
+    labelNames: labels.names,
     assigneeId,
     assigneeName: assigneeId ? stringOrNull(record["assigneeName"]) : null,
     stateId,

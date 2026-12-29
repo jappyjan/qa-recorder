@@ -257,6 +257,14 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       teams: { "team-1": defaults },
     });
 
+    // Saving one team keeps sibling teams and the AI toggle.
+    const secondDefaults = { ...defaults, labelIds: ["l3"], labelNames: ["UI"] };
+    await data.saveLinearTeamDefaults(USER_A, "team-2", secondDefaults);
+    expect(await data.getLinearSettings(USER_A)).toEqual({
+      aiSuggestions: false,
+      teams: { "team-1": defaults, "team-2": secondDefaults },
+    });
+
     // Replacing the key keeps the saved defaults and AI toggle.
     await data.upsertTrackerConnection(USER_A, "linear", "linear-a2", "sealed-linear-a2");
     expect(await data.getTrackerKey(USER_A, "linear")).toBe("sealed-linear-a2");
@@ -266,7 +274,10 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         account: "linear-a2",
         default_destination: null,
         default_destination_label: null,
-        linear_settings: { aiSuggestions: false, teams: { "team-1": defaults } },
+        linear_settings: {
+          aiSuggestions: false,
+          teams: { "team-1": defaults, "team-2": secondDefaults },
+        },
       },
     ]);
 
@@ -291,6 +302,19 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     });
     expect(await data.getLinearSettings(USER_A)).toEqual({
       aiSuggestions: false,
+      teams: { "team-1": defaults, "team-2": secondDefaults },
+    });
+
+    // Corrupt stored settings read as defaults, and the atomic updates still recover cleanly.
+    const sql = await getSql();
+    await sql`
+      UPDATE tracker_connections SET linear_settings = '"corrupt"'::jsonb
+      WHERE user_id = ${USER_A} AND target = 'linear'
+    `;
+    expect(await data.getLinearSettings(USER_A)).toEqual({ aiSuggestions: true, teams: {} });
+    await data.saveLinearTeamDefaults(USER_A, "team-1", defaults);
+    expect(await data.getLinearSettings(USER_A)).toEqual({
+      aiSuggestions: true,
       teams: { "team-1": defaults },
     });
 
