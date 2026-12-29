@@ -25,12 +25,13 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 ## Schema and migrations
 
 - Schema lives in `src/lib/migrations.server.ts` (`0001_initial_schema`, `0002_session_logs`,
-  `0003_log_issue_links` and `0004_session_logs_ai_opt_in`, 13 app tables plus
-  `schema_migrations`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
+  `0003_log_issue_links`, `0004_session_logs_ai_opt_in` and `0005_session_clock_revision`, 13 app
+  tables plus `schema_migrations`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
   `add_session_usage` RPC). `0002` adds `ingest_tokens`, `log_chunks` and `session_clock`; `0003`
   adds `log_issue_links` (cascades from `sessions` and `issues`); `0004` adds
   `sessions.logs_ai_enabled boolean NOT NULL DEFAULT false` (per-session AI log opt-in, off by
-  default). `user_id` is `text`; the old `drizzle/` directory and Drizzle dependencies were
+  default); `0005` adds `session_clock.revision integer NOT NULL DEFAULT 0` for monotonic clock
+  writes. `user_id` is `text`; the old `drizzle/` directory and Drizzle dependencies were
   removed.
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first
@@ -83,11 +84,17 @@ Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with
 - **Log ingest API**: `POST /api/ingest[/<token>[/<source>]]` (raw route in `src/server.ts`,
   `src/lib/ingest.server.ts`). Per-session write-only token via path, `Authorization: Bearer` or
   `X-Snag-Ingest-Key` (SHA-256 hash stored in `ingest_tokens`; never an OIDC cookie); accepts
-  NDJSON/JSON (optional gzip), applies caps, streaming decompression, rate limit, session quota
-  and server-side redaction, writes `<sessionId>/logs/<source>-<chunkId>.ndjson` plus a
-  `log_chunks` metadata row, and computes `at_ms` from `session_clock` (recording wall start, pause
-  intervals, stop). `GET /api/ingest/<token>/clock` returns only the token-scoped clock for
-  collectors. CORS `*` preflight (`OPTIONS 204`). Phase 2 reads/exports/ticks and log↔issue links
+  NDJSON/JSON (optional gzip), applies caps, streaming decompression, pre-auth in-memory rate
+  limits (IP/global before DB auth), token/session rate limits, atomic per-session quota
+  reservation (`pg_advisory_xact_lock(hashtext(sessionId))` around `log_chunks` sum + insert) and
+  server-side redaction, writes `<sessionId>/logs/<source>-<chunkId>.ndjson` plus a `log_chunks`
+  metadata row, and computes `at_ms` from `session_clock` (recording wall start, pause intervals,
+  stop; atomic reservation rejects over-quota with `413` and vanished sessions with `401`).
+  Successful ingest answers `202`; `GET /api/ingest/<token>/clock` returns only the token-scoped
+  clock for collectors. Clock writes are serialized by the controller, stop is awaited before
+  slow work, and `session_clock.revision` rejects stale writes; reads recompute effective `at_ms`
+  against the persisted clock whenever one exists. CORS `*` preflight (`OPTIONS 204`). Phase 2
+  reads/exports/ticks and log↔issue links
   are ownership-checked server functions (`getSessionLogs`, `getLogTicks`, `exportSessionLogs`,
   `linkLogToIssue`, `listLogIssueLinks`, `unlinkLogFromIssue`, `setLogsAiEnabled`,
   `previewLogsAiContext` in `src/lib/log.functions.ts`) that stream chunk files line by line; the
@@ -96,12 +103,14 @@ Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with
   false): only when enabled do `analyseMoment` (moment window ±10 s, max 120 lines / 12 KB) and
   `summariseSession` (overview max 96 lines / 8 KB) stream bounded aligned events, re-redact them
   with the shared redaction rules, wrap them as untrusted data and append them to the prompt;
-  disabled/empty leaves prompts byte-identical to before and logs are never sent. The preview
-  server function uses the same pure pipeline without calling DeepSeek or recording usage.
-  Documented in `docs/session-logs.md`.
+  disabled/empty leaves prompts byte-identical to before and logs are never sent; `>`/`<` are
+  escaped so excerpts cannot forge the `<log_excerpts>` wrapper. The bounded preview server
+  function uses the same pure pipeline without calling DeepSeek or recording usage; summary
+  rewrite with logs is available from the Summary section, including logs-only sessions. Docs:
+  `docs/session-logs.md`.
 - **Plain file API**: `/api/files/<sessionId>/(parts|media|shots)/<name>` (the `logs` folder is
   validated internally but rejected here so logs are only read through ownership-checked server
-  code / future review routes).
+  functions — review, exports, links, preview and AI context).
   - `GET`/`HEAD`: cookie-auth + ownership, `Range`/`206`/`416` support (empty files answer 416 to
     any Range), `Accept-Ranges: bytes`, `Cache-Control: private, max-age=3600`.
     `?download=<filename>` adds `Content-Disposition: attachment`. Used for video playback,

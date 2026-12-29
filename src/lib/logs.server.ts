@@ -29,7 +29,7 @@ import {
   type LogCursor,
   type LogFilters,
   type LogTick,
-  type LogTickResult,
+  type LogTicksResponse,
   type LogViewEvent,
   type SessionLogExportResult,
   type SessionLogsPage,
@@ -45,6 +45,7 @@ import {
 import { readLogEventAtLine, scanLogChunks } from "./log-reader.server";
 import {
   INGEST_TOKEN_PREFIX,
+  MAX_SESSION_LOG_BYTES,
   type IngestTokenSummary,
   type LogChunkSummary,
   type LogIssueLink,
@@ -106,6 +107,11 @@ export interface CreatedIngestToken {
   created_at: string;
 }
 
+function newIngestToken(): { token: string; tokenHash: string } {
+  const token = `${INGEST_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+  return { token, tokenHash: hashIngestToken(token) };
+}
+
 /** Creates a single-session, write-only ingest token. The plaintext is returned once, never stored. */
 export async function createIngestTokenRecord(
   userId: string,
@@ -113,8 +119,7 @@ export async function createIngestTokenRecord(
   label: string,
 ): Promise<CreatedIngestToken> {
   const sql = await getSql();
-  const token = `${INGEST_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
-  const tokenHash = hashIngestToken(token);
+  const { token, tokenHash } = newIngestToken();
   const rows = await sql<Raw[]>`
     INSERT INTO ingest_tokens (session_id, user_id, label, token_hash)
     SELECT s.id, s.user_id, ${label}, ${tokenHash}
@@ -131,6 +136,52 @@ export async function createIngestTokenRecord(
     token,
     created_at: toText(row["created_at"]),
   };
+}
+
+/**
+ * Atomically creates a replacement token and revokes the old one in one
+ * transaction, so a failure never leaves the old token dead without a new one.
+ */
+export async function rotateIngestTokenRecord(
+  userId: string,
+  sessionId: string,
+  tokenId: string,
+  label?: string,
+): Promise<CreatedIngestToken> {
+  const sql = await getSql();
+  const { token, tokenHash } = newIngestToken();
+  return await sql.begin(async (tx): Promise<CreatedIngestToken> => {
+    const existing = await tx<Raw[]>`
+      SELECT t.id, t.label FROM ingest_tokens t
+      JOIN sessions s ON s.id = t.session_id
+      WHERE t.id = ${tokenId}::uuid AND t.session_id = ${sessionId}::uuid
+        AND t.user_id = ${userId} AND s.user_id = ${userId}
+      LIMIT 1
+    `;
+    if (!existing[0]) throw Object.assign(new Error("Token not found"), { statusCode: 404 });
+    const labelValue = label ?? toText(existing[0]["label"]);
+    const rows = await tx<Raw[]>`
+      INSERT INTO ingest_tokens (session_id, user_id, label, token_hash)
+      SELECT s.id, s.user_id, ${labelValue}, ${tokenHash}
+      FROM sessions s
+      WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+      RETURNING id, session_id, label, created_at
+    `;
+    const row = rows[0];
+    if (!row) throw Object.assign(new Error("Token not found"), { statusCode: 404 });
+    await tx`
+      UPDATE ingest_tokens
+      SET revoked_at = COALESCE(revoked_at, now())
+      WHERE id = ${tokenId}::uuid AND session_id = ${sessionId}::uuid AND user_id = ${userId}
+    `;
+    return {
+      id: toText(row["id"]),
+      session_id: toText(row["session_id"]),
+      label: toText(row["label"]),
+      token,
+      created_at: toText(row["created_at"]),
+    };
+  });
 }
 
 /** Token metadata only — never the hash or plaintext. */
@@ -172,11 +223,25 @@ export interface IngestTokenAuth {
   userId: string;
 }
 
+/** Touches last_used_at at most every 30 seconds; call only after all rate limits pass. */
+export async function touchIngestTokenLastUsed(tokenId: string): Promise<void> {
+  const sql = await getSql();
+  await sql`
+    UPDATE ingest_tokens SET last_used_at = now()
+    WHERE id = ${tokenId}::uuid
+      AND (last_used_at IS NULL OR last_used_at < now() - interval '30 seconds')
+  `;
+}
+
 /**
  * Verifies a bearer/path token against the stored hash. Unknown, revoked and
  * deleted-session tokens all return null (no distinction leaks to callers).
+ * Ingest passes `{ touch: false }` and updates last_used_at only after rate limits.
  */
-export async function authenticateIngestToken(token: string): Promise<IngestTokenAuth | null> {
+export async function authenticateIngestToken(
+  token: string,
+  options: { touch?: boolean } = {},
+): Promise<IngestTokenAuth | null> {
   const trimmed = token.trim();
   if (!trimmed || trimmed.length > 256) return null;
   const sql = await getSql();
@@ -194,12 +259,7 @@ export async function authenticateIngestToken(token: string): Promise<IngestToke
     sessionId: toText(row["session_id"]),
     userId: toText(row["user_id"]),
   };
-  // Touch last_used_at at most every 30 seconds so every request does not write.
-  await sql`
-    UPDATE ingest_tokens SET last_used_at = now()
-    WHERE id = ${auth.tokenId}::uuid
-      AND (last_used_at IS NULL OR last_used_at < now() - interval '30 seconds')
-  `;
+  if (options.touch !== false) await touchIngestTokenLastUsed(auth.tokenId);
   return auth;
 }
 
@@ -232,27 +292,60 @@ export async function getSessionClockBySessionId(
   return rows[0] ? mapSessionClock(rows[0]) : null;
 }
 
+/**
+ * Saves the recording clock. When `revision` is supplied, only a newer
+ * revision overwrites the stored clock (returns false for stale revisions);
+ * callers that omit it (legacy/tests) update unconditionally and bump the
+ * revision server-side.
+ */
 export async function saveSessionClockRecord(
   userId: string,
   sessionId: string,
   clock: SessionClockData,
-): Promise<void> {
+  revision?: number,
+): Promise<boolean> {
   if (!isValidSessionClock(clock)) {
     throw Object.assign(new Error("Invalid session clock"), { statusCode: 400 });
   }
+  if (
+    revision !== undefined &&
+    (!Number.isSafeInteger(revision) || revision < 0 || revision > 1_000_000_000)
+  ) {
+    throw Object.assign(new Error("Invalid clock revision"), { statusCode: 400 });
+  }
   const sql = await getSql();
-  const rows = await sql<{ session_id: string }[]>`
-    INSERT INTO session_clock (session_id, started_at, stopped_at, pauses)
-    SELECT s.id, ${clock.startedAt}::timestamptz, ${clock.stoppedAt}::timestamptz, ${sql.json(clock.pauses)}
-    FROM sessions s
-    WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
-    ON CONFLICT (session_id) DO UPDATE SET
-      started_at = EXCLUDED.started_at,
-      stopped_at = EXCLUDED.stopped_at,
-      pauses = EXCLUDED.pauses
-    RETURNING session_id
-  `;
-  if (!rows[0]) throw Object.assign(new Error("Session not found"), { statusCode: 404 });
+  const rows =
+    revision === undefined
+      ? await sql<{ session_id: string }[]>`
+          INSERT INTO session_clock (session_id, started_at, stopped_at, pauses, revision)
+          SELECT s.id, ${clock.startedAt}::timestamptz, ${clock.stoppedAt}::timestamptz,
+            ${sql.json(clock.pauses)}, 1
+          FROM sessions s
+          WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+          ON CONFLICT (session_id) DO UPDATE SET
+            started_at = EXCLUDED.started_at,
+            stopped_at = EXCLUDED.stopped_at,
+            pauses = EXCLUDED.pauses,
+            revision = session_clock.revision + 1
+          RETURNING session_id
+        `
+      : await sql<{ session_id: string }[]>`
+          INSERT INTO session_clock (session_id, started_at, stopped_at, pauses, revision)
+          SELECT s.id, ${clock.startedAt}::timestamptz, ${clock.stoppedAt}::timestamptz,
+            ${sql.json(clock.pauses)}, ${revision}
+          FROM sessions s
+          WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+          ON CONFLICT (session_id) DO UPDATE SET
+            started_at = EXCLUDED.started_at,
+            stopped_at = EXCLUDED.stopped_at,
+            pauses = EXCLUDED.pauses,
+            revision = EXCLUDED.revision
+          WHERE session_clock.revision < EXCLUDED.revision
+          RETURNING session_id
+        `;
+  if (rows[0]) return true;
+  await assertSessionOwned(userId, sessionId);
+  return false;
 }
 
 /* ---------- log chunks ---------- */
@@ -298,6 +391,57 @@ export async function insertLogChunkRecord(
   return { id: toText(row["id"]), path, receivedAt: toText(row["received_at"]) };
 }
 
+export type LogChunkReservation =
+  | { ok: true; id: string; path: string; receivedAt: string }
+  | { ok: false; reason: "quota" | "session_missing" };
+
+/**
+ * Atomically reserves quota and inserts the log_chunks row under a
+ * per-session advisory lock, so parallel ingest requests cannot exceed the
+ * session byte quota. The caller writes the file and deletes the row if the
+ * write fails.
+ */
+export async function reserveLogChunkRecord(input: LogChunkInput): Promise<LogChunkReservation> {
+  const sql = await getSql();
+  const path = logChunkPath(input.sessionId, input.source, input.chunkId);
+  return await sql.begin(async (tx): Promise<LogChunkReservation> => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${input.sessionId}))`;
+    const sessions = await tx<{ id: string }[]>`
+      SELECT id FROM sessions WHERE id = ${input.sessionId}::uuid LIMIT 1
+    `;
+    if (!sessions[0]) return { ok: false, reason: "session_missing" };
+    const totals = await tx<{ total: unknown }[]>`
+      SELECT COALESCE(SUM(bytes), 0)::bigint AS total
+      FROM log_chunks WHERE session_id = ${input.sessionId}::uuid
+    `;
+    const used = toNumber(totals[0]?.total);
+    if (used + input.bytes > MAX_SESSION_LOG_BYTES) return { ok: false, reason: "quota" };
+    const rows = await tx<Raw[]>`
+      INSERT INTO log_chunks (
+        session_id, source, path, first_ts, last_ts, first_at_ms, last_at_ms, bytes, event_count, error_count
+      )
+      SELECT s.id, ${input.source}, ${path}, ${input.firstTs}::timestamptz, ${input.lastTs}::timestamptz,
+        ${input.firstAtMs}, ${input.lastAtMs}, ${input.bytes}, ${input.eventCount}, ${input.errorCount}
+      FROM sessions s
+      WHERE s.id = ${input.sessionId}::uuid
+      RETURNING id, received_at
+    `;
+    const row = rows[0];
+    if (!row) return { ok: false, reason: "session_missing" };
+    return {
+      ok: true,
+      id: toText(row["id"]),
+      path,
+      receivedAt: toText(row["received_at"]),
+    };
+  });
+}
+
+export async function deleteLogChunkRecord(sessionId: string, chunkId: string): Promise<void> {
+  const sql = await getSql();
+  await sql`DELETE FROM log_chunks WHERE id = ${chunkId}::uuid AND session_id = ${sessionId}::uuid`;
+}
+
 /** Chunk metadata for a session, newest first (Phase 2 log viewer can use this). */
 export async function listLogChunksRecord(
   userId: string,
@@ -329,15 +473,25 @@ interface ScanChunks {
   stats: { chunks: number; bytes: number; lastReceivedAt: string | null };
 }
 
-async function logChunksForScan(sessionId: string): Promise<ScanChunks> {
+async function logChunksForScan(
+  sessionId: string,
+  order: "newest" | "oldest" = "newest",
+): Promise<ScanChunks> {
   const sql = await getSql();
   const [rows, statsRows] = await Promise.all([
-    sql<Raw[]>`
-      SELECT * FROM log_chunks
-      WHERE session_id = ${sessionId}::uuid
-      ORDER BY received_at DESC, id DESC
-      LIMIT ${MAX_LOG_SCAN_CHUNKS + 1}
-    `,
+    order === "oldest"
+      ? sql<Raw[]>`
+          SELECT * FROM log_chunks
+          WHERE session_id = ${sessionId}::uuid
+          ORDER BY received_at ASC, id ASC
+          LIMIT ${MAX_LOG_SCAN_CHUNKS + 1}
+        `
+      : sql<Raw[]>`
+          SELECT * FROM log_chunks
+          WHERE session_id = ${sessionId}::uuid
+          ORDER BY received_at DESC, id DESC
+          LIMIT ${MAX_LOG_SCAN_CHUNKS + 1}
+        `,
     sql<Raw[]>`
       SELECT count(*)::int AS chunks, COALESCE(SUM(bytes), 0)::bigint AS bytes,
         MAX(received_at) AS last_received_at
@@ -443,7 +597,7 @@ export async function readSessionLogTicksRecord(
   userId: string,
   sessionId: string,
   maxTicks: number = MAX_LOG_TICKS,
-): Promise<LogTickResult> {
+): Promise<LogTicksResponse> {
   await assertSessionOwned(userId, sessionId);
   const cap = Math.max(1, Math.min(MAX_LOG_TICKS, Math.trunc(maxTicks || MAX_LOG_TICKS)));
   const [clock, scan] = await Promise.all([
@@ -452,6 +606,7 @@ export async function readSessionLogTicksRecord(
   ]);
   let totalErrors = 0;
   let totalWarns = 0;
+  let totalAlignedEvents = 0;
   const errors: LogTick[] = [];
   const warns: LogTick[] = [];
   await scanLogChunks(sessionId, {
@@ -459,6 +614,7 @@ export async function readSessionLogTicksRecord(
     clock,
     onEvent(event) {
       if (event.atMs === null) return;
+      totalAlignedEvents += 1;
       if (event.level !== "error" && event.level !== "warn") return;
       const tick: LogTick = {
         eventId: event.eventId,
@@ -479,10 +635,13 @@ export async function readSessionLogTicksRecord(
       }
     },
   });
-  return selectLogTicks([...errors, ...warns], cap, {
-    errors: totalErrors,
-    warns: totalWarns,
-  });
+  return {
+    ...selectLogTicks([...errors, ...warns], cap, {
+      errors: totalErrors,
+      warns: totalWarns,
+    }),
+    totalAlignedEvents,
+  };
 }
 
 /** Ownership-checked filtered export; bounded by event and character caps. */
@@ -494,7 +653,7 @@ export async function exportSessionLogsRecord(
   await assertSessionOwned(userId, sessionId);
   const [clock, scan] = await Promise.all([
     getSessionClockBySessionId(sessionId),
-    logChunksForScan(sessionId),
+    logChunksForScan(sessionId, "oldest"),
   ]);
   const selected: LogViewEvent[] = [];
   let matched = 0;
@@ -507,7 +666,7 @@ export async function exportSessionLogsRecord(
       matched += 1;
       if (selected.length >= MAX_EXPORT_EVENTS) {
         truncated = true;
-        return false;
+        return true;
       }
       selected.push(event);
       return true;

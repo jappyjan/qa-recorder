@@ -13,6 +13,8 @@ export interface LocalRecording {
   startedAt: number;
   /** Wall-clock start, stop and pause intervals for aligning logs to the recording. */
   clock?: SessionClockData;
+  /** Monotonic version of `clock`, rejected by the server if stale. */
+  clockRevision?: number;
   tracks: TrackInfo[];
 }
 
@@ -91,14 +93,35 @@ export const saveRecording = (recording: LocalRecording) =>
 export const getRecording = (sessionId: string): Promise<LocalRecording | undefined> =>
   run("recordings", "readonly", (store) => store.get(sessionId));
 
-/** Updates the persisted clock of an existing local recording (used on pause/resume/stop). */
+/**
+ * Updates the persisted clock of an existing local recording in ONE readwrite
+ * transaction, so concurrent pause/resume/stop updates cannot clobber a newer
+ * snapshot with an older read.
+ */
 export async function updateRecordingClock(
   sessionId: string,
   clock: SessionClockData,
+  revision?: number,
 ): Promise<void> {
-  const existing = await getRecording(sessionId);
-  if (!existing) return;
-  await saveRecording({ ...existing, clock });
+  const db = await open();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction("recordings", "readwrite");
+    const store = transaction.objectStore("recordings");
+    const request = store.get(sessionId);
+    request.onsuccess = () => {
+      const existing = request.result as LocalRecording | undefined;
+      if (!existing) return;
+      const updated: LocalRecording = {
+        ...existing,
+        clock,
+        ...(revision !== undefined ? { clockRevision: revision } : {}),
+      };
+      store.put(updated);
+    };
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = transaction.onabort = () =>
+      reject(transaction.error ?? new Error("Browser storage failed"));
+  });
 }
 
 export const listRecordings = (): Promise<LocalRecording[]> =>

@@ -9,6 +9,7 @@ import {
   REDACTED_EMAIL,
   REDACTED_JWT,
   REDACTED_PHONE,
+  isSensitiveAttrKey,
   redactAttrs,
   redactText,
   redactValueForLog,
@@ -57,10 +58,105 @@ describe("log text redaction", () => {
     expect(redactText("contact jane.doe@example.com now")).toBe(`contact ${REDACTED_EMAIL} now`);
     expect(redactText("call +1 (555) 123-4567")).toBe(`call ${REDACTED_PHONE}`);
     expect(redactText("call 555-123-4567")).toBe(`call ${REDACTED_PHONE}`);
-    // Ordinary dates and short numbers are not phone numbers.
+    expect(redactText("call 5551234567")).toBe(`call ${REDACTED_PHONE}`);
+    expect(redactText("call (555) 123 4567")).toBe(`call ${REDACTED_PHONE}`);
+    // Ordinary dates, short numbers and 13-digit epoch ids are not phone numbers.
     expect(redactText("at 2026-12-29T10:00:00Z port 8080")).toBe(
       "at 2026-12-29T10:00:00Z port 8080",
     );
+    expect(redactText("ts 1798452930456 ok")).toBe("ts 1798452930456 ok");
+  });
+
+  it("scrubs credential assignments and JSON key/value forms", () => {
+    const cases: [string, string][] = [
+      ["password=hunter2", "password=[REDACTED]"],
+      ['{"password":"hunter2"}', '{"password":"[REDACTED]"}'],
+      ['{"token":"tok-raw-value"}', '{"token":"[REDACTED]"}'],
+      ['{"api_key":"api-raw-value"}', '{"api_key":"[REDACTED]"}'],
+      ["client_secret: topsecretvalue", "client_secret: [REDACTED]"],
+      ["token=tokvalue123", "token=[REDACTED]"],
+      ["secret=secretvalue", "secret=[REDACTED]"],
+      ['"refresh_token": "refresh-value"', '"refresh_token": "[REDACTED]"'],
+      ['payload={"password":"nested-secret"} ok=1', 'payload={"password":"[REDACTED]"} ok=1'],
+      [
+        '{"config":{"aws_secret_access_key":"aws-secret"}}',
+        '{"config":{"aws_secret_access_key":"[REDACTED]"}}',
+      ],
+      ["Cookie: theme=dark; session=SECRETCOOKIE123", "Cookie: [REDACTED]"],
+      [
+        "request failed Cookie: theme=dark; session=SECRETCOOKIE123",
+        "request failed Cookie: [REDACTED]",
+      ],
+      ["Set-Cookie: a=1; b=SECRETCOOKIE456", "Set-Cookie: [REDACTED]"],
+      [
+        'callback headers {"set-cookie":"sid=SECRET789; path=/"}',
+        'callback headers {"set-cookie":"[REDACTED]"}',
+      ],
+      ["x-api-key: raw-api-key-value", "x-api-key: [REDACTED]"],
+      ["password = value-with-quotes", "password = [REDACTED]"],
+      ['password = "value with spaces" ok', 'password = "[REDACTED]" ok'],
+    ];
+    for (const [input, expected] of cases) {
+      const redacted = redactText(input);
+      expect(redacted, input).not.toMatch(
+        /hunter2|tok-raw-value|api-raw-value|topsecretvalue|tokvalue123|secretvalue|refresh-value|nested-secret|aws-secret|SECRETCOOKIE|SECRET789|raw-api-key-value|value-with-quotes|value with spaces/,
+      );
+      expect(redacted, input).toBe(expected);
+    }
+    // Cookie header values leak no cookie pair even after the first semicolon.
+    const inlineCookie = redactText("request failed Cookie: theme=dark; session=SECRETCOOKIE123");
+    expect(inlineCookie).not.toContain("theme=dark");
+    expect(inlineCookie).not.toContain("SECRETCOOKIE123");
+  });
+
+  it("scrubs Stripe test/project keys and webhook secrets", () => {
+    for (const secret of [
+      "sk_test_1234567890abcdefghij",
+      "rk_test_1234567890abcdefghij",
+      "sk-proj-1234567890abcdefghij",
+      "whsec_1234567890abcdefghij",
+    ]) {
+      const redacted = redactText(`value ${secret} end`);
+      expect(redacted, secret).not.toContain(secret);
+      expect(redacted, secret).toContain(REDACTED);
+    }
+  });
+});
+
+describe("credential attribute key detection", () => {
+  it("drops prefixed/cased credential keys and keeps benign lookalikes", () => {
+    for (const key of [
+      "aws_secret_access_key",
+      "awsSecretAccessKey",
+      "my_client_secret",
+      "MyClientSecret",
+      "secret_access_key",
+      "aws_signing_key",
+      "encryption_key",
+      "apiKey",
+      "x-snag-ingest-key",
+      "session_id",
+      "connect.sid",
+      "jwt_token",
+    ]) {
+      expect(isSensitiveAttrKey(key), key).toBe(true);
+    }
+    for (const key of ["session_title", "monkey", "hockey", "order_id", "url"]) {
+      expect(isSensitiveAttrKey(key), key).toBe(false);
+    }
+    const attrs = redactAttrs({
+      aws_secret_access_key: "aws-secret",
+      my_client_secret: "client-secret",
+      secret_access_key: "secret-key",
+      aws_signing_key: "signing-key",
+      nested: {
+        items: [
+          { ClientSecret: "nested-client-secret", apiKey: "nested-api-key", ok: 1 },
+          { Authorization: "Bearer nested-bearer", cookie: "a=b; session=SECRET" },
+        ],
+      },
+    });
+    expect(attrs).toEqual({ nested: { items: [{ ok: 1 }, {}] } });
   });
 });
 
@@ -79,6 +175,10 @@ describe("log attribute redaction", () => {
       apiKey: "k2",
       "x-api-key": "k3",
       "x-snag-ingest-key": "k4",
+      aws_secret_access_key: "aws",
+      my_client_secret: "client",
+      aws_signing_key: "signing",
+      session_id: "sid",
       body: "request body",
       requestBody: { a: 1 },
       responseBody: "response body",

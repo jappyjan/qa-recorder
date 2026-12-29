@@ -105,9 +105,12 @@ describe("RecordingClock wall-clock snapshot", () => {
   it("tracks start, pause, resume and stop intervals", () => {
     const recorderClock = new RecordingClock();
     expect(recorderClock.snapshot()).toBeNull();
+    expect(recorderClock.clockRevision()).toBe(0);
     recorderClock.start(0, T0);
+    expect(recorderClock.clockRevision()).toBe(1);
     expect(recorderClock.snapshot()).toEqual({ startedAt: iso(0), stoppedAt: null, pauses: [] });
     recorderClock.pause(10_000, T0 + 10_000);
+    expect(recorderClock.clockRevision()).toBe(2);
     expect(recorderClock.snapshot()).toEqual({
       startedAt: iso(0),
       stoppedAt: null,
@@ -116,15 +119,19 @@ describe("RecordingClock wall-clock snapshot", () => {
     // pausing twice is a no-op
     recorderClock.pause(12_000, T0 + 12_000);
     expect(recorderClock.snapshot()?.pauses).toHaveLength(1);
+    expect(recorderClock.clockRevision()).toBe(2);
     recorderClock.resume(20_000, T0 + 20_000);
+    expect(recorderClock.clockRevision()).toBe(3);
     expect(recorderClock.snapshot()?.pauses).toEqual([
       { pausedAt: iso(10_000), resumedAt: iso(20_000) },
     ]);
     // resuming while running is a no-op
     recorderClock.resume(22_000, T0 + 22_000);
     expect(recorderClock.snapshot()?.pauses).toHaveLength(1);
+    expect(recorderClock.clockRevision()).toBe(3);
     expect(recorderClock.position(24_000)).toBe(14_000);
     recorderClock.stop(30_000, T0 + 30_000);
+    expect(recorderClock.clockRevision()).toBe(4);
     const stopped = recorderClock.snapshot();
     expect(stopped).toEqual({
       startedAt: iso(0),
@@ -134,6 +141,9 @@ describe("RecordingClock wall-clock snapshot", () => {
     expect(recorderClock.position(90_000)).toBe(20_000);
     expect(mapWallTimeToAtMs(stopped, T0 + 25_000)).toBe(15_000);
     expect(mapWallTimeToAtMs(stopped, T0 + 35_000)).toBeNull();
+    // Stopping again is a no-op and does not bump the revision.
+    recorderClock.stop(31_000, T0 + 31_000);
+    expect(recorderClock.clockRevision()).toBe(4);
   });
 
   it("handles stopping while paused", () => {

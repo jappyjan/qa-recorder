@@ -33,6 +33,9 @@ export const MAX_SESSION_LOG_BYTES = 25 * 1024 * 1024;
 export const INGEST_RATE_WINDOW_MS = 10_000;
 export const INGEST_TOKEN_RATE_LIMIT = 60;
 export const INGEST_SESSION_RATE_LIMIT = 120;
+/** Cheap in-memory limits applied before token auth/DB lookup (per process). */
+export const INGEST_PREAUTH_IP_RATE_LIMIT = 300;
+export const INGEST_PREAUTH_GLOBAL_RATE_LIMIT = 1200;
 export const INGEST_TOKEN_PREFIX = "snag_ing_";
 
 export type IngestTokenSummary = {

@@ -125,6 +125,7 @@ function Review({ data }: { data: SessionBundle }) {
   });
   const logLinks = linksQuery.data?.links ?? [];
   const logTicks = ticksQuery.data?.ticks ?? [];
+  const alignedLogCount = ticksQuery.data?.totalAlignedEvents ?? 0;
 
   const refreshLinks = useCallback(
     () => queryClient.invalidateQueries({ queryKey: ["log-links", session.id] }),
@@ -320,7 +321,13 @@ function Review({ data }: { data: SessionBundle }) {
               ))}
             </div>
           )}
-          <Summary data={data} hasContent={open.length + transcript.length > 0} onDone={refresh} />
+          <Summary
+            data={data}
+            hasContent={open.length + transcript.length > 0}
+            logsAiEnabled={session.logs_ai_enabled}
+            hasAlignedLogs={alignedLogCount > 0}
+            onDone={refresh}
+          />
           <Tabs defaultValue="transcript" className="space-y-1">
             <TabsList>
               <TabsTrigger value="transcript">Transcript</TabsTrigger>
@@ -521,14 +528,19 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
 function Summary({
   data,
   hasContent,
+  logsAiEnabled,
+  hasAlignedLogs,
   onDone,
 }: {
   data: SessionBundle;
   hasContent: boolean;
+  logsAiEnabled: boolean;
+  hasAlignedLogs: boolean;
   onDone: () => Promise<void>;
 }) {
   const { session } = data;
   const [busy, setBusy] = useState(false);
+  const logsContextAvailable = logsAiEnabled && hasAlignedLogs;
   async function write() {
     setBusy(true);
     const result = await summarise({ data: { sessionId: session.id } }).catch(() => null);
@@ -536,16 +548,34 @@ function Summary({
     await onDone();
     setBusy(false);
   }
-  if (!session.summary && !hasContent) return null;
+  if (!session.summary && !hasContent && !logsContextAvailable) return null;
+  const writeLabel = logsContextAvailable
+    ? session.summary
+      ? "Rewrite summary with logs"
+      : "Write summary with logs"
+    : "Write a summary";
   return (
     <section aria-label="Summary" className="space-y-2">
       <h2 className="text-lg font-semibold tracking-tight">Summary</h2>
       {session.summary ? (
-        <p className="max-w-3xl whitespace-pre-wrap leading-relaxed">{session.summary}</p>
+        <>
+          <p className="max-w-3xl whitespace-pre-wrap leading-relaxed">{session.summary}</p>
+          {logsContextAvailable && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={write}>
+              {busy ? "Writing…" : writeLabel}
+            </Button>
+          )}
+        </>
       ) : (
         <Button variant="outline" size="sm" disabled={busy} onClick={write}>
-          {busy ? "Writing…" : "Write a summary"}
+          {busy ? "Writing…" : writeLabel}
         </Button>
+      )}
+      {logsContextAvailable && (
+        <p className="text-xs text-muted-foreground">
+          Log excerpts are included in new summaries. Existing AI moment checks are not rerun
+          retroactively.
+        </p>
       )}
       <p className="text-xs text-muted-foreground">
         {session.ai_checks} AI checks and {formatTime(session.ai_speech_ms)} of speech, about $

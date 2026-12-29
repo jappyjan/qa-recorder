@@ -165,6 +165,11 @@ function cleanMessage(value: string): string {
   return value.replace(CONTROL_CHARS, " ").replace(/\s+/g, " ").trim();
 }
 
+/** Escapes angle brackets so excerpts cannot forge or close the <log_excerpts> wrapper. */
+function escapeDelimiters(value: string): string {
+  return value.replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+}
+
 /**
  * Formats one event as a single bounded line. Message and attrs are redacted
  * again, control characters are removed, and the message is JSON-quoted so it
@@ -190,12 +195,13 @@ export function formatLogAiLine(event: LogAiInputEvent): string {
     if (json.length > LOG_AI_ATTRS_MAX_CHARS) {
       json = `${json.slice(0, Math.max(0, LOG_AI_ATTRS_MAX_CHARS - 1))}…`;
     }
-    if (json) attrsPart = ` attrs=${json}`;
+    if (json) attrsPart = ` attrs=${escapeDelimiters(json)}`;
   }
   const level = String(event.level).toUpperCase();
   const source = String(event.source);
-  const line = `- [${formatTime(event.atMs ?? 0)}] ${level} ${source}: ${JSON.stringify(message)}${attrsPart}`;
-  return truncateWithEllipsis(line, LOG_AI_LINE_MAX_CHARS);
+  const messageJson = escapeDelimiters(JSON.stringify(message));
+  const line = `- [${formatTime(event.atMs ?? 0)}] ${level} ${source}: ${messageJson}${attrsPart}`;
+  return truncateWithEllipsis(escapeDelimiters(line), LOG_AI_LINE_MAX_CHARS);
 }
 
 /** Wraps selected lines in the fixed untrusted-data delimiters used in prompts and previews. */

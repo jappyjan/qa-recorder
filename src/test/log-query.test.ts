@@ -51,7 +51,7 @@ function viewEvent(overrides: Partial<LogViewEvent> & { eventId: string }): LogV
 }
 
 describe("stored log event sanitization and clock status", () => {
-  it("re-redacts message/attrs, caps sizes and preserves stored at_ms when valid", () => {
+  it("re-redacts message/attrs, caps sizes and recomputes effective at_ms from the clock", () => {
     const event = sanitizeStoredLogEvent(
       {
         ts: "2026-12-29T10:00:30.000Z",
@@ -67,7 +67,8 @@ describe("stored log event sanitization and clock status", () => {
     );
     expect(event).not.toBeNull();
     expect(event?.eventId).toBe(`${context.chunkId}:3`);
-    expect(event?.atMs).toBe(5000);
+    // Clock is authoritative on read: 31s wall - 10s pause = 21s? ts is 10:00:30 => 20s.
+    expect(event?.atMs).toBe(20_000);
     expect(event?.storedAtMs).toBe(5000);
     expect(event?.timeStatus).toBe("aligned");
     expect(event?.level).toBe("warn");
@@ -75,6 +76,35 @@ describe("stored log event sanitization and clock status", () => {
     expect(event?.message).not.toContain("secretsecret123456");
     expect(event?.attrs).toEqual({ email: "[REDACTED_EMAIL]", ok: 1 });
     expect(JSON.stringify(event)).not.toContain("extra");
+  });
+
+  it("recomputes clock corrections over provisional stored at_ms (pause/stop fallback)", () => {
+    const paused = sanitizeStoredLogEvent(
+      { ts: "2026-12-29T10:00:15.000Z", atMs: 15_000, message: "provisional in pause" },
+      context,
+    );
+    expect(paused).toMatchObject({
+      atMs: null,
+      storedAtMs: 15_000,
+      timeStatus: "out_of_recording",
+      timeReason: "paused",
+    });
+    const afterStop = sanitizeStoredLogEvent(
+      { ts: "2026-12-29T10:00:59.000Z", atMs: 30_000, message: "provisional after stop" },
+      { ...context, clock: { ...CLOCK, stoppedAt: "2026-12-29T10:00:50.000Z" } },
+    );
+    expect(afterStop).toMatchObject({
+      atMs: null,
+      storedAtMs: 30_000,
+      timeStatus: "out_of_recording",
+      timeReason: "after_stop",
+    });
+    // Without any persisted clock, the stored provisional value remains the fallback.
+    const noClock = sanitizeStoredLogEvent(
+      { ts: "2026-12-29T10:00:15.000Z", atMs: 15_000, message: "no clock" },
+      { ...context, clock: null },
+    );
+    expect(noClock).toMatchObject({ atMs: 15_000, storedAtMs: 15_000, timeStatus: "aligned" });
   });
 
   it("maps missing stored at_ms from the clock and marks out-of-recording vs unknown", () => {

@@ -193,6 +193,28 @@ describe("fixed-window rate limiter", () => {
     expect(limiter.hit("b", 200)).toBe(0);
     expect(limiter.hit("a", 1000)).toBe(0);
   });
+
+  it("bounds its key map so spoofed keys cannot grow memory without limit", () => {
+    const limiter = new FixedWindowRateLimiter(5, 1000, 2);
+    expect(limiter.hit("a", 0)).toBe(0);
+    expect(limiter.hit("b", 10)).toBe(0);
+    expect(limiter.hit("c", 20)).toBe(0);
+    // "a" was evicted to stay within maxKeys, so it looks fresh again.
+    expect(limiter.hit("a", 30)).toBe(0);
+    expect(limiter.hit("a", 40)).toBe(0);
+  });
+
+  it("extracts the first forwarded IP safely", async () => {
+    const { clientIpFromHeaders } = await import("@/lib/ingest.server");
+    expect(clientIpFromHeaders(new Headers({ "x-forwarded-for": "203.0.113.9, 10.0.0.1" }))).toBe(
+      "203.0.113.9",
+    );
+    expect(clientIpFromHeaders(new Headers({ "x-real-ip": "198.51.100.2" }))).toBe("198.51.100.2");
+    expect(clientIpFromHeaders(new Headers())).toBe("unknown");
+    expect(clientIpFromHeaders(new Headers({ "x-forwarded-for": "bad ip<script>" }))).toBe(
+      "badipscript",
+    );
+  });
 });
 
 describe("log storage helpers", () => {

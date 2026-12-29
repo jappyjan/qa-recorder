@@ -5,6 +5,8 @@ import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { Readable } from "node:stream";
 import {
+  INGEST_PREAUTH_GLOBAL_RATE_LIMIT,
+  INGEST_PREAUTH_IP_RATE_LIMIT,
   INGEST_RATE_WINDOW_MS,
   INGEST_SESSION_RATE_LIMIT,
   INGEST_TOKEN_RATE_LIMIT,
@@ -22,10 +24,16 @@ import { FixedWindowRateLimiter } from "./log-rate-limit";
 import {
   authenticateIngestToken,
   getSessionClockBySessionId,
-  insertLogChunkRecord,
+  reserveLogChunkRecord,
   sessionLogBytes,
+  touchIngestTokenLastUsed,
 } from "./logs.server";
-import { logChunkPath, removeRecordingFile, writeRecordingFile } from "./storage.server";
+import {
+  logChunkPath,
+  removeRecordingFile,
+  removeSessionDirectory,
+  writeRecordingFile,
+} from "./storage.server";
 
 export const INGEST_CORS_HEADERS: Readonly<Record<string, string>> = {
   "Access-Control-Allow-Origin": "*",
@@ -37,11 +45,31 @@ export const INGEST_CORS_HEADERS: Readonly<Record<string, string>> = {
 
 const tokenLimiter = new FixedWindowRateLimiter(INGEST_TOKEN_RATE_LIMIT, INGEST_RATE_WINDOW_MS);
 const sessionLimiter = new FixedWindowRateLimiter(INGEST_SESSION_RATE_LIMIT, INGEST_RATE_WINDOW_MS);
+const preAuthIpLimiter = new FixedWindowRateLimiter(
+  INGEST_PREAUTH_IP_RATE_LIMIT,
+  INGEST_RATE_WINDOW_MS,
+  10_000,
+);
+const preAuthGlobalLimiter = new FixedWindowRateLimiter(
+  INGEST_PREAUTH_GLOBAL_RATE_LIMIT,
+  INGEST_RATE_WINDOW_MS,
+  1,
+);
 
 /** Test helper: clears in-memory rate-limit buckets. */
 export function resetIngestRateLimitsForTest(): void {
   tokenLimiter.reset();
   sessionLimiter.reset();
+  preAuthIpLimiter.reset();
+  preAuthGlobalLimiter.reset();
+}
+
+/** Cheap pre-auth key: first X-Forwarded-For address, else X-Real-IP, else "unknown". */
+export function clientIpFromHeaders(headers: Headers): string {
+  const forwarded = headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  const raw = forwarded || headers.get("x-real-ip")?.trim() || "unknown";
+  const cleaned = raw.replace(/[^A-Za-z0-9:._\-[\]]/g, "").slice(0, 64);
+  return cleaned || "unknown";
 }
 
 class IngestHttpError extends Error {
@@ -227,6 +255,21 @@ export async function handleIngestRequest(request: Request, url: URL): Promise<R
       );
     }
 
+    // Cheap in-memory pre-auth limits stop bogus-token floods before any DB
+    // lookup. Global is checked first so spoofed forwarded IPs stay bounded.
+    const preNow = Date.now();
+    const globalWait = preAuthGlobalLimiter.hit("global", preNow);
+    const ipWait =
+      globalWait > 0 ? 0 : preAuthIpLimiter.hit(clientIpFromHeaders(request.headers), preNow);
+    const preWait = Math.max(globalWait, ipWait);
+    if (preWait > 0) {
+      return jsonResponse(
+        429,
+        { ok: false, error: "Too many requests", code: "rate_limited" },
+        { "Retry-After": String(preWait) },
+      );
+    }
+
     const headerToken = tokenFromHeaders(request.headers);
     const pathToken =
       isClock && parsed.pathToken === "clock" && headerToken ? null : parsed.pathToken;
@@ -234,7 +277,7 @@ export async function handleIngestRequest(request: Request, url: URL): Promise<R
     if (!token) {
       return jsonResponse(401, { ok: false, error: "Unauthorized", code: "unauthorized" });
     }
-    const auth = await authenticateIngestToken(token);
+    const auth = await authenticateIngestToken(token, { touch: false });
     if (!auth) {
       return jsonResponse(401, { ok: false, error: "Unauthorized", code: "unauthorized" });
     }
@@ -256,6 +299,8 @@ export async function handleIngestRequest(request: Request, url: URL): Promise<R
         { "Retry-After": String(sessionWait) },
       );
     }
+    // Only record last_used_at after auth and all rate limits have passed.
+    await touchIngestTokenLastUsed(auth.tokenId);
 
     if (isClock) {
       const clock = await getSessionClockBySessionId(auth.sessionId);
@@ -318,7 +363,7 @@ export async function handleIngestRequest(request: Request, url: URL): Promise<R
     });
 
     if (batch.events.length === 0) {
-      return jsonResponse(200, {
+      return jsonResponse(202, {
         ok: true,
         accepted: 0,
         rejected: batch.rejected,
@@ -329,21 +374,16 @@ export async function handleIngestRequest(request: Request, url: URL): Promise<R
 
     const ndjson = serializeLogEvents(batch.events);
     const bytes = Buffer.byteLength(ndjson, "utf8");
-    if (usedBytes + bytes > MAX_SESSION_LOG_BYTES) {
-      return jsonResponse(413, {
-        ok: false,
-        error: "Log storage quota exceeded",
-        code: "quota_exceeded",
-      });
-    }
-
     const chunkSource = batch.events[0]?.source ?? routeSource;
     const chunkId = randomBytes(16).toString("hex");
     const path = logChunkPath(auth.sessionId, chunkSource, chunkId);
+
+    // Write the unique file first, then atomically reserve quota + insert the
+    // metadata row under a per-session lock. Any failure removes the file.
     await writeRecordingFile(path, ndjson);
-    let inserted: { id: string; path: string; receivedAt: string };
+    let reservation: Awaited<ReturnType<typeof reserveLogChunkRecord>>;
     try {
-      inserted = await insertLogChunkRecord({
+      reservation = await reserveLogChunkRecord({
         sessionId: auth.sessionId,
         source: chunkSource,
         chunkId,
@@ -359,14 +399,28 @@ export async function handleIngestRequest(request: Request, url: URL): Promise<R
       await removeRecordingFile(path).catch(() => undefined);
       throw error;
     }
+    if (!reservation.ok) {
+      await removeRecordingFile(path).catch(() => undefined);
+      if (reservation.reason === "quota") {
+        return jsonResponse(413, {
+          ok: false,
+          error: "Log storage quota exceeded",
+          code: "quota_exceeded",
+        });
+      }
+      // The session disappeared between auth and reservation; remove any
+      // directory this request recreated and answer like an invalid token.
+      await removeSessionDirectory(auth.sessionId).catch(() => undefined);
+      return jsonResponse(401, { ok: false, error: "Unauthorized", code: "unauthorized" });
+    }
 
-    return jsonResponse(200, {
+    return jsonResponse(202, {
       ok: true,
       accepted: batch.events.length,
       rejected: batch.rejected,
       chunkId,
       bytes,
-      chunkPath: inserted.path,
+      chunkPath: reservation.path,
     });
   } catch (error) {
     if (error instanceof LogPayloadError) {

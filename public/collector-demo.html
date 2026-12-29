@@ -74,11 +74,9 @@
   <body>
     <h1>Snag log collector demo</h1>
     <p class="hint">
-      Load this page as
-      <code>/collector-demo.html?endpoint=https://snag.example/api/ingest/&lt;token&gt;</code> or
-      <code>?endpoint=https://snag.example/api/ingest&amp;token=&lt;token&gt;</code>. Values are
-      remembered in this browser's localStorage; the token is never stored by
-      <code>collector.js</code> itself.
+      Open this page and enter the endpoint and token from your session's
+      <strong>Logs → Tokens</strong> dialog. Values stay in this page's memory only (nothing is
+      saved to localStorage) and the token field is masked. Do not share URLs containing tokens.
     </p>
 
     <label for="endpoint">Ingest endpoint</label>
@@ -87,7 +85,7 @@
     <div class="row">
       <div>
         <label for="token">Token (optional, sent as Authorization header)</label>
-        <input id="token" placeholder="snag_ing_..." autocomplete="off" />
+        <input id="token" type="password" placeholder="snag_ing_..." autocomplete="off" />
       </div>
       <div>
         <label for="source">Source</label>
@@ -102,7 +100,6 @@
 
     <div class="buttons">
       <button id="start" type="button">Start collector</button>
-      <button id="save" type="button">Save config</button>
       <button id="log" type="button">Log sample messages</button>
       <button id="throw" type="button">Throw uncaught error</button>
       <button id="reject" type="button">Unhandled rejection</button>
@@ -121,16 +118,21 @@
         var $ = function (id) {
           return document.getElementById(id);
         };
+        // Optional query parameters are read once, then stripped from the
+        // address bar. Nothing is persisted to browser storage.
         var params = new URLSearchParams(window.location.search);
-        var stored = {};
-        try {
-          stored.endpoint = localStorage.getItem("snag_demo_endpoint") || "";
-          stored.token = localStorage.getItem("snag_demo_token") || "";
-          stored.source = localStorage.getItem("snag_demo_source") || "browser";
-        } catch (e) {}
-        $("endpoint").value = params.get("endpoint") || stored.endpoint || "/api/ingest";
-        $("token").value = params.get("token") || stored.token || "";
-        $("source").value = params.get("source") || stored.source || "browser";
+        $("endpoint").value = params.get("endpoint") || "/api/ingest";
+        $("token").value = params.get("token") || "";
+        $("source").value = params.get("source") || "browser";
+        if (params.has("token") || params.has("endpoint") || params.has("source")) {
+          try {
+            var clean = new URL(window.location.href);
+            clean.searchParams.delete("token");
+            clean.searchParams.delete("endpoint");
+            clean.searchParams.delete("source");
+            window.history.replaceState(null, "", clean.pathname + clean.search + clean.hash);
+          } catch (e) {}
+        }
 
         function write(line) {
           var output = $("output");
@@ -147,18 +149,7 @@
             source: $("source").value,
           };
         }
-        function saveConfig() {
-          try {
-            var current = config();
-            localStorage.setItem("snag_demo_endpoint", current.endpoint);
-            localStorage.setItem("snag_demo_token", current.token);
-            localStorage.setItem("snag_demo_source", current.source);
-          } catch (e) {}
-          setStatus("config saved");
-        }
-        $("save").addEventListener("click", saveConfig);
         $("start").addEventListener("click", function () {
-          saveConfig();
           var current = config();
           var options = { endpoint: current.endpoint, source: current.source };
           if (current.token) options.token = current.token;

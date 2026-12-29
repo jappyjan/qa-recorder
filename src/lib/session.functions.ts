@@ -116,6 +116,9 @@ export const deleteSessionFn = createServerFn({ method: "POST" })
     await removeSessionDirectory(data.sessionId);
     await removeTusUploadsForSession(data.sessionId);
     await deleteSessionRecord(context.user.id, data.sessionId);
+    // Remove anything an in-flight ingest recreated before it observed the
+    // deleted session; such a request cleans up its own file on session-missing.
+    await removeSessionDirectory(data.sessionId).catch(() => undefined);
   });
 
 /* ---------- recorder ---------- */

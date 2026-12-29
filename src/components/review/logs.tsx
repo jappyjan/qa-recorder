@@ -14,6 +14,16 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -146,6 +156,11 @@ export function Logs({
   const [aiEnabled, setAiEnabled] = useState(logsAiEnabled);
   const [aiBusy, setAiBusy] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewAtMs, setPreviewAtMs] = useState<number | null>(null);
+  const [pendingToken, setPendingToken] = useState<{
+    type: "revoke" | "rotate";
+    token: IngestTokenSummary;
+  } | null>(null);
 
   useEffect(() => {
     setAiEnabled(logsAiEnabled);
@@ -156,15 +171,20 @@ export function Logs({
     return () => clearTimeout(timer);
   }, [search]);
 
-  const previewKey = Math.round(time);
+  // Frozen when the dialog opens; playing video does not rescan logs.
   const previewQuery = useQuery({
-    queryKey: ["logs-ai-preview", sessionId, previewOpen ? previewKey : null, aiEnabled],
+    queryKey: ["logs-ai-preview", sessionId, previewAtMs, aiEnabled],
     queryFn: () =>
       previewLogsAiContext({
-        data: { sessionId, ...(previewKey > 0 ? { atMs: previewKey } : {}) },
+        data: {
+          sessionId,
+          ...(previewAtMs !== null ? { atMs: previewAtMs } : {}),
+        },
       }),
     enabled: previewOpen,
     staleTime: 0,
+    refetchOnWindowFocus: false,
+    placeholderData: (previousData) => previousData,
   });
 
   const filters = useMemo<LogFilters>(() => {
@@ -288,7 +308,9 @@ export function Logs({
         format === "ndjson" ? "application/x-ndjson;charset=utf-8" : "text/plain;charset=utf-8";
       downloadBlob(new Blob([result.content], { type: mime }), result.filename);
       if (result.truncated) {
-        toast.info(`Exported the first ${result.count} events (export limit reached)`);
+        toast.info(
+          `Exported the first ${result.count} ${result.count === 1 ? "event" : "events"} (export limit reached)`,
+        );
       } else {
         toast.success(
           `Exported ${result.count} ${result.count === 1 ? "event" : "events"} as ${format.toUpperCase()}`,
@@ -356,6 +378,14 @@ export function Logs({
     else toast.error("Could not copy the token");
   }
 
+  async function confirmTokenAction() {
+    const pending = pendingToken;
+    if (!pending) return;
+    setPendingToken(null);
+    if (pending.type === "revoke") await revokeToken(pending.token.id);
+    else await rotateToken(pending.token);
+  }
+
   async function changeAiEnabled(enabled: boolean) {
     if (aiBusy) return;
     setAiBusy(true);
@@ -379,6 +409,12 @@ export function Logs({
   }
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
+  let timezone = "local time";
+  try {
+    timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time";
+  } catch {
+    // keep fallback
+  }
   const totalEvents = summary?.totalEvents ?? 0;
 
   return (
@@ -499,6 +535,10 @@ export function Logs({
               </span>
             )}
           </div>
+          <p className="text-[11px] text-muted-foreground">
+            Wall-clock times use this browser's timezone ({timezone}). Recorder and collector clocks
+            are assumed close; clock skew is not detected.
+          </p>
         </div>
       )}
 
@@ -525,8 +565,16 @@ export function Logs({
             </p>
           </div>
         </div>
-        <Button type="button" variant="outline" size="sm" onClick={() => setPreviewOpen(true)}>
-          <Eye className="size-4" /> Preview AI excerpts
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            setPreviewAtMs(time > 0 ? Math.round(time) : null);
+            setPreviewOpen(true);
+          }}
+        >
+          <Eye className="size-4" aria-hidden="true" /> Preview AI excerpts
         </Button>
       </div>
 
@@ -536,7 +584,10 @@ export function Logs({
             Search logs
           </Label>
           <div className="relative">
-            <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
+            <Search
+              className="absolute left-2.5 top-2.5 size-4 text-muted-foreground"
+              aria-hidden="true"
+            />
             <Input
               id="logs-search"
               type="search"
@@ -861,18 +912,18 @@ export function Logs({
                             variant="outline"
                             size="sm"
                             disabled={busy}
-                            onClick={() => void rotateToken(token)}
+                            onClick={() => setPendingToken({ type: "rotate", token })}
                           >
-                            <RefreshCw className="size-3.5" /> Rotate
+                            <RefreshCw className="size-3.5" aria-hidden="true" /> Rotate
                           </Button>
                           <Button
                             type="button"
                             variant="outline"
                             size="sm"
                             disabled={busy}
-                            onClick={() => void revokeToken(token.id)}
+                            onClick={() => setPendingToken({ type: "revoke", token })}
                           >
-                            <Trash2 className="size-3.5" /> Revoke
+                            <Trash2 className="size-3.5" aria-hidden="true" /> Revoke
                           </Button>
                         </div>
                       )}
@@ -1020,7 +1071,20 @@ export function Logs({
                 )}
               </section>
 
-              <div className="flex justify-end">
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={previewQuery.isFetching}
+                  onClick={() => void previewQuery.refetch()}
+                >
+                  <RefreshCw
+                    className={cn("size-3.5", previewQuery.isFetching && "animate-spin")}
+                    aria-hidden="true"
+                  />
+                  Refresh preview
+                </Button>
                 <Button
                   type="button"
                   variant="outline"
@@ -1034,6 +1098,37 @@ export function Logs({
           )}
         </DialogContent>
       </Dialog>
+
+      <AlertDialog
+        open={pendingToken !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingToken(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {pendingToken?.type === "revoke" ? "Revoke ingest token?" : "Rotate ingest token?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingToken?.type === "revoke"
+                ? `Collectors using “${pendingToken?.token.label || "Unlabelled token"}” will stop working immediately. This cannot be undone.`
+                : `“${pendingToken?.token.label || "Unlabelled token"}” will be revoked and a new token will be shown once. Keep the new token safe before closing it.`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(event) => {
+                event.preventDefault();
+                void confirmTokenAction();
+              }}
+            >
+              {pendingToken?.type === "revoke" ? "Revoke token" : "Rotate token"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </section>
   );
 }

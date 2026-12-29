@@ -11,6 +11,7 @@ export class RecordingClock {
   private wallStartedAt: number | null = null;
   private wallStoppedAt: number | null = null;
   private wallPauses: { pausedAt: number; resumedAt: number | null }[] = [];
+  private revision = 0;
 
   start(now: number, wallNow: number = Date.now()) {
     this.startedAt = now;
@@ -18,6 +19,7 @@ export class RecordingClock {
     this.wallStartedAt = wallNow;
     this.wallStoppedAt = null;
     this.wallPauses = [];
+    this.revision = 1;
   }
 
   pause(now: number, wallNow: number = Date.now()) {
@@ -25,6 +27,7 @@ export class RecordingClock {
     this.recorded += now - this.startedAt;
     this.startedAt = null;
     this.wallPauses.push({ pausedAt: wallNow, resumedAt: null });
+    this.revision += 1;
   }
 
   resume(now: number, wallNow: number = Date.now()) {
@@ -32,15 +35,25 @@ export class RecordingClock {
     this.startedAt = now;
     const open = this.wallPauses[this.wallPauses.length - 1];
     if (open && open.resumedAt === null) open.resumedAt = wallNow;
+    this.revision += 1;
   }
 
   /** Stops the clock at the given moment; an open pause stays open at stop time. */
   stop(now: number, wallNow: number = Date.now()) {
+    if (this.wallStartedAt === null) return;
     if (this.startedAt !== null) {
       this.recorded += now - this.startedAt;
       this.startedAt = null;
     }
-    if (this.wallStartedAt !== null) this.wallStoppedAt ??= wallNow;
+    if (this.wallStoppedAt === null) {
+      this.wallStoppedAt = wallNow;
+      this.revision += 1;
+    }
+  }
+
+  /** Monotonic version of this clock state (used to reject stale server writes). */
+  clockRevision(): number {
+    return this.revision;
   }
 
   position(now: number): number {

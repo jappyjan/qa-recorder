@@ -41,21 +41,34 @@ export const SENSITIVE_ATTR_KEYS: readonly string[] = [
   "csrftoken",
   "xsrf",
   "xsrftoken",
+  "csrf",
   "api_key",
   "apikey",
   "xapikey",
   "snaplogskey",
   "snagingestkey",
+  "ingestkey",
   "privatekey",
   "secretkey",
   "signingkey",
   "encryptionkey",
   "accesskey",
+  "accesskeyid",
+  "secretaccesskey",
+  "awssecretaccesskey",
   "credential",
   "credentials",
   "auth",
   "bearer",
   "jwt",
+  "session",
+  "sid",
+  "sessionid",
+  "sessionkey",
+  "sessioncookie",
+  "jsessionid",
+  "phpsessid",
+  "connectsid",
 ];
 
 /** Request/response body and header-bag keys that are never stored. */
@@ -77,9 +90,14 @@ export const DROPPED_BODY_KEYS: readonly string[] = [
 const SENSITIVE_KEY_SET = new Set(SENSITIVE_ATTR_KEYS.map(normalizeKey));
 const DROPPED_BODY_KEY_SET = new Set(DROPPED_BODY_KEYS.map(normalizeKey));
 
-/** Header/credential key suffixes that are always sensitive (e.g. x-auth-token, x-snag-ingest-key). */
-const SENSITIVE_KEY_SUFFIX =
-  /(?:token|secret|password|passwd|passphrase|apikey|privatekey|credential|credentials|authorization|cookie|setcookie|ingestkey|bearer|jwt|csrf|xsrf)$/;
+/**
+ * Credential words anywhere in a normalized key (covers prefixes/suffixes,
+ * camelCase and separators: aws_secret_access_key, my_client_secret,
+ * aws_signing_key, x-snag-ingest-key, ...). Plain "session" is kept only as an
+ * exact key so benign names like session_title are not dropped.
+ */
+const SENSITIVE_KEY_PART =
+  /(?:secret|token|password|passwd|pwd|passphrase|apikey|privatekey|cookie|authorization|credential|accesskey|secretkey|signingkey|encryptionkey|ingestkey|bearer|jwt|sessionid|sessionkey|sessioncookie|sessiontoken|jsessionid|phpsessid|csrftoken|xsrftoken)/;
 
 function normalizeKey(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -89,8 +107,7 @@ export function isSensitiveAttrKey(key: string): boolean {
   const normalized = normalizeKey(key);
   if (!normalized) return false;
   if (SENSITIVE_KEY_SET.has(normalized)) return true;
-  if (normalized.includes("authorization") || normalized.includes("cookie")) return true;
-  return SENSITIVE_KEY_SUFFIX.test(normalized);
+  return SENSITIVE_KEY_PART.test(normalized);
 }
 
 export function isDroppedBodyKey(key: string): boolean {
@@ -111,6 +128,7 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
     replacement: REDACTED_JWT,
   },
   { name: "sk-token", pattern: /\bsk-[A-Za-z0-9_-]{16,}\b/g, replacement: REDACTED },
+  { name: "stripe-proj-key", pattern: /\bsk-proj-[A-Za-z0-9_-]{16,}\b/g, replacement: REDACTED },
   {
     name: "github-token",
     pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
@@ -121,20 +139,93 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
   { name: "slack-token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, replacement: REDACTED },
   { name: "aws-access-key", pattern: /\bAKIA[0-9A-Z]{16}\b/g, replacement: REDACTED },
   { name: "google-api-key", pattern: /\bAIza[0-9A-Za-z_-]{30,}\b/g, replacement: REDACTED },
-  { name: "stripe-key", pattern: /\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b/g, replacement: REDACTED },
+  {
+    name: "stripe-key",
+    pattern: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g,
+    replacement: REDACTED,
+  },
+  {
+    name: "stripe-webhook",
+    pattern: /\bwhsec_[A-Za-z0-9+/=_-]{16,}\b/g,
+    replacement: REDACTED,
+  },
   { name: "snag-token", pattern: /\bsnag_ing_[A-Za-z0-9_-]{20,}\b/g, replacement: REDACTED },
 ];
 
 const HEADER_NAMES =
   "authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-snag-ingest-key";
 
+const SENSITIVE_QUERY_EXTRA = new Set([
+  "key",
+  "code",
+  "sig",
+  "signature",
+  "auth",
+  "session",
+  "sid",
+]);
+
+function isSensitiveQueryName(name: string): boolean {
+  const normalized = normalizeKey(name);
+  if (!normalized) return false;
+  if (SENSITIVE_QUERY_EXTRA.has(normalized)) return true;
+  return isSensitiveAttrKey(name);
+}
+
+/** Replaces the value of credential-looking key/value assignments, keeping JSON quotes. */
+function scrubCredentialAssignments(text: string): string {
+  const pattern =
+    /(["']?)([A-Za-z0-9_.-]{1,80})\1(\s*(?::|=)\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;&}]+)/g;
+  let output = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const keyQuote = match[1] ?? "";
+    const key = match[2] ?? "";
+    const separator = match[3] ?? "";
+    const value = match[4] ?? "";
+    if (!isSensitiveAttrKey(key)) {
+      // Keep scanning inside non-sensitive values (e.g. payload={"password":"..."}).
+      const keyEnd =
+        match.index + keyQuote.length + key.length + keyQuote.length + separator.length;
+      pattern.lastIndex = keyEnd > match.index ? keyEnd : match.index + 1;
+      if (pattern.lastIndex >= text.length) break;
+      continue;
+    }
+    let replacement: string;
+    if (value.startsWith('"') && value.endsWith('"')) {
+      replacement =
+        value.slice(1, -1) === REDACTED
+          ? match[0]
+          : `${keyQuote}${key}${keyQuote}${separator}"${REDACTED}"`;
+    } else if (value.startsWith("'") && value.endsWith("'")) {
+      replacement =
+        value.slice(1, -1) === REDACTED
+          ? match[0]
+          : `${keyQuote}${key}${keyQuote}${separator}'${REDACTED}'`;
+    } else {
+      replacement =
+        value === REDACTED ? match[0] : `${keyQuote}${key}${keyQuote}${separator}${REDACTED}`;
+    }
+    output += text.slice(lastIndex, match.index) + replacement;
+    lastIndex = pattern.lastIndex;
+  }
+  return lastIndex > 0 ? output + text.slice(lastIndex) : text;
+}
+
 function scrubPhone(match: string): string {
+  const trimmed = match.trim();
   const digits = match.replace(/\D/g, "");
   if (digits.length < 10 || digits.length > 15) return match;
   // Do not redact ISO dates or date-times such as 2026-12-29 10:00.
-  if (/^\d{4}-\d{2}-\d{2}/.test(match.trim())) return match;
-  const structured = match.trim().startsWith("+") || /[().\s-]/.test(match);
-  return structured ? REDACTED_PHONE : match;
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return match;
+  const structured = trimmed.startsWith("+") || /[(). \t-]/.test(trimmed);
+  if (structured) return REDACTED_PHONE;
+  // Plain contiguous 10 or 11 digit numbers (common local/US forms); longer
+  // contiguous numbers are left alone so epoch timestamps/ids are not mangled.
+  return (digits.length === 10 || digits.length === 11) && /^\d+$/.test(trimmed)
+    ? REDACTED_PHONE
+    : match;
 }
 
 /** Scrubs credentials, URLs, emails and phone-number-like strings out of text. */
@@ -142,17 +233,11 @@ export function redactText(value: string): string {
   if (!value) return value;
   let text = value;
 
-  // Authorization / Cookie header lines and inline key/value assignments.
+  // Authorization / Cookie headers, both on their own line and inline. The
+  // whole header value is redacted (including cookies after the first ';').
   text = text.replace(
-    new RegExp(`(^|[\\r\\n])([ \\t]*(?:${HEADER_NAMES})\\s*:\\s*)[^\\r\\n]*`, "gi"),
-    (_match, lead: string, prefix: string) => `${lead}${prefix}${REDACTED}`,
-  );
-  text = text.replace(
-    new RegExp(
-      `(["']?(?:${HEADER_NAMES})["']?\\s*[:=]\\s*)("[^"]*"|'[^']*'|(?:(?:Bearer|Basic)\\s+)?[^\\s,;}]+)`,
-      "gi",
-    ),
-    (_match, prefix: string) => `${prefix}${REDACTED}`,
+    new RegExp(`(^|[\\s,;{[(])(${HEADER_NAMES})\\b\\s*:\\s*[^\\r\\n]*`, "gi"),
+    (_match, lead: string, name: string) => `${lead}${name}: ${REDACTED}`,
   );
   text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, (_match, scheme: string) => {
     return `${scheme} ${REDACTED}`;
@@ -163,17 +248,27 @@ export function redactText(value: string): string {
     return `${scheme}${REDACTED}@`;
   });
   text = text.replace(
-    /([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|key|secret|password|passwd|pwd|sig|signature|auth|code)=)[^&#\s]*/gi,
-    (_match, prefix: string) => `${prefix}${REDACTED}`,
+    /([?&])([A-Za-z0-9_.-]{1,64})=([^&#\s]*)/g,
+    (match: string, separator: string, name: string, rawValue: string) => {
+      if (!isSensitiveQueryName(name)) return match;
+      if (rawValue === REDACTED || rawValue === encodeURIComponent(REDACTED)) return match;
+      return `${separator}${name}=${REDACTED}`;
+    },
   );
 
   for (const rule of SECRET_PATTERNS) {
     text = text.replace(rule.pattern, rule.replacement);
   }
 
+  // Generic credential assignments/JSON: password=..., "token":"...", etc.
+  text = scrubCredentialAssignments(text);
+
   // Email addresses and phone-number-like sequences.
   text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g, REDACTED_EMAIL);
-  text = text.replace(/(?:\+?\d[\d().\-\s]{7,}\d)/g, scrubPhone);
+  text = text.replace(
+    /(?<![A-Za-z0-9_])(?:(?:\+?\d)|\(\d)[\d(). \t-]{7,}\d(?![A-Za-z0-9_])/g,
+    scrubPhone,
+  );
   return text;
 }
 

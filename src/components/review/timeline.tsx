@@ -40,6 +40,10 @@ export function Timeline({
   const visibleTicks = logTicks.filter((tick) => tick.atMs <= Math.max(1, duration));
   const errorTicks = visibleTicks.filter((tick) => tick.level === "error").length;
   const warnTicks = visibleTicks.filter((tick) => tick.level === "warn").length;
+  const shortMessage = (text: string) => {
+    const clean = text.replace(/\s+/g, " ").trim();
+    return clean.length > 120 ? `${clean.slice(0, 119)}…` : clean;
+  };
   return (
     <div className="space-y-2">
       <div className="relative h-14">
@@ -106,8 +110,9 @@ export function Timeline({
             <button
               key={tick.eventId}
               type="button"
-              aria-label={`${tick.level === "error" ? "Error" : "Warning"} log at ${formatTime(tick.atMs)}: ${tick.message}`}
-              title={`${tick.level === "error" ? "Error" : "Warning"} log at ${formatTime(tick.atMs)} — ${tick.message}`}
+              tabIndex={-1}
+              aria-label={`${tick.level === "error" ? "Error" : "Warning"} log at ${formatTime(tick.atMs)}: ${shortMessage(tick.message)}`}
+              title={`${tick.level === "error" ? "Error" : "Warning"} log at ${formatTime(tick.atMs)} — ${shortMessage(tick.message)}`}
               onClick={() => onSeek(tick.atMs)}
               style={place(tick.atMs)}
               className="absolute top-11 flex h-3 w-3 -translate-x-1/2 cursor-pointer items-center justify-center focus-visible:outline-2 focus-visible:outline-ring"

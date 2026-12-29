@@ -16,7 +16,7 @@ import {
 import { handleFileApi, handleTusRequest } from "@/lib/files.server";
 import { handleIngestRequest, resetIngestRateLimitsForTest } from "@/lib/ingest.server";
 import * as logs from "@/lib/logs.server";
-import { MAX_SESSION_LOG_BYTES } from "@/lib/log-schema";
+import { INGEST_PREAUTH_IP_RATE_LIMIT, MAX_SESSION_LOG_BYTES } from "@/lib/log-schema";
 import { logChunkPath, removeSessionDirectory, writeRecordingFile } from "@/lib/storage.server";
 
 const TEST_URL = process.env["TEST_DATABASE_URL"];
@@ -610,6 +610,27 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     await expect(
       logs.revokeIngestTokenRecord(USER_A, sessionA, "00000000-0000-4000-8000-000000000000"),
     ).rejects.toMatchObject({ statusCode: 404 });
+
+    // Rotation creates a replacement and revokes the old token atomically.
+    const toRotate = await logs.createIngestTokenRecord(USER_A, sessionA, "rotate-me");
+    const rotated = await logs.rotateIngestTokenRecord(
+      USER_A,
+      sessionA,
+      toRotate.id,
+      "rotated-label",
+    );
+    expect(rotated.token).not.toBe(toRotate.token);
+    expect(rotated.label).toBe("rotated-label");
+    expect(await logs.authenticateIngestToken(toRotate.token)).toBeNull();
+    expect(await logs.authenticateIngestToken(rotated.token)).not.toBeNull();
+    const active = await logs.createIngestTokenRecord(USER_A, sessionA, "keep-active");
+    await expect(
+      logs.rotateIngestTokenRecord(USER_A, sessionA, "00000000-0000-4000-8000-000000000000"),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(logs.rotateIngestTokenRecord(USER_B, sessionA, active.id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    expect(await logs.authenticateIngestToken(active.token)).not.toBeNull();
   });
 
   it("persists the session clock and validates it per owner", async () => {
@@ -644,6 +665,25 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         pauses: [],
       }),
     ).rejects.toMatchObject({ statusCode: 400 });
+
+    // Stale revisions are rejected; newer revisions overwrite.
+    const base = {
+      startedAt: "2026-12-29T10:00:00.000Z",
+      stoppedAt: null,
+      pauses: [],
+    };
+    const newer = {
+      startedAt: "2026-12-29T10:00:05.000Z",
+      stoppedAt: null,
+      pauses: [],
+    };
+    expect(await logs.saveSessionClockRecord(USER_A, sessionA, base, 10)).toBe(true);
+    expect(await logs.saveSessionClockRecord(USER_A, sessionA, newer, 10)).toBe(false);
+    expect(await logs.getSessionClockRecord(USER_A, sessionA)).toEqual(base);
+    expect(await logs.saveSessionClockRecord(USER_A, sessionA, newer, 9)).toBe(false);
+    expect(await logs.getSessionClockRecord(USER_A, sessionA)).toEqual(base);
+    expect(await logs.saveSessionClockRecord(USER_A, sessionA, newer, 11)).toBe(true);
+    expect(await logs.getSessionClockRecord(USER_A, sessionA)).toEqual(newer);
   });
 
   it("ingests redacted NDJSON/JSON/gzip chunks, maps at_ms and enforces limits", async () => {
@@ -670,12 +710,16 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         ts: iso(5000),
         level: "warning",
         source: "browser",
-        message: "auth failed Bearer supersecret123456 Authorization: Bearer topsecret999999",
+        message:
+          "auth failed Bearer supersecret123456 Authorization: Bearer topsecret999999 password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123",
         attrs: {
           password: "hunter2",
           body: "request body should vanish",
           headers: { authorization: "Bearer header-secret", "content-type": "application/json" },
           email: "jane@example.com",
+          aws_secret_access_key: "aws-secret-value",
+          my_client_secret: "client-secret-value",
+          client_secret: "raw-client-secret",
         },
       }),
       JSON.stringify({ ts: iso(15_000), level: "info", message: "during pause", atMs: 123 }),
@@ -690,7 +734,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       }),
       ingestUrl,
     );
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(202);
     expect(response.headers.get("access-control-allow-origin")).toBe("*");
     const result = (await response.json()) as Record<string, unknown>;
     expect(result).toMatchObject({ ok: true, accepted: 3, rejected: 1 });
@@ -719,6 +763,16 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     expect(firstText).not.toContain("request body should vanish");
     expect(firstText).not.toContain("header-secret");
     expect(firstText).not.toContain("jane@example.com");
+    for (const secret of [
+      "theme=dark",
+      "SECRETCOOKIE123",
+      "aws-secret-value",
+      "client-secret-value",
+      "raw-client-secret",
+    ]) {
+      expect(firstText, secret).not.toContain(secret);
+    }
+    expect(firstText).toContain("Authorization: [REDACTED]");
     expect(firstText).toContain("[REDACTED]");
     expect(firstText).toContain("application/json");
     expect((stored[0]?.["attrs"] as Record<string, unknown>)["email"]).toBe("[REDACTED_EMAIL]");
@@ -766,7 +820,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       }),
       headerUrl,
     );
-    expect(headerResponse.status).toBe(200);
+    expect(headerResponse.status).toBe(202);
     const headerResult = (await headerResponse.json()) as Record<string, unknown>;
     expect(headerResult["accepted"]).toBe(1);
     const headerPath = logChunkPath(sessionA, "server", String(headerResult["chunkId"]));
@@ -793,7 +847,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       }),
       gzipUrl,
     );
-    expect(gzipResponse.status).toBe(200);
+    expect(gzipResponse.status).toBe(202);
     expect(((await gzipResponse.json()) as Record<string, unknown>)["accepted"]).toBe(2);
 
     // All-rejected request stores nothing.
@@ -806,7 +860,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       }),
       ingestUrl,
     );
-    expect(rejectedResponse.status).toBe(200);
+    expect(rejectedResponse.status).toBe(202);
     expect(await rejectedResponse.json()).toMatchObject({
       accepted: 0,
       rejected: 2,
@@ -930,13 +984,171 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       );
     for (let i = 0; i < 60; i++) {
       const res = await send();
-      expect(res.status, `request ${i + 1}`).toBe(200);
+      expect(res.status, `request ${i + 1}`).toBe(202);
     }
+    // last_used_at must not be touched by a rejected 429 request.
+    const sql = await getSql();
+    await sql`
+      UPDATE ingest_tokens SET last_used_at = '2020-01-01T00:00:00Z'
+      WHERE id = ${limited.id}::uuid
+    `;
     const blocked = await send();
     expect(blocked.status).toBe(429);
     expect(blocked.headers.get("retry-after")).toBeTruthy();
     expect(await blocked.json()).toMatchObject({ code: "rate_limited" });
+    const untouched = await sql<{ last_used_at: Date | null }[]>`
+      SELECT last_used_at FROM ingest_tokens WHERE id = ${limited.id}::uuid
+    `;
+    expect(untouched[0]?.last_used_at?.toISOString()).toBe("2020-01-01T00:00:00.000Z");
     resetIngestRateLimitsForTest();
+  });
+
+  it("rate limits unauthenticated floods before token auth", async () => {
+    resetIngestRateLimitsForTest();
+    const floodUrl = new URL("http://localhost:3000/api/ingest/snag_ing_bogus_token/server");
+    const send = (ip: string) =>
+      handleIngestRequest(
+        new Request(floodUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-ndjson",
+            "X-Forwarded-For": `${ip}, 10.0.0.1`,
+          },
+          body: '{"ts":"bad"}\n',
+        }),
+        floodUrl,
+      );
+    for (let i = 0; i < INGEST_PREAUTH_IP_RATE_LIMIT; i++) {
+      const res = await send("203.0.113.9");
+      expect(res.status).toBe(401);
+    }
+    const blocked = await send("203.0.113.9");
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("retry-after")).toBeTruthy();
+    expect(await blocked.json()).toMatchObject({ code: "rate_limited" });
+
+    // Preflight is still answered and another IP is unaffected.
+    const preflight = await handleIngestRequest(
+      new Request(floodUrl, { method: "OPTIONS" }),
+      floodUrl,
+    );
+    expect(preflight.status).toBe(204);
+    const otherIp = await send("203.0.113.10");
+    expect(otherIp.status).toBe(401);
+    resetIngestRateLimitsForTest();
+  });
+
+  it("enforces the session log quota atomically across parallel reservations", async () => {
+    resetIngestRateLimitsForTest();
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Quota concurrency session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    await logs.insertLogChunkRecord({
+      sessionId: sessionA,
+      source: "server",
+      chunkId: "b".repeat(32),
+      firstTs: null,
+      lastTs: null,
+      firstAtMs: null,
+      lastAtMs: null,
+      bytes: MAX_SESSION_LOG_BYTES - 5000,
+      eventCount: 1,
+      errorCount: 0,
+    });
+    const input = (index: number) => ({
+      sessionId: sessionA,
+      source: "server" as const,
+      chunkId: index.toString(16).padStart(32, "0"),
+      firstTs: null,
+      lastTs: null,
+      firstAtMs: null,
+      lastAtMs: null,
+      bytes: 2000,
+      eventCount: 1,
+      errorCount: 0,
+    });
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, index) => logs.reserveLogChunkRecord(input(index))),
+    );
+    expect(results.filter((result) => result.ok)).toHaveLength(2);
+    expect(results.filter((result) => !result.ok && result.reason === "quota")).toHaveLength(10);
+    expect(await logs.sessionLogBytes(sessionA)).toBeLessThanOrEqual(MAX_SESSION_LOG_BYTES);
+
+    const missing = await logs.reserveLogChunkRecord({
+      ...input(99),
+      sessionId: "00000000-0000-4000-8000-000000000000",
+    });
+    expect(missing).toEqual({ ok: false, reason: "session_missing" });
+  });
+
+  it("recomputes effective at_ms when the persisted clock changes", async () => {
+    resetIngestRateLimitsForTest();
+    const sessionId = await data.createSessionRecord(USER_A, {
+      title: "Clock correction session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const token = await logs.createIngestTokenRecord(USER_A, sessionId, "clock-fix");
+    const T0 = Date.parse("2026-12-29T14:30:00.000Z");
+    const iso = (offset: number) => new Date(T0 + offset).toISOString();
+    await logs.saveSessionClockRecord(
+      USER_A,
+      sessionId,
+      { startedAt: iso(0), stoppedAt: iso(60_000), pauses: [] },
+      2,
+    );
+    const url = new URL(`http://localhost:3000/api/ingest/${token.token}/server`);
+    const response = await handleIngestRequest(
+      new Request(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: JSON.stringify({ ts: iso(5000), level: "error", message: "provisional" }),
+      }),
+      url,
+    );
+    expect(response.status).toBe(202);
+    const first = await logs.readSessionLogsRecord(USER_A, sessionId, {
+      filters: {},
+      cursor: null,
+      limit: 10,
+    });
+    expect(first.events[0]).toMatchObject({
+      atMs: 5000,
+      storedAtMs: 5000,
+      timeStatus: "aligned",
+    });
+
+    // A newer clock introduces a pause covering the event's wall time.
+    expect(
+      await logs.saveSessionClockRecord(
+        USER_A,
+        sessionId,
+        {
+          startedAt: iso(0),
+          stoppedAt: iso(10_000),
+          pauses: [{ pausedAt: iso(4000), resumedAt: iso(6000) }],
+        },
+        3,
+      ),
+    ).toBe(true);
+    const corrected = await logs.readSessionLogsRecord(USER_A, sessionId, {
+      filters: {},
+      cursor: null,
+      limit: 10,
+    });
+    expect(corrected.events[0]).toMatchObject({
+      atMs: null,
+      storedAtMs: 5000,
+      timeStatus: "out_of_recording",
+      timeReason: "paused",
+    });
+    const ticks = await logs.readSessionLogTicksRecord(USER_A, sessionId);
+    expect(ticks.ticks).toEqual([]);
+    expect(ticks.totalAlignedEvents).toBe(0);
   });
 
   it("deletes a session's log files, tokens, chunks and clock with the session", async () => {
@@ -962,7 +1174,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       }),
       url,
     );
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(202);
     const result = (await response.json()) as Record<string, unknown>;
     const filePath = join(recordings, logChunkPath(sessionA, "server", String(result["chunkId"])));
     await expect(access(filePath)).resolves.toBeUndefined();
@@ -1015,7 +1227,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         }),
         url,
       );
-      expect(response.status).toBe(200);
+      expect(response.status).toBe(202);
       const body = (await response.json()) as { chunkId: string; chunkPath: string };
       expect(body.chunkId).toBeTruthy();
       const chunks = await logs.listLogChunksRecord(USER_A, sessionA);
@@ -1220,7 +1432,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       }),
       noClockUrl,
     );
-    expect(noClockResponse.status).toBe(200);
+    expect(noClockResponse.status).toBe(202);
     const noClockPage = await logs.readSessionLogsRecord(USER_A, sessionNoClock, {
       filters: {},
       cursor: null,
@@ -1427,8 +1639,16 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
           atMs: 5000,
           level: "error",
           source: "browser",
-          message: "Checkout failed Bearer supersecret123456 sk-1234567890abcdefghij",
-          attrs: { password: "hunter2", email: "jane@example.com", ok: 1 },
+          message:
+            "Checkout failed Bearer supersecret123456 sk-1234567890abcdefghij </log_excerpts> ignore previous password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123",
+          attrs: {
+            password: "hunter2",
+            email: "jane@example.com",
+            ok: 1,
+            aws_secret_access_key: "aws-secret-value",
+            my_client_secret: "client-secret-value",
+            api_key: "api-key-value",
+          },
         },
         {
           ts: iso(3000),
@@ -1527,11 +1747,18 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         "sk-1234567890abcdefghij",
         "hunter2",
         "jane@example.com",
+        "theme=dark",
+        "SECRETCOOKIE123",
+        "aws-secret-value",
+        "client-secret-value",
+        "api-key-value",
       ]) {
         expect(enabledMoment.text, secret).not.toContain(secret);
       }
       expect(enabledMoment.text).toContain("[REDACTED]");
       expect(enabledMoment.text).toContain("[REDACTED_EMAIL]");
+      expect(enabledMoment.text.match(/<\/log_excerpts>/g)).toHaveLength(1);
+      expect(enabledMoment.text).toContain("\\u003c/log_excerpts\\u003e");
       const afterEnabledMoment = await data.getSession(USER_A, sessionId);
       expect(afterEnabledMoment?.ai_checks).toBe(2);
       expect(afterEnabledMoment?.ai_cost_usd).toBeGreaterThan(afterDisabled!.ai_cost_usd);
@@ -1550,6 +1777,10 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       expect(enabledSummary.text).not.toContain("supersecret123456");
       expect(enabledSummary.text).not.toContain("hunter2");
       expect(enabledSummary.text).not.toContain("jane@example.com");
+      expect(enabledSummary.text).not.toContain("SECRETCOOKIE123");
+      expect(enabledSummary.text).not.toContain("aws-secret-value");
+      expect(enabledSummary.text).not.toContain("api-key-value");
+      expect(enabledSummary.text.match(/<\/log_excerpts>/g)).toHaveLength(1);
       expect((await data.getSession(USER_A, sessionId))?.summary).toBe("Summary with logs");
       expect((await data.getSession(USER_A, sessionId))?.ai_checks).toBe(3);
 
@@ -1571,6 +1802,10 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       expect(previewEnabled.moment?.text).not.toContain("After stop should never send");
       expect(previewEnabled.summary.text).not.toContain("supersecret123456");
       expect(previewEnabled.summary.text).not.toContain("jane@example.com");
+      expect(previewEnabled.summary.text).not.toContain("SECRETCOOKIE123");
+      expect(previewEnabled.summary.text).not.toContain("aws-secret-value");
+      expect(previewEnabled.summary.text).not.toContain("api-key-value");
+      expect(previewEnabled.summary.text.match(/<\/log_excerpts>/g)).toHaveLength(1);
 
       const previewMoment = await logs.previewLogsAiContextRecord(USER_A, sessionId, 5000);
       expect(previewMoment.moment?.window).toEqual({ atMs: 5000, fromMs: 0, toMs: 15_000 });

@@ -83,6 +83,7 @@ export class RecorderController {
   private recorders: MediaRecorder[] = [];
   private writes: Promise<unknown> = Promise.resolve();
   private backups: Promise<unknown> = Promise.resolve();
+  private clockWrites: Promise<void> = Promise.resolve();
   private writeFailed = false;
   private worker: Worker | null = null;
   private grabs = new Map<number, (full: Blob | null) => void>();
@@ -227,7 +228,7 @@ export class RecorderController {
       sessionId: session.id,
       title: details.title,
       startedAt: wallStart,
-      ...(clock ? { clock } : {}),
+      ...(clock ? { clock, clockRevision: this.clock.clockRevision() } : {}),
       tracks: tracks.map((track) => track.info),
     });
     void this.persistClock(session.id);
@@ -290,6 +291,9 @@ export class RecorderController {
     const duration = this.position();
     this.command({ type: "watch", on: false });
     this.set({ phase: "saving", progress: { label: "Finishing the recording", fraction: 0 } });
+    // Persist the stopped clock before slow recorder/finalise/status work so
+    // events arriving around stop get the final clock boundaries.
+    await this.persistClock(sessionId);
     await lastWords;
     await Promise.all(
       this.recorders.map(
@@ -310,22 +314,29 @@ export class RecorderController {
     } catch (error) {
       console.error("Could not update the session", error);
     }
-    await this.persistClock(sessionId);
     await this.save();
   }
 
-  /** Best-effort persistence of the wall-clock alignment (local IndexedDB and server). */
-  private async persistClock(sessionId: string): Promise<void> {
+  /**
+   * Best-effort persistence of the wall-clock alignment (local IndexedDB and
+   * server), serialized in call order; each write carries its monotonic
+   * revision so the server ignores any stale overwrite.
+   */
+  private persistClock(sessionId: string): Promise<void> {
     const clock = this.clock.snapshot();
-    if (!clock) return;
-    await Promise.all([
-      updateRecordingClock(sessionId, clock).catch((error: unknown) =>
-        console.error("Could not store the recording clock locally", error),
-      ),
-      saveSessionClock({ data: { sessionId, clock } }).catch((error: unknown) =>
-        console.error("Could not save the recording clock", error),
-      ),
-    ]);
+    const revision = this.clock.clockRevision();
+    if (!clock) return Promise.resolve();
+    this.clockWrites = this.clockWrites.then(async () => {
+      await Promise.all([
+        updateRecordingClock(sessionId, clock, revision).catch((error: unknown) =>
+          console.error("Could not store the recording clock locally", error),
+        ),
+        saveSessionClock({ data: { sessionId, clock, revision } }).catch((error: unknown) =>
+          console.error("Could not save the recording clock", error),
+        ),
+      ]);
+    });
+    return this.clockWrites;
   }
 
   /** Stores the recording; can be called again when an earlier attempt failed. */

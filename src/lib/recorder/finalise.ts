@@ -65,7 +65,13 @@ async function persistLocalClock(
   }
   if (!clock) return;
   try {
-    await saveSessionClock({ data: { sessionId, clock } });
+    await saveSessionClock({
+      data: {
+        sessionId,
+        clock,
+        ...(typeof local?.clockRevision === "number" ? { revision: local.clockRevision } : {}),
+      },
+    });
   } catch (error) {
     console.error("Could not save the recording clock", error);
   }

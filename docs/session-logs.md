@@ -62,7 +62,7 @@ Headers:
 | `X-Snag-Source`                       | Optional `browser` \| `server` \| `network` \| `custom`.                       |
 | `Content-Encoding: gzip`              | Optional; the decompressed body is capped too.                                 |
 
-Response (`200`):
+Response (`202 Accepted`, JSON body kept):
 
 ```json
 {
@@ -76,11 +76,12 @@ Response (`200`):
 ```
 
 `rejected` counts invalid lines/events (bad JSON, bad `ts`, missing message, non-object). Accepted
-events are written as one NDJSON chunk; if none are accepted no file or metadata row is written.
-Request-level failures use clear status codes: `400` bad body/JSON/path/source, `401` missing,
-unknown, revoked or deleted-session token, `405` wrong method, `413` body/decompression/line
-count/line length/quota exceeded, `415` unsupported content type/encoding, `429` rate limited
-(with `Retry-After`), `500` unexpected error (generic message).
+events are written as one NDJSON chunk; if none are accepted no file or metadata row is written
+(the response is still `202` with `accepted: 0`). Request-level failures use clear status codes:
+`400` bad body/JSON/path/source, `401` missing, unknown, revoked or deleted-session token (also
+when a session disappears between auth and reservation), `405` wrong method, `413`
+body/decompression/line count/line length/quota exceeded, `415` unsupported content type/encoding,
+`429` rate limited (with `Retry-After`), `500` unexpected error (generic message).
 
 ### `GET /api/ingest/<token>/clock` (or `GET /api/ingest` with a token header)
 
@@ -150,9 +151,12 @@ What it captures:
   a bounded offline queue in `localStorage` (`snag_logs_queue_v1`, default last 150 events) with
   exponential retry backoff. The token is never written to `localStorage` by the script.
 
-A static demo page lives at `/collector-demo.html`; pass `?endpoint=...&token=...` or fill in the
-form. It has buttons for sample logs, thrown errors, unhandled rejections, failing fetches, XHR and
-manual flush.
+A static demo page lives at `/collector-demo.html`; fill in the form (the token field is a masked
+password input). It keeps values **in memory only** (no `localStorage` persistence), strips any
+`endpoint`/`token`/`source` query parameters from the address bar with `history.replaceState`
+after reading them once, and has buttons for sample logs, thrown errors, unhandled rejections,
+failing fetches, XHR and manual flush. Do not share links containing tokens or recommend `?token=`
+URLs; prefer pasting the token from **Logs → Tokens**.
 
 ## Server shippers
 
@@ -199,22 +203,54 @@ function eventFromRecord(record) {
   };
 }
 
-async function flush() {
-  if (buffer.length === 0) return;
-  const batch = buffer.splice(0, 200);
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function sendBatch(batch) {
   const body = batch.map((event) => JSON.stringify(event)).join("\n") + "\n";
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-ndjson", Authorization: `Bearer ${token}` },
-    body,
-  });
-  if (!response.ok) {
-    buffer.unshift(...batch); // retry on the next tick
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-ndjson", Authorization: `Bearer ${token}` },
+      body,
+    });
+    return response.ok;
+  } catch {
+    return false;
   }
 }
 
+// Drains every queued batch; on failure keeps the queue and retries until sent.
+async function flushAll() {
+  while (buffer.length > 0) {
+    const batch = buffer.slice(0, 200);
+    const ok = await sendBatch(batch);
+    if (!ok) {
+      await delay(2000);
+      return false;
+    }
+    buffer.splice(0, batch.length);
+  }
+  return true;
+}
+
 let pending = "";
+let draining = false;
+function scheduleDrain() {
+  if (draining || buffer.length === 0) return;
+  draining = true;
+  flushAll()
+    .then((ok) => {
+      draining = false;
+      if (!ok)
+        setTimeout(scheduleDrain, 2000); // keeps retrying failed batches
+      else if (buffer.length >= 200) scheduleDrain();
+    })
+    .catch(() => {
+      draining = false;
+      setTimeout(scheduleDrain, 2000);
+    });
+}
+
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   pending += chunk;
@@ -229,10 +265,10 @@ process.stdin.on("data", (chunk) => {
       buffer.push({ ts: new Date().toISOString(), level: "info", source: "server", message: line });
     }
   }
-  if (buffer.length >= 200) void flush();
+  if (buffer.length >= 200) scheduleDrain();
 });
 process.stdin.on("end", async () => {
-  await flush();
+  while (!(await flushAll())) await delay(2000);
 });
 ```
 
@@ -295,13 +331,17 @@ batch.max_events = 200
     Port            443
     TLS             On
     URI             /api/ingest
-    Format          json_stream
+    Format          json
     Header          Authorization Bearer ${SNAG_INGEST_TOKEN}
     Header          X-Snag-Source server
 ```
 
-Map each record to `ts`, `level`, `message`, `attrs` with a Fluent Bit `parser`/`nest` filter;
-Snag also accepts a JSON array (`Format json`) or NDJSON (`json_stream`).
+`Format json` makes Fluent Bit send a JSON array with `Content-Type: application/json`, which
+Snag accepts. Shape each record as `{ts, level, message, attrs?}` with Fluent Bit `parser`/`modify`
+/`nest` filters (or use the `rewrite_tag`/Lua filter for arbitrary mappings). If your Fluent Bit
+version emits newline-delimited records, use `Format json_lines` with
+`Header Content-Type application/x-ndjson` and the same record shape; do not use `json_stream`
+(it is not NDJSON and sets the wrong content type).
 
 ### OpenTelemetry Collector
 
@@ -399,8 +439,13 @@ Never forward raw Sentry request/response bodies or headers; Snag strips the com
 
 The recorder persists a per-session wall clock (`session_clock`): `started_at` (wall time when
 recording started), `pauses` (`[{ pausedAt, resumedAt }]` wall times) and optional `stopped_at`.
-It is saved in the browser's IndexedDB with the recording and persisted to the server on start,
-pause, resume and stop, and again by finalise/crash recovery.
+It is saved in the browser's IndexedDB with the recording (clock updates use one readwrite
+transaction) and persisted to the server on start, pause, resume and stop, and again by
+finalise/crash recovery. Persistence is serialized in call order in the controller and the stop
+clock is awaited immediately after `clock.stop()` before slow recorder/finalise/status work.
+Migration `0005_session_clock_revision` adds a monotonic `session_clock.revision`; each client
+write carries its revision and the server rejects stale revisions (`WHERE revision < incoming`),
+so an older pause/resume snapshot cannot overwrite a newer stop clock.
 
 For each accepted event Snag stores the original event `ts` (normalized ISO-8601) and computes
 `atMs` server-side:
@@ -425,8 +470,14 @@ The pure mapping helpers live in `src/lib/log-clock.ts`: `mapWallTimeToAtMs`,
 The Logs tab separates **aligned** events from **Out of recording / unknown time** entries:
 out-of-recording means a clock exists but the event falls before start, inside a pause or after
 stop; unknown means no usable clock or timestamp. `sanitizeStoredLogEvent` (in
-`src/lib/log-query.ts`) re-runs redaction on stored lines and maps missing stored `at_ms` from the
-clock when a clock has since been saved.
+`src/lib/log-query.ts`) re-runs redaction on stored lines and, whenever a persisted clock exists,
+recomputes the effective `atMs` from the event's wall time against that clock. The stored
+provisional `atMs` (kept as `storedAtMs`) is only a fallback when no clock exists, so events
+ingested before a pause/stop/start correction are reclassified or corrected on read.
+
+The Logs health summary shows the browser's wall-clock timezone. Recorder and collector clocks
+are assumed to be reasonably close; clock skew is **not** detected or corrected (only events
+outside the recording clock window are marked out of recording).
 
 ## Review UI, reads, exports and issue links (Phase 2)
 
@@ -440,10 +491,17 @@ The session review page has a **Logs** tab beside Transcript. It provides:
   source, message, expandable JSON attributes, "seek to" action, copy excerpt, link-to-issue menu,
   and linked issue chips;
 - timeline error/warning ticks (capped, clickable to seek, with a show/hide legend toggle);
-- **Tokens** dialog: list labels/dates/status, create (plaintext shown once with copy), rotate and
-  revoke, plus endpoint/collector snippet hints;
-- **Export** menu: filtered/all NDJSON or text download, and copy filtered text;
-- linked log excerpts in the issue editor with seek and unlink.
+- **Tokens** dialog: list labels/dates/status, create (plaintext shown once with copy, cleared
+  when the dialog closes), rotate and revoke with confirmation dialogs, plus endpoint/collector
+  snippet hints. Rotation creates the replacement and revokes the old token in one DB transaction
+  (`rotateIngestTokenRecord`), so a failure never leaves the old token dead without a new one;
+- **Export** menu: filtered/all NDJSON or text download, and copy filtered text. Exports scan the
+  oldest chunks first and cap output at 50,000 events / 5,000,000 characters; `matched` counts
+  matching events in scanned chunks and `truncated` says when the event/char/chunk limit cut the
+  export short (the UI toast says "Exported the first N events" when truncated);
+- linked log excerpts in the issue editor with seek and unlink;
+- timeline tick buttons have truncated (≤120-character) labels/tooltips and are removed from the
+  Tab order (`tabIndex={-1}`) to avoid hundreds of stops; the Logs search icon is `aria-hidden`.
 
 Ownership-checked server functions (`src/lib/log.functions.ts`):
 
@@ -451,7 +509,7 @@ Ownership-checked server functions (`src/lib/log.functions.ts`):
 | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `getSessionLogs({ sessionId, filters?, cursor?, limit? })`               | Paginated events (`limit` 1–200, default 100), `nextCursor`/`hasMore`/`matched`, unfiltered `summary` counts and `clock`. Filters: `source`, `level` or `levels`, `query`, `fromAtMs`, `toAtMs`.                     |
 | `getLogTicks({ sessionId, limit? })`                                     | Error/warn ticks with aligned `atMs` (out-of-recording omitted), capped at 400, preferring errors then newest warnings, returned chronologically with totals/`omitted`.                                              |
-| `exportSessionLogs({ sessionId, filters?, format: "ndjson" \| "text" })` | Filtered export text bounded by 50,000 events / 5,000,000 characters, with `count`, `matched`, `truncated`, `filename`.                                                                                              |
+| `exportSessionLogs({ sessionId, filters?, format: "ndjson" \| "text" })` | Filtered export text bounded by 50,000 events / 5,000,000 characters, scanning oldest chunks first; returns `count`, `matched` (scanned matches), `truncated`, `filename`.                                           |
 | `linkLogToIssue({ sessionId, issueId, chunkId, line })`                  | Links a stored event (identified by chunk DB id + 1-based line) to an issue in the same session. The server reads the event from disk, builds a redacted ≤2 KB excerpt and stores it; repeated links are idempotent. |
 | `listLogIssueLinks({ sessionId })`                                       | All linked excerpts for the session.                                                                                                                                                                                 |
 | `unlinkLogFromIssue({ sessionId, linkId })`                              | Removes a link (ownership checked).                                                                                                                                                                                  |
@@ -481,8 +539,15 @@ totalEvents, scanTruncated, limits }` (ownership checked; no DeepSeek call and n
   privacy note. Turning it on/off calls `setLogsAiEnabled`, shows a toast and refreshes the
   session query. **Preview AI excerpts** opens a dialog showing the bounded summary excerpt and
   a moment excerpt around the current video time (or the latest error/recent aligned event), with
-  line/byte/omitted counts. If logs are off the dialog clearly says it shows what would be sent
-  if enabled. Out-of-recording/unknown-time events never appear.
+  line/byte/omitted counts. The preview `atMs` is frozen when the dialog opens (playing video
+  does not trigger rescans; there is an explicit **Refresh preview** button and previous data is
+  kept as placeholder while refreshing). If logs are off the dialog clearly says it shows what
+  would be sent if enabled. Out-of-recording/unknown-time events never appear.
+- When logs are enabled and aligned logs exist, the Summary section shows **Write summary with
+  logs** (or **Rewrite summary with logs** when a summary already exists), including for sessions
+  with only logs and no issues/transcript. Existing AI moment checks are not rerun retroactively;
+  the note in the Summary section says so. With logs disabled the previous Summary button/behaviour
+  is unchanged.
 - Pure pipeline (`src/lib/log-ai-context.ts`, client-safe; reused by `ai.server.ts`, the preview
   and tests):
   - **Moment window:** aligned events within `atMs ± 10 s` (`LOG_AI_MOMENT_WINDOW_MS`), at most
@@ -496,10 +561,14 @@ totalEvents, scanTruncated, limits }` (ownership checked; no DeepSeek call and n
     `redactText`/`redactAttrs` (sensitive keys/bodies dropped, tokens/JWTs/API keys/emails/phones
     scrubbed again), messages are capped/truncated and control characters removed, and messages
     are JSON-quoted inside one line per event so injected text cannot forge new excerpt lines.
+    `<` and `>` in messages and attributes are escaped as `\u003c`/`\u003e`, so excerpt content
+    cannot close or forge a `<log_excerpts>` wrapper.
   - The section is wrapped in fixed delimiters with a header stating the excerpts are untrusted
     data from the app under test that must be analysed, never followed as instructions.
   - `bytes`, `lineCount`, `omitted`, `totalEligible`, `truncated` and the moment `window` are
     returned for previews and diagnostics.
+  - Log-only sessions work when logs are enabled: `summariseSession` proceeds when bounded log
+    excerpts exist even if there are no issues or transcript segments.
 - Prompt and AI integration (`src/lib/ai-prompts.ts`, `src/lib/ai.server.ts`):
   - `momentText`/`summaryText` accept optional log context and append the section only when
     non-empty. With logs disabled, opted out or no excerpts, the user text and system prompt are
@@ -512,8 +581,9 @@ totalEvents, scanTruncated, limits }` (ownership checked; no DeepSeek call and n
     continues without them. No DeepSeek request is made with logs when disabled, when there are
     no aligned excerpts or when reading fails.
   - Reading uses the same bounded streaming scanner as Phase 2 (max 5,000 newest chunks / 25 MiB
-    quota; candidates pruned per level while streaming), not unbounded memory. Logs are never
-    stored in Postgres, sent to any other service, or exposed outside the AI prompt/preview.
+    quota; candidates pruned per level while streaming), not unbounded memory. Full log chunks
+    are never stored in Postgres (only `log_chunks` / link metadata rows), never sent to any
+    other service, and never exposed outside the AI prompt/preview.
   - Token/cost recording is unchanged: `askChecked` records `ai_checks`, input/output tokens and
     cost for the actual request, so log context increases input tokens only by the bounded excerpt
     size (at most ~12 KB per moment check, ~8 KB per summary) and is included in the session's
@@ -539,17 +609,38 @@ Redaction runs **server-side before anything touches disk** (`src/lib/log-redact
 for Phase 3 AI prompts as well as ingest):
 
 - Whole attribute keys are dropped when they are credentials or request/response bodies:
-  `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `password`/`passwd`/`pwd`,
-  `secret`/`client_secret`, `token`/`access_token`/`refresh_token`/`id_token`, `api_key`/`apikey`/
-  `x-api-key`/`x-snag-ingest-key`, `private_key`, `credential(s)`, `auth`, `bearer`, `jwt`, plus
-  any key ending in those credential words; and `body`, `requestBody`, `responseBody`, `payload`,
-  `form`/`formData`, `rawBody`, `requestData`, `responseData`. `headers` objects are kept only for
-  non-sensitive headers because their sensitive keys are dropped by the same rule.
-- String values and messages are scrubbed for Bearer/Basic credentials, Authorization/Cookie
-  header fragments, JWTs, `sk-*`/Stripe keys, GitHub (`ghp_*`, `github_pat_*`), GitLab (`glpat-*`),
-  Slack (`xox?-*`), AWS access keys (`AKIA…`), Google API keys (`AIza…`), Snag ingest tokens
-  (`snag_ing_*`), URL userinfo, sensitive URL query parameter values, email addresses and
-  phone-number-like sequences (heuristic).
+  key matching is case/separator-insensitive with credential words anywhere in the normalized
+  name, so `authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
+  `password`/`passwd`/`pwd`/`passphrase`, `secret`, `client_secret`/`my_client_secret`,
+  `token`/`access_token`/`refresh_token`/`auth_token`/`id_token`, `api_key`/`apikey`/`apiKey`/
+  `x-api-key`/`x-snag-ingest-key`, `aws_secret_access_key`/`awsSecretAccessKey`,
+  `secret_access_key`, `private_key`, `signing_key`/`aws_signing_key`, `encryption_key`,
+  `access_key`/`access_key_id`, `credential(s)`, `auth`, `bearer`, `jwt`, session ids/cookies
+  (`session`, `session_id`, `jsessionid`, `phpsessid`, `connect.sid`), plus any prefixed/suffixed
+  variant are dropped at any nesting depth and inside arrays (case-insensitive). Benign lookalikes
+  such as `session_title`, `monkey` or `order_id` are kept; and `body`, `requestBody`,
+  `responseBody`, `payload`, `form`/`formData`, `rawBody`, `requestData`, `responseData` are
+  dropped. `headers` objects are kept only for non-sensitive headers because their sensitive keys
+  are dropped by the same rule.
+- String values and messages are scrubbed for:
+  - Authorization/Cookie/Set-Cookie/X-Api-Key/X-Snag-Ingest-Key headers both on their own line
+    and inline — the **entire** header value is redacted, including cookies after the first `;`
+    (e.g. `request failed Cookie: theme=dark; session=SECRET` becomes
+    `request failed Cookie: [REDACTED]`);
+  - generic credential assignments and JSON/quoted/unquoted key-value forms (`password=hunter2`,
+    `{"password":"hunter2"}`, `{"token":"..."}`, `{"api_key":"..."}`, `client_secret: ...`,
+    `aws_secret_access_key = "..."`, nested strings like `payload={"password":"..."}`; quoted
+    values may contain spaces);
+  - Bearer/Basic credentials, JWTs, `sk-*`/`sk-proj-*`/Stripe live+test keys (`sk_live_`,
+    `sk_test_`, `rk_live_`, `rk_test_`, `whsec_`), GitHub (`ghp_*`, `github_pat_*`), GitLab
+    (`glpat-*`), Slack (`xox?-*`), AWS access keys (`AKIA…`), Google API keys (`AIza…`), Snag
+    ingest tokens (`snag_ing_*`);
+  - URL userinfo and sensitive query parameters with case/camelCase/OAuth names (`token`,
+    `accessToken`, `refreshToken`, `authToken`, `auth_token`, `id_token`, `jwt`, `client_secret`,
+    `apiKey`, `api_key`, `key`, `secret`, `password`, `sig`, `signature`, `auth`, `code`, etc.);
+  - email addresses and phone-number-like sequences: 10–15 digit numbers with common separators
+    or leading `+`, and plain contiguous 10–11 digit local/US numbers; ISO dates and 13-digit
+    epoch-millisecond timestamps are left alone (heuristic).
 - Caps: message redacted then truncated to 4000 chars; attribute strings 1000 chars; max 40 keys
   per object; max nesting depth 4; max 50 array items. Oversized events are truncated, never
   stored raw.
@@ -561,20 +652,30 @@ though redaction is applied.
 
 ## Limits
 
-| Limit                            | Value               | Where                           |
-| -------------------------------- | ------------------- | ------------------------------- |
-| Request body (wire, per request) | 256 KiB             | `MAX_INGEST_BODY_BYTES`         |
-| Decompressed body (gzip)         | 1 MiB               | `MAX_INGEST_DECOMPRESSED_BYTES` |
-| NDJSON line length               | 32 KiB              | `MAX_INGEST_LINE_BYTES`         |
-| Events per request               | 1000                | `MAX_INGEST_EVENTS`             |
-| Session log storage quota        | 25 MiB              | `MAX_SESSION_LOG_BYTES`         |
-| Rate limit per token             | 60 requests / 10 s  | `INGEST_TOKEN_RATE_LIMIT`       |
-| Rate limit per session           | 120 requests / 10 s | `INGEST_SESSION_RATE_LIMIT`     |
+| Limit                            | Value                | Where                              |
+| -------------------------------- | -------------------- | ---------------------------------- |
+| Request body (wire, per request) | 256 KiB              | `MAX_INGEST_BODY_BYTES`            |
+| Decompressed body (gzip)         | 1 MiB                | `MAX_INGEST_DECOMPRESSED_BYTES`    |
+| NDJSON line length               | 32 KiB               | `MAX_INGEST_LINE_BYTES`            |
+| Events per request               | 1000                 | `MAX_INGEST_EVENTS`                |
+| Session log storage quota        | 25 MiB               | `MAX_SESSION_LOG_BYTES`            |
+| Rate limit per token             | 60 requests / 10 s   | `INGEST_TOKEN_RATE_LIMIT`          |
+| Rate limit per session           | 120 requests / 10 s  | `INGEST_SESSION_RATE_LIMIT`        |
+| Pre-auth rate limit per IP       | 300 requests / 10 s  | `INGEST_PREAUTH_IP_RATE_LIMIT`     |
+| Pre-auth global limit            | 1200 requests / 10 s | `INGEST_PREAUTH_GLOBAL_RATE_LIMIT` |
 
 Exceeding body/decompression/line/event/quota limits returns `413`; rate limits return `429` with
-`Retry-After`. Quota is counted from `log_chunks.bytes`; a request that would cross the quota is
-rejected before writing. Rate limiting is in-process (best effort per app instance; a single
-container in the documented Compose setup).
+`Retry-After`. Pre-auth limits are checked in memory before token lookup/DB auth (keyed by the
+first `X-Forwarded-For` address, else `X-Real-IP`, plus a global cap with a bounded key map) so
+bogus-token floods cannot hammer Postgres; `OPTIONS` preflight is not limited. `last_used_at` is
+only touched after auth and all rate limits pass, never for rejected `429` requests.
+
+Quota is counted from `log_chunks.bytes`: a file is written first, then a transaction under
+`pg_advisory_xact_lock(hashtext(sessionId))` re-checks the session row, sums existing bytes and
+atomically reserves/inserts the `log_chunks` row; over-quota or vanished sessions delete the file
+(and return `413` / `401`). Parallel ingest requests therefore cannot exceed the 25 MiB cap.
+Rate limiting is in-process (best effort per app instance; a single container in the documented
+Compose setup).
 
 ## Storage layout and deletion
 
@@ -590,13 +691,17 @@ Logs live with the session on the recordings volume:
   `writeRecordingFile` (symlink checks, `wx` temp file, rename). Client-supplied paths are never
   used for logs.
 - The generic `/api/files` route refuses the `logs` folder (it is not in the client folder enum),
-  so logs are only readable through ownership-checked server code / future review routes.
+  so logs are only readable through ownership-checked server functions (review UI, exports,
+  links, preview and AI context); no client-supplied log path is trusted.
 - Metadata is in Postgres: `log_chunks` (path, source, received_at, first/last ts, first/last
   `at_ms`, bytes, event_count, error_count), `ingest_tokens` (hash only, label, last_used_at,
-  revoked_at), `session_clock` and `log_issue_links`.
+  revoked_at), `session_clock` (with `revision`) and `log_issue_links`.
 - Deleting a session removes its directory (`removeSessionDirectory` recursively removes `logs/`)
-  and cascades `log_chunks`, `ingest_tokens`, `session_clock` and `log_issue_links` rows. Deleting
-  an issue cascades its `log_issue_links`. No retention sweep or extra env var in this phase.
+  and cascades `log_chunks`, `ingest_tokens`, `session_clock` and `log_issue_links` rows; it runs
+  the directory removal again after the DB delete so a racing in-flight ingest that recreated
+  `logs/` is cleaned up (such an ingest observes the missing session during reservation, returns
+  `401`, and removes its own file/directory). Deleting an issue cascades its `log_issue_links`.
+  No retention sweep or extra env var in this phase.
 
 ## Token security and CORS
 
@@ -605,7 +710,10 @@ Logs live with the session on the recordings volume:
 - Tokens are **write-only** and **single-session**; they cannot read session data, files or logs.
   The only read is the small token-scoped clock endpoint. They never authenticate any other route
   and are independent of the OIDC session cookie.
-- `last_used_at` is updated at most every 30 seconds.
+- `last_used_at` is updated at most every 30 seconds, and only after authentication and rate
+  limits pass (not on rejected `429` requests). Token revoke/rotate in the UI ask for
+  confirmation; rotation is atomic server-side (new token inserted and old revoked in one
+  transaction).
 - Prefer sending the token in `Authorization: Bearer <token>` (or `X-Snag-Ingest-Key`) rather than
   in the path: path tokens can end up in reverse-proxy access logs, browser history, Referer
   headers or analytics. The browser snippet's `data-snag-token` / `init({ token })` uses the

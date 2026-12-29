@@ -88,17 +88,30 @@ export const rotateIngestToken = createServerFn({ method: "POST" })
   .middleware([requireUser])
   .inputValidator((input) => z.object({ sessionId, tokenId, label: label.optional() }).parse(input))
   .handler(async ({ data, context }) => {
-    const { revokeIngestTokenRecord } = await import("./logs.server");
-    await revokeIngestTokenRecord(context.user.id, data.sessionId, data.tokenId);
-    return createTokenForUser(context.user.id, data.sessionId, data.label ?? "");
+    const { rotateIngestTokenRecord } = await import("./logs.server");
+    return rotateIngestTokenRecord(context.user.id, data.sessionId, data.tokenId, data.label);
   });
 
 export const saveSessionClock = createServerFn({ method: "POST" })
   .middleware([requireUser])
-  .inputValidator((input) => z.object({ sessionId, clock: sessionClockSchema }).parse(input))
+  .inputValidator((input) =>
+    z
+      .object({
+        sessionId,
+        clock: sessionClockSchema,
+        revision: z.number().int().min(0).max(1_000_000_000).optional(),
+      })
+      .parse(input),
+  )
   .handler(async ({ data, context }) => {
     const { saveSessionClockRecord } = await import("./logs.server");
-    await saveSessionClockRecord(context.user.id, data.sessionId, data.clock);
+    const saved = await saveSessionClockRecord(
+      context.user.id,
+      data.sessionId,
+      data.clock,
+      data.revision,
+    );
+    return { saved };
   });
 
 export const getSessionClock = createServerFn({ method: "GET" })

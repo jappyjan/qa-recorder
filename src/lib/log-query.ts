@@ -92,6 +92,11 @@ export interface LogTickResult {
   omitted: number;
 }
 
+export interface LogTicksResponse extends LogTickResult {
+  /** Aligned events of any level in the scanned session (used to enable log-only summaries). */
+  totalAlignedEvents: number;
+}
+
 export interface SessionLogSummary {
   totalEvents: number;
   bySource: Record<LogSource, number>;
@@ -217,13 +222,24 @@ export function sanitizeStoredLogEvent(
 
   let atMs: number | null;
   let reason: ClockMappingReason;
-  if (storedAtMs !== null) {
+  if (context.clock) {
+    // Recompute from the persisted clock so corrected pauses/stop/start also
+    // fix events that were ingested with a provisional at_ms earlier.
+    const mapping = mapWallTimeDetailed(context.clock, tsMs);
+    if (mapping.reason === "invalid_clock" && storedAtMs !== null) {
+      atMs = storedAtMs;
+      reason = "ok";
+    } else {
+      atMs = mapping.atMs;
+      reason = mapping.reason;
+    }
+  } else if (storedAtMs !== null) {
+    // No persisted clock: the stored provisional value is the only fallback.
     atMs = storedAtMs;
     reason = "ok";
   } else {
-    const mapping = mapWallTimeDetailed(context.clock, tsMs);
-    atMs = mapping.atMs;
-    reason = mapping.reason;
+    atMs = null;
+    reason = "no_clock";
   }
 
   const event: LogViewEvent = {
