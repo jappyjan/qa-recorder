@@ -165,4 +165,12 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
   FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
 `,
   },
+  {
+    id: "0002_linear_settings",
+    sql: `
+ALTER TABLE tracker_connections
+  ADD COLUMN IF NOT EXISTS linear_settings jsonb NOT NULL DEFAULT '{}'::jsonb;
+COMMENT ON COLUMN tracker_connections.linear_settings IS 'Per-user Linear AI toggle and per-team field defaults, normalized when read.';
+`,
+  },
 ];

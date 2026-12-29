@@ -1,5 +1,6 @@
 import { getTrackerKey } from "./data.server";
 import type { Issue } from "./domain";
+import { severityPriority, type LinearLabel, type LinearTeamMetadata } from "./linear-fields";
 import { unseal } from "./secret-box.server";
 import type { Destination, Target, TrackerProblem } from "./trackers";
 
@@ -142,7 +143,14 @@ export async function listDestinations({ target, key }: Access): Promise<Destina
   return repos;
 }
 
-const LINEAR_PRIORITY: Record<string, number> = { critical: 1, high: 2, medium: 3, low: 4 };
+/** Optional Linear field values passed on create; omitted when unset. */
+export interface LinearFieldOptions {
+  priority?: number;
+  projectId?: string;
+  labelIds?: string[];
+  assigneeId?: string;
+  stateId?: string;
+}
 
 /** Hidden in the GitHub text, so a send whose answer got lost can be found again. */
 const githubMarker = (exportId: string) => `<!-- snag:${exportId} -->`;
@@ -153,6 +161,7 @@ export async function createInTracker(
   exportId: string,
   issue: Issue,
   body: string,
+  fields?: LinearFieldOptions,
 ): Promise<Sent> {
   if (target === "github") {
     const response = await github(key, `/repos/${destination}/issues`, {
@@ -163,20 +172,130 @@ export async function createInTracker(
     return { ref: `#${created.number}`, url: created.html_url };
   }
   // Linear accepts our own id, so the same send can never create a second issue.
+  const input: Record<string, unknown> = {
+    id: exportId,
+    teamId: destination,
+    title: issue.title,
+    description: body,
+    priority: fields?.priority ?? severityPriority(issue.severity),
+  };
+  if (fields?.projectId) input["projectId"] = fields.projectId;
+  if (fields?.labelIds?.length) input["labelIds"] = fields.labelIds;
+  if (fields?.assigneeId) input["assigneeId"] = fields.assigneeId;
+  if (fields?.stateId) input["stateId"] = fields.stateId;
   const result = await linear<{ issueCreate: { issue: { identifier: string; url: string } } }>(
     key,
     "mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue { identifier url } } }",
-    {
-      input: {
-        id: exportId,
-        teamId: destination,
-        title: issue.title,
-        description: body,
-        priority: LINEAR_PRIORITY[issue.severity] ?? 0,
-      },
-    },
+    { input },
   );
   return { ref: result.issueCreate.issue.identifier, url: result.issueCreate.issue.url };
+}
+
+const METADATA_TTL_MS = 60_000;
+const metadataCache = new Map<string, { at: number; metadata: LinearTeamMetadata }>();
+
+/** Forgets all cached Linear team metadata (tests, disconnect). */
+export function resetLinearMetadataCache(): void {
+  metadataCache.clear();
+}
+
+interface LinearTeamPage {
+  team: {
+    id: string;
+    name: string;
+    projects: { nodes: { id: string; name: string }[] };
+    members: { nodes: { id: string; name: string | null; displayName: string | null }[] };
+    states: { nodes: { id: string; name: string; type: string }[] };
+  } | null;
+  issueLabels: {
+    nodes: {
+      id: string;
+      name: string;
+      color: string | null;
+      isGroup: boolean;
+      team: { id: string } | null;
+    }[];
+    pageInfo: { hasNextPage: boolean; endCursor: string | null };
+  };
+}
+
+const LINEAR_TEAM_QUERY = `query($teamId: String!, $after: String) {
+  team(id: $teamId) {
+    id
+    name
+    projects(first: 100) { nodes { id name } }
+    members(first: 100) { nodes { id name displayName } }
+    states(first: 100) { nodes { id name type } }
+  }
+  issueLabels(first: 250, after: $after) {
+    nodes { id name color isGroup team { id } }
+    pageInfo { hasNextPage endCursor }
+  }
+}`;
+
+/** Fresh team metadata for validating fields right before a send. */
+export async function fetchLinearTeamMetadata(
+  { target, key }: Access,
+  teamId: string,
+): Promise<LinearTeamMetadata> {
+  if (target !== "linear") {
+    throw new TrackerError("failed", "Linear metadata needs a Linear connection");
+  }
+  let team: LinearTeamPage["team"] = null;
+  const labels: LinearLabel[] = [];
+  let after: string | null = null;
+  for (let page = 0; page < 10; page++) {
+    const result: LinearTeamPage = await linear<LinearTeamPage>(key, LINEAR_TEAM_QUERY, {
+      teamId,
+      after,
+    });
+    if (page === 0) {
+      team = result.team;
+      if (!team) throw new TrackerError("access", `Linear team ${teamId} was not found`);
+    }
+    for (const label of result.issueLabels.nodes) {
+      if (label.isGroup) continue;
+      if (label.team && label.team.id !== teamId) continue;
+      labels.push({
+        id: label.id,
+        name: label.name,
+        ...(label.color ? { color: label.color } : {}),
+      });
+    }
+    const info: LinearTeamPage["issueLabels"]["pageInfo"] = result.issueLabels.pageInfo;
+    if (!info.hasNextPage || !info.endCursor) break;
+    after = info.endCursor;
+  }
+  if (!team) throw new TrackerError("access", `Linear team ${teamId} was not found`);
+  return {
+    teamId: team.id,
+    teamName: team.name,
+    projects: team.projects.nodes.map((project) => ({ id: project.id, name: project.name })),
+    labels,
+    members: team.members.nodes.map((member) => ({
+      id: member.id,
+      name: member.name?.trim() || member.displayName?.trim() || member.id,
+    })),
+    states: team.states.nodes.map((state) => ({
+      id: state.id,
+      name: state.name,
+      type: state.type,
+    })),
+  };
+}
+
+/** Short-lived metadata cache for the UI and AI suggestions, keyed by user and team. */
+export async function getCachedLinearTeamMetadata(
+  userId: string,
+  access: Access,
+  teamId: string,
+): Promise<LinearTeamMetadata> {
+  const cacheKey = `${userId}:${teamId}`;
+  const hit = metadataCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < METADATA_TTL_MS) return hit.metadata;
+  const metadata = await fetchLinearTeamMetadata(access, teamId);
+  metadataCache.set(cacheKey, { at: Date.now(), metadata });
+  return metadata;
 }
 
 /** Looks for an issue created by an earlier attempt whose answer never arrived. */

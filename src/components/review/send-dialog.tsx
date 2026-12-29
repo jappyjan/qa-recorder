@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
 import { DestinationPicker, useDestinations } from "@/components/destination-picker";
+import { LinearIssueFieldsEditor, useLinearMetadata } from "@/components/linear-fields";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -14,6 +15,11 @@ import {
 } from "@/components/ui/dialog";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import type { FullIssue, IssueExport } from "@/lib/domain";
+import {
+  defaultLinearSettings,
+  teamDefaultsFor,
+  type LinearFieldsOverride,
+} from "@/lib/linear-fields";
 import { trackerBody } from "@/lib/report/issue-text";
 import { TRACKERS, trackersQuery, type Target } from "@/lib/trackers";
 import { sendIssue } from "@/lib/trackers.functions";
@@ -37,6 +43,7 @@ export function SendDialog({
   const target = picked ?? onlyConnected ?? "github";
   const [chosen, setChosen] = useState<Record<Target, string>>({ github: "", linear: "" });
   const [results, setResults] = useState<Record<string, string>>({});
+  const [overrides, setOverrides] = useState<Record<string, LinearFieldsOverride>>({});
   const [sending, setSending] = useState(false);
   const send = useServerFn(sendIssue);
   const { data } = useDestinations(target);
@@ -46,10 +53,25 @@ export function SendDialog({
     exports.filter((e) => e.target === target && e.status === "sent").map((e) => e.issue_id),
   );
   const waiting = issues.filter((issue) => !alreadySent.has(issue.id));
-  const usual = trackers.find((item) => item.target === target)?.default_destination ?? "";
+  const connection = trackers.find((item) => item.target === target);
+  const usual = connection?.default_destination ?? "";
   const place = chosen[target] || usual;
   const destination =
     data?.status === "ok" ? data.destinations.find((item) => item.id === place) : undefined;
+  const linearSettings = connection?.linear_settings ?? defaultLinearSettings();
+  const linearTeamId = target === "linear" && destination ? destination.id : null;
+  const metadataQuery = useLinearMetadata(linearTeamId);
+
+  function setOverride(issueId: string, next: LinearFieldsOverride) {
+    setOverrides((old) => {
+      if (Object.keys(next).length === 0) {
+        const copy = { ...old };
+        delete copy[issueId];
+        return copy;
+      }
+      return { ...old, [issueId]: next };
+    });
+  }
 
   async function sendAll() {
     if (!destination) return;
@@ -57,6 +79,8 @@ export function SendDialog({
     for (const issue of waiting) {
       let text: string;
       try {
+        const override = target === "linear" ? overrides[issue.id] : undefined;
+        const hasFields = override != null && Object.keys(override).length > 0;
         const result = await send({
           data: {
             issueId: issue.id,
@@ -64,10 +88,11 @@ export function SendDialog({
             destination: destination.id,
             destinationLabel: destination.label,
             origin: window.location.origin,
+            ...(hasFields ? { fields: override } : {}),
           },
         });
         text = result.ok
-          ? `Sent as ${result.ref}`
+          ? `Sent as ${result.ref}${result.warnings.length > 0 ? ` Note: ${result.warnings.join(" ")}` : ""}`
           : result.reason === "in-progress"
             ? "Already being sent. Check again in two minutes."
             : result.reason === "key"
@@ -131,6 +156,27 @@ export function SendDialog({
                 <pre className="mt-2 whitespace-pre-wrap rounded-md bg-secondary p-3 font-sans text-sm">
                   {trackerBody(issue, sessionTitle, window.location.origin)}
                 </pre>
+                {target === "linear" &&
+                  !alreadySent.has(issue.id) &&
+                  linearTeamId &&
+                  (metadataQuery.data?.status === "ok" ? (
+                    <LinearIssueFieldsEditor
+                      issue={issue}
+                      teamId={linearTeamId}
+                      metadata={metadataQuery.data.metadata}
+                      defaults={teamDefaultsFor(linearSettings, linearTeamId)}
+                      override={overrides[issue.id]}
+                      onChange={(next) => setOverride(issue.id, next)}
+                      aiEnabled={linearSettings.aiSuggestions}
+                    />
+                  ) : metadataQuery.isPending ? (
+                    <p className="mt-2 text-xs text-muted-foreground">Loading Linear fields…</p>
+                  ) : (
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      Linear fields couldn't be loaded right now. Saved defaults are still applied
+                      when sending, or left out with a note if Linear can't verify them.
+                    </p>
+                  ))}
               </details>
               <p role="status" className="text-sm text-muted-foreground">
                 {results[`${target}:${issue.id}`] ??

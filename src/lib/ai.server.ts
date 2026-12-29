@@ -1,7 +1,9 @@
 import {
   ANALYST_PROMPT,
+  LINEAR_SUGGEST_PROMPT,
   SAME_PROMPT,
   SUMMARY_PROMPT,
+  linearSuggestionText,
   momentText,
   sameText,
   summaryText,
@@ -10,6 +12,7 @@ import {
   analysisSchema,
   answerSchema,
   findingSchema,
+  linearSuggestionSchema,
   modelCost,
   parseEach,
   planFinding,
@@ -34,6 +37,7 @@ import {
 import { getSql, toNumber } from "./db.server";
 import { askForJson, DeepSeekError, type ContentPart } from "./deepseek.server";
 import type { Issue, Json, Region } from "./domain";
+import { validateLinearSuggestion, type LinearTeamMetadata } from "./linear-fields";
 import { writeRecordingFile } from "./storage.server";
 
 export async function addUsage(
@@ -568,4 +572,42 @@ export async function summariseSession(userId: string, sessionId: string): Promi
     UPDATE sessions SET summary = ${result.summary}
     WHERE id = ${sessionId}::uuid AND user_id = ${userId}
   `;
+}
+
+export interface LinearSuggestion {
+  projectId: string | null;
+  labelIds: string[];
+  priority: number | null;
+}
+
+type SuggestIssue = Pick<
+  Issue,
+  | "session_id"
+  | "title"
+  | "description"
+  | "steps"
+  | "expected"
+  | "actual"
+  | "notes"
+  | "type"
+  | "severity"
+>;
+
+/** Asks DeepSeek for Linear fields and keeps only ids the team actually has. */
+export async function suggestLinearIssueFields(
+  userId: string,
+  issue: SuggestIssue,
+  sessionTitle: string,
+  metadata: LinearTeamMetadata,
+): Promise<LinearSuggestion> {
+  const parsed = await askChecked(
+    userId,
+    issue.session_id,
+    "deepseek-flash",
+    LINEAR_SUGGEST_PROMPT,
+    linearSuggestionText(issue, sessionTitle, metadata),
+    (value) => linearSuggestionSchema.safeParse(value).data ?? null,
+  );
+  const valid = validateLinearSuggestion(parsed, metadata);
+  return { projectId: valid.projectId, labelIds: valid.labelIds, priority: valid.priority };
 }
