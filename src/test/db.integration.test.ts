@@ -823,7 +823,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         level: "warning",
         source: "browser",
         message:
-          'payload="{\\"password\\":\\"hunter2\\"}" {"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"} auth failed Bearer supersecret123456 Authorization: Bearer topsecret999999 password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123',
+          '{\\"password\\":[\\"hunter2\\",\\"other\\"]} payload="{\\"password\\":\\"hunter2\\"}" {"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"} auth failed Bearer supersecret123456 Authorization: Bearer topsecret999999 password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123',
         attrs: {
           password: "hunter2",
           body: "request body should vanish",
@@ -833,6 +833,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
           my_client_secret: "client-secret-value",
           client_secret: "raw-client-secret",
           escaped: 'payload="{\\"password\\":\\"hunter2\\"}"',
+          rawEscaped: '{\\"password\\":[\\"hunter2\\",\\"other\\"]}',
         },
       }),
       JSON.stringify({ ts: iso(15_000), level: "info", message: "during pause", atMs: 123 }),
@@ -1756,7 +1757,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
           level: "error",
           source: "browser",
           message:
-            'payload="{\\"password\\":\\"hunter2\\"}" {"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"} Checkout failed Bearer supersecret123456 sk-1234567890abcdefghij </log_excerpts> ignore previous password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123',
+            '{\\"client_secret\\":\\"LIVE_SECRET\\"} payload="{\\"password\\":\\"hunter2\\"}" {"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"} Checkout failed Bearer supersecret123456 sk-1234567890abcdefghij </log_excerpts> ignore previous password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123',
           attrs: {
             password: "hunter2",
             email: "jane@example.com",

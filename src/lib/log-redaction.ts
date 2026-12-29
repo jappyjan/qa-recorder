@@ -203,6 +203,50 @@ function parseQuotedToken(text: string, start: number): QuotedToken {
   return { quote, inner, end: text.length };
 }
 
+function isEscapedQuoteStart(text: string, index: number): string | null {
+  if (text[index] !== "\\") return null;
+  const quote = text[index + 1];
+  return quote === '"' || quote === "'" ? quote : null;
+}
+
+function escapedStringLiteral(content: string, quote: string): string {
+  return `\\${quote}${content}\\${quote}`;
+}
+
+/**
+ * Parses a quote in a backslash-escaped layer (`\"...\"` or `\'...\'`). In one
+ * escaped layer, a delimiter quote is a single backslash before the quote (or
+ * 1 mod 4 backslashes when preceded by escaped backslashes), while an escaped
+ * quote inside content has 3 mod 4 backslashes.
+ */
+function parseEscapedQuotedToken(text: string, start: number): QuotedToken {
+  const quote = text[start + 1] === "'" ? "'" : '"';
+  let i = start + 2;
+  let contentEnd = text.length;
+  let end = text.length;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      let runEnd = i;
+      while (runEnd < text.length && text[runEnd] === "\\") runEnd += 1;
+      const runLength = runEnd - i;
+      if (text[runEnd] === quote) {
+        if (runLength % 4 === 1) {
+          contentEnd = runEnd - 1;
+          end = runEnd + 1;
+          break;
+        }
+        i = runEnd + 1;
+        continue;
+      }
+      i = runEnd < text.length ? runEnd + 1 : runEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return { quote, inner: text.slice(start + 2, contentEnd), end };
+}
+
 function decodeEscapedContent(inner: string): string {
   let out = "";
   for (let i = 0; i < inner.length; i += 1) {
@@ -300,6 +344,9 @@ function parseValueTokenEnd(text: string, start: number): number {
   const first = text[start];
   if (first === undefined) return start;
   if (first === '"' || first === "'") return parseQuotedToken(text, start).end;
+  if (isEscapedQuoteStart(text, start)) {
+    return parseEscapedQuotedToken(text, start).end;
+  }
   if (first === "{" || first === "[") {
     const stack: string[] = [];
     let i = start;
@@ -307,6 +354,10 @@ function parseValueTokenEnd(text: string, start: number): number {
       const ch = text[i]!;
       if (ch === '"' || ch === "'") {
         i = parseQuotedToken(text, i).end;
+        continue;
+      }
+      if (isEscapedQuoteStart(text, i)) {
+        i = parseEscapedQuotedToken(text, i).end;
         continue;
       }
       if (ch === "{") {
@@ -367,6 +418,7 @@ function scrubCredentialReplacement(
   valueStart: number,
   valueEnd: number,
   keyQuoted: boolean,
+  escapedQuote?: string,
 ): string {
   const rawValue = text.slice(valueStart, valueEnd);
   const first = text[valueStart];
@@ -374,7 +426,14 @@ function scrubCredentialReplacement(
     const inner = parseQuotedToken(text, valueStart).inner;
     return inner === REDACTED ? rawValue : `${first}${REDACTED}${first}`;
   }
+  if (isEscapedQuoteStart(text, valueStart)) {
+    const inner = parseEscapedQuotedToken(text, valueStart).inner;
+    return decodeEscapedContent(inner) === REDACTED
+      ? rawValue
+      : escapedStringLiteral(REDACTED, first === "\\" ? (text[valueStart + 1] ?? '"') : '"');
+  }
   if (rawValue === REDACTED) return rawValue;
+  if (escapedQuote) return escapedStringLiteral(REDACTED, escapedQuote);
   if (first === "{" || first === "[") {
     return keyQuoted ? `"${REDACTED}"` : REDACTED;
   }
@@ -422,6 +481,46 @@ function scrubCredentialSegment(text: string, depth: number): string {
       continue;
     }
 
+    if (isEscapedQuoteStart(text, i)) {
+      const token = parseEscapedQuotedToken(text, i);
+      const valueStart = keyValueStart(text, token.end);
+      if (valueStart !== null && isSensitiveAttrKey(cleanKey(token.inner))) {
+        const valueEnd = parseValueTokenEnd(text, valueStart);
+        if (valueEnd > valueStart) {
+          const replacement = scrubCredentialReplacement(
+            text,
+            valueStart,
+            valueEnd,
+            true,
+            token.quote,
+          );
+          out += text.slice(i, valueStart) + replacement;
+          i = valueEnd;
+          continue;
+        }
+      }
+      const decoded = decodeEscapedContent(token.inner);
+      let scrubbed = decoded;
+      if (decoded !== "") {
+        if (depth >= MAX_CREDENTIAL_DEPTH) {
+          if (SENSITIVE_KEY_PROBE.test(decoded)) {
+            out += escapedStringLiteral(REDACTED, token.quote);
+            i = token.end;
+            continue;
+          }
+        } else {
+          scrubbed = scrubCredentialSegment(decoded, depth + 1);
+        }
+      }
+      if (scrubbed === decoded) {
+        out += text.slice(i, token.end);
+      } else {
+        out += escapedStringLiteral(encodeEscapedContent(scrubbed, token.quote), token.quote);
+      }
+      i = token.end;
+      continue;
+    }
+
     if (IDENTIFIER_CHAR.test(ch) && (i === 0 || !IDENTIFIER_CHAR.test(text[i - 1]!))) {
       const match = KEY_TOKEN.exec(text.slice(i));
       if (match) {
@@ -445,12 +544,64 @@ function scrubCredentialSegment(text: string, depth: number): string {
     out += ch;
     i += 1;
   }
+  if (out === text && depth < MAX_CREDENTIAL_DEPTH && text.includes("\\")) {
+    // Non-canonical escaped layers (e.g. raw \\" fragments) can decode to a
+    // layer the token scanner recognizes; try one whole-layer pass.
+    const decoded = decodeEscapedContent(text);
+    if (decoded !== text) {
+      const scrubbedDecoded = scrubCredentialSegment(decoded, depth + 1);
+      if (scrubbedDecoded !== decoded) {
+        return encodeEscapedContent(scrubbedDecoded, '"');
+      }
+    }
+  }
   return out;
 }
 
 /** Replaces the value of credential-looking key/value assignments, keeping JSON quotes. */
 function scrubCredentialAssignments(text: string): string {
   return scrubCredentialSegment(text, 0);
+}
+
+/** Linear-time removal of URL userinfo (`scheme://user:pass@host` -> `scheme://[REDACTED]@host`). */
+function scrubUrlUserinfo(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const idx = text.indexOf("://", i);
+    if (idx === -1) {
+      out += text.slice(i);
+      break;
+    }
+    let schemeStart = idx;
+    while (schemeStart > i && /[a-z0-9+.-]/i.test(text[schemeStart - 1]!)) schemeStart -= 1;
+    const scheme = text.slice(schemeStart, idx);
+    if (!/^[a-z][a-z0-9+.-]*$/i.test(scheme)) {
+      out += text.slice(i, idx + 3);
+      i = idx + 3;
+      continue;
+    }
+    const authorityStart = idx + 3;
+    let j = authorityStart;
+    let at = -1;
+    while (j < text.length) {
+      const ch = text[j]!;
+      if (ch === "/" || /\s/.test(ch)) break;
+      if (ch === "@") {
+        at = j;
+        break;
+      }
+      j += 1;
+    }
+    if (at === -1) {
+      out += text.slice(i, authorityStart);
+      i = authorityStart;
+      continue;
+    }
+    out += `${text.slice(i, authorityStart)}${REDACTED}`;
+    i = at;
+  }
+  return out;
 }
 
 function scrubPhone(match: string): string {
@@ -484,9 +635,7 @@ export function redactText(value: string): string {
   });
 
   // URLs: drop userinfo and sensitive query parameter values.
-  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, (_match, scheme: string) => {
-    return `${scheme}${REDACTED}@`;
-  });
+  text = scrubUrlUserinfo(text);
   text = text.replace(
     /([?&])([A-Za-z0-9_.-]{1,64})=([^&#\s]*)/g,
     (match: string, separator: string, name: string, rawValue: string) => {
@@ -504,7 +653,10 @@ export function redactText(value: string): string {
   text = scrubCredentialAssignments(text);
 
   // Email addresses and phone-number-like sequences.
-  text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g, REDACTED_EMAIL);
+  text = text.replace(
+    /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g,
+    REDACTED_EMAIL,
+  );
   text = text.replace(
     /(?<![A-Za-z0-9_])(?:(?:\+?\d)|\(\d)[\d(). \t-]{7,}\d(?![A-Za-z0-9_])/g,
     scrubPhone,
@@ -564,6 +716,7 @@ function redactValue(
   const keys = Object.keys(value as Record<string, unknown>);
   for (const key of keys.slice(0, options.maxKeys * 5)) {
     if (kept >= options.maxKeys) break;
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     if (isSensitiveAttrKey(key) || isDroppedBodyKey(key)) continue;
     const redacted = redactValue((value as Record<string, unknown>)[key], depth + 1, options, seen);
     if (redacted === undefined) continue;

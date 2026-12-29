@@ -74,8 +74,9 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 - `POST /auth/logout` only → same-origin check (`Origin`, else `Sec-Fetch-Site: same-origin`, else
   `Referer`; cross-site or header-less requests get 403), clears both `snag_session` and
   `snag_oidc` cookies, 303 to `/auth`. `GET /auth/logout` → 405. `src/lib/sign-out.ts` uses POST.
-- Session cookie: `snag_session`, HS256 JWT signed with `SESSION_SECRET`, `HttpOnly; SameSite=Lax;
-Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with `https://`.
+- Session cookie: `snag_session`, HS256 JWT signed with `SESSION_SECRET`,
+  `HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever
+  `APP_URL` starts with `https://`.
 - Server functions use the `requireUser` function middleware (`src/lib/auth-middleware.ts`) and
   take the user id from the verified cookie only. `getViewer` is the route guard helper.
 - MCP access uses interactive OAuth 2.1-style authorization (`src/lib/oauth.server.ts`,

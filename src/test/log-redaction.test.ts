@@ -180,6 +180,81 @@ describe("log text redaction", () => {
     });
   });
 
+  it("scrubs raw backslash-escaped JSON/assignments and escaped fragments in outer JSON", () => {
+    const cases: [string, string, string[]][] = [
+      [
+        String.raw`{\"password\":\"hunter2\"}`,
+        String.raw`{\"password\":\"[REDACTED]\"}`,
+        ["hunter2"],
+      ],
+      [
+        String.raw`payload={\"client_secret\":\"LIVE_SECRET\"}`,
+        String.raw`payload={\"client_secret\":\"[REDACTED]\"}`,
+        ["LIVE_SECRET"],
+      ],
+      [
+        String.raw`{\"password\":[\"hunter2\",\"other\"],\"ok\":1}`,
+        String.raw`{\"password\":\"[REDACTED]\",\"ok\":1}`,
+        ["hunter2", "other"],
+      ],
+      [
+        String.raw`{\"password\":{\"a\":[\"hunter2\",{\"b\":\"other\"}],\"ok\":1},\"ok\":true}`,
+        String.raw`{\"password\":\"[REDACTED]\",\"ok\":true}`,
+        ["hunter2", "other"],
+      ],
+      [
+        String.raw`{\"password\":123,\"token\":false,\"secret\":null,\"ok\":\"keep\"}`,
+        String.raw`{\"password\":\"[REDACTED]\",\"token\":\"[REDACTED]\",\"secret\":\"[REDACTED]\",\"ok\":\"keep\"}`,
+        ["123", "false", "null"],
+      ],
+      [
+        String.raw`{\"aws_secret_access_key\":\"aws-secret\",\"client_secret\":\"client-secret\"}`,
+        String.raw`{\"aws_secret_access_key\":\"[REDACTED]\",\"client_secret\":\"[REDACTED]\"}`,
+        ["aws-secret", "client-secret"],
+      ],
+      [
+        String.raw`{\"password\":\"a\\\"b\",\"ok\":1}`,
+        String.raw`{\"password\":\"[REDACTED]\",\"ok\":1}`,
+        ['a\\"b'],
+      ],
+      [
+        String.raw`{\'password\':\'hunter2\'}`,
+        String.raw`{\'password\':\'[REDACTED]\'}`,
+        ["hunter2"],
+      ],
+    ];
+    for (const [input, expected, secrets] of cases) {
+      const redacted = redactText(input);
+      for (const secret of secrets) expect(redacted, `${input} -> ${secret}`).not.toContain(secret);
+      expect(redacted, input).toBe(expected);
+    }
+
+    // Escaped fragment inside a valid outer JSON string.
+    const escapedOuter = String.raw`{"x":"\\\"password\\\":\\\"hunter2\\\""}`;
+    const escapedOuterRedacted = redactText(escapedOuter);
+    expect(escapedOuterRedacted).toBe(String.raw`{"x":"\\\"password\\\":\\\"[REDACTED]\\\""}`);
+    expect(() => JSON.parse(escapedOuterRedacted)).not.toThrow();
+    expect(JSON.parse(escapedOuterRedacted)).toHaveProperty("x");
+    expect(JSON.parse(escapedOuterRedacted).x).not.toContain("hunter2");
+
+    const escapedNote = String.raw`{"note":"I said \\\"password\\\":\\\"hunter2\\\""}`;
+    const escapedNoteRedacted = redactText(escapedNote);
+    expect(escapedNoteRedacted).toBe(
+      String.raw`{"note":"I said \\\"password\\\":\\\"[REDACTED]\\\""}`,
+    );
+    expect(() => JSON.parse(escapedNoteRedacted)).not.toThrow();
+
+    // Non-canonical double-escaped raw JSON still gets redacted.
+    const doubleEscaped = String.raw`{\\"password\\":\\"hunter2\\"}`;
+    const doubleEscapedRedacted = redactText(doubleEscaped);
+    expect(doubleEscapedRedacted).not.toContain("hunter2");
+    expect(doubleEscapedRedacted).toContain("[REDACTED]");
+
+    // Adversarial mixed normal and escaped fragments in one message.
+    const mixed = `password=abc ${String.raw`{\"password\":\"hunter2\"}`} tail "keep"`;
+    expect(redactText(mixed)).not.toContain("hunter2");
+  });
+
   it("scrubs Stripe test/project keys and webhook secrets", () => {
     for (const secret of [
       "sk_test_1234567890abcdefghij",
@@ -295,6 +370,43 @@ describe("log attribute redaction", () => {
     expect(redactAttrs("not-an-object")).toBeUndefined();
     expect(redactAttrs(["array"])).toBeUndefined();
     expect(redactValueForLog({ n: Number.NaN, ok: true })).toEqual({ n: null, ok: true });
+  });
+});
+
+describe("log redaction safety and performance", () => {
+  it("does not prototype-pollute attribute objects", () => {
+    const input = JSON.parse(
+      '{"__proto__":{"polluted":"bad"},"constructor":"bad","prototype":"bad","ok":"yes","nested":{"__proto__":{"x":1},"keep":true}}',
+    ) as Record<string, unknown>;
+    const attrs = redactAttrs(input);
+    expect(attrs).toEqual({ ok: "yes", nested: { keep: true } });
+    expect((attrs as Record<string, unknown>)["polluted"]).toBeUndefined();
+    expect(Object.getPrototypeOf(attrs)).toBe(Object.prototype);
+    expect((attrs as Record<string, unknown>)["constructor"]).toBe(Object);
+    expect(JSON.stringify(attrs)).toBe('{"ok":"yes","nested":{"keep":true}}');
+  });
+
+  it("redacts long benign lines and emails quickly without ReDoS", () => {
+    // Warm up regex JIT before timing.
+    redactText("warmup@example.com");
+    const samples = [
+      "9".repeat(32 * 1024),
+      "a".repeat(32 * 1024),
+      "a.".repeat(16 * 1024),
+      `${"a".repeat(32 * 1024)}@${"b".repeat(32 * 1024)}`,
+      `${"x".repeat(32 * 1024)}://${"y".repeat(32 * 1024)}`,
+    ];
+    for (const sample of samples) {
+      const started = performance.now();
+      const redacted = redactText(sample);
+      const elapsed = performance.now() - started;
+      expect(redacted.length).toBeGreaterThan(0);
+      expect(elapsed, `redaction took ${elapsed.toFixed(1)}ms`).toBeLessThan(150);
+    }
+    expect(redactText("contact jane.doe@example.com")).toBe("contact [REDACTED_EMAIL]");
+    const longEmail = `${"a".repeat(1000)}@example.com`;
+    expect(redactText(longEmail)).toBe(REDACTED_EMAIL);
+    expect(redactText("user:pass@host without scheme")).toBe("user:pass@host without scheme");
   });
 });
 
