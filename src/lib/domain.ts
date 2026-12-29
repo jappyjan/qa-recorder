@@ -1,5 +1,7 @@
 /** Row shapes used by the app's own Postgres schema (see lib/migrations.server.ts). */
 
+import type { LinearSettings } from "./linear-fields";
+
 export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];
 
 export interface Session {
@@ -122,6 +124,7 @@ export interface TrackerConnection {
   account: string;
   default_destination: string | null;
   default_destination_label: string | null;
+  linear_settings: LinearSettings;
   created_at: string;
   updated_at: string;
 }
@@ -254,4 +257,5 @@ export interface TrackerSummary {
   account: string;
   default_destination: string | null;
   default_destination_label: string | null;
+  linear_settings: LinearSettings;
 }

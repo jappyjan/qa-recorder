@@ -6,6 +6,7 @@ import { useEffect, useId, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { AppHeader } from "@/components/app-header";
 import { DestinationPicker } from "@/components/destination-picker";
+import { LinearConnectionSettings } from "@/components/linear-settings";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -19,6 +20,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import type { TrackerSummary } from "@/lib/domain";
 import { mcpConnectionsQuery, type McpConnection } from "@/lib/mcp-oauth";
 import { revokeMcpConnection } from "@/lib/mcp-oauth.functions";
 import {
@@ -89,17 +91,12 @@ function Settings() {
   );
 }
 
-interface Connection {
-  account: string;
-  default_destination: string | null;
-}
-
 function TrackerSettings({
   target,
   connection,
 }: {
   target: Target;
-  connection: Connection | undefined;
+  connection: TrackerSummary | undefined;
 }) {
   const { service, place } = TRACKERS[target];
   const queryClient = useQueryClient();
@@ -135,6 +132,7 @@ function TrackerSettings({
   async function disconnect() {
     await change(() => disconnectTracker({ data: { target } }), `${service} disconnected`);
     queryClient.removeQueries({ queryKey: ["destinations", target] });
+    if (target === "linear") queryClient.removeQueries({ queryKey: ["linear-metadata"] });
   }
 
   return (
@@ -158,13 +156,16 @@ function TrackerSettings({
         )}
       </div>
       {connection && !replacing ? (
-        <DestinationPicker
-          inSettings
-          target={target}
-          label={`Default ${place}`}
-          value={connection.default_destination ?? ""}
-          onChange={(destination) => void setDefault(destination)}
-        />
+        <>
+          <DestinationPicker
+            inSettings
+            target={target}
+            label={`Default ${place}`}
+            value={connection.default_destination ?? ""}
+            onChange={(destination) => void setDefault(destination)}
+          />
+          {target === "linear" && <LinearConnectionSettings connection={connection} />}
+        </>
       ) : (
         <KeyForm
           target={target}
@@ -205,6 +206,7 @@ function KeyForm({
         : { ok: false as const, problem: "key" as const };
       if (result.ok) {
         queryClient.removeQueries({ queryKey: ["destinations", target] });
+        if (target === "linear") queryClient.removeQueries({ queryKey: ["linear-metadata"] });
         await queryClient.invalidateQueries({ queryKey: ["trackers"] });
         toast.success(`${service} connected`);
         onDone();

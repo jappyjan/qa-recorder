@@ -63,6 +63,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     const migrations = await sql<{ id: string }[]>`SELECT id FROM schema_migrations`;
     expect(migrations.map((m) => m.id)).toContain("0001_initial_schema");
     expect(migrations.map((m) => m.id)).toContain("0002_mcp_oauth");
+    expect(migrations.map((m) => m.id)).toContain("0002_linear_settings");
     expect(migrations.map((m) => m.id)).toContain("0003_drop_mcp_tokens");
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
@@ -211,6 +212,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         account: "octocat2",
         default_destination: "me/app",
         default_destination_label: "me/app",
+        linear_settings: { aiSuggestions: true, teams: {} },
       },
     ]);
     expect(await data.getTrackerConnections(USER_B)).toEqual([]);
@@ -223,6 +225,108 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     expect((await data.getSession(USER_A, sessionA))?.status).toBe("recording");
     await data.markSessionReady(USER_A, sessionA, 1000);
     expect((await data.getSession(USER_A, sessionA))?.status).toBe("ready");
+  });
+
+  it("stores Linear defaults and the AI toggle per user and keeps them when replacing the key", async () => {
+    const defaults = {
+      projectId: "p1",
+      projectName: "Mobile App",
+      labelIds: ["l1", "l2"],
+      labelNames: ["Bug", "iOS"],
+      assigneeId: "m1",
+      assigneeName: "Jan",
+      stateId: "s1",
+      stateName: "Triage",
+      priorityPolicy: "high" as const,
+    };
+    await data.upsertTrackerConnection(USER_A, "linear", "linear-a", "sealed-linear-a");
+    expect(await data.getLinearSettings(USER_A)).toEqual({ aiSuggestions: true, teams: {} });
+    expect(await data.getLinearSettings(USER_B)).toEqual({ aiSuggestions: true, teams: {} });
+
+    await expect(data.saveLinearTeamDefaults(USER_B, "team-1", defaults)).rejects.toThrow(
+      "Tracker is not connected",
+    );
+    await expect(data.setLinearAiSuggestions(USER_B, false)).rejects.toThrow(
+      "Tracker is not connected",
+    );
+
+    await data.saveLinearTeamDefaults(USER_A, "team-1", defaults);
+    expect(await data.getLinearSettings(USER_A)).toEqual({
+      aiSuggestions: true,
+      teams: { "team-1": defaults },
+    });
+    expect(await data.getLinearSettings(USER_B)).toEqual({ aiSuggestions: true, teams: {} });
+
+    await data.setLinearAiSuggestions(USER_A, false);
+    expect(await data.getLinearSettings(USER_A)).toEqual({
+      aiSuggestions: false,
+      teams: { "team-1": defaults },
+    });
+
+    // Saving one team keeps sibling teams and the AI toggle.
+    const secondDefaults = { ...defaults, labelIds: ["l3"], labelNames: ["UI"] };
+    await data.saveLinearTeamDefaults(USER_A, "team-2", secondDefaults);
+    expect(await data.getLinearSettings(USER_A)).toEqual({
+      aiSuggestions: false,
+      teams: { "team-1": defaults, "team-2": secondDefaults },
+    });
+
+    // Replacing the key keeps the saved defaults and AI toggle.
+    await data.upsertTrackerConnection(USER_A, "linear", "linear-a2", "sealed-linear-a2");
+    expect(await data.getTrackerKey(USER_A, "linear")).toBe("sealed-linear-a2");
+    expect(await data.getTrackerConnections(USER_A)).toEqual([
+      {
+        target: "linear",
+        account: "linear-a2",
+        default_destination: null,
+        default_destination_label: null,
+        linear_settings: {
+          aiSuggestions: false,
+          teams: { "team-1": defaults, "team-2": secondDefaults },
+        },
+      },
+    ]);
+
+    // A second user with a Linear connection has separate settings.
+    await data.upsertTrackerConnection(USER_B, "linear", "linear-b", "sealed-linear-b");
+    const other = {
+      ...defaults,
+      projectId: null,
+      projectName: null,
+      labelIds: [],
+      labelNames: [],
+      assigneeId: null,
+      assigneeName: null,
+      stateId: null,
+      stateName: null,
+      priorityPolicy: "none" as const,
+    };
+    await data.saveLinearTeamDefaults(USER_B, "team-2", other);
+    expect(await data.getLinearSettings(USER_B)).toEqual({
+      aiSuggestions: true,
+      teams: { "team-2": other },
+    });
+    expect(await data.getLinearSettings(USER_A)).toEqual({
+      aiSuggestions: false,
+      teams: { "team-1": defaults, "team-2": secondDefaults },
+    });
+
+    // Corrupt stored settings read as defaults, and the atomic updates still recover cleanly.
+    const sql = await getSql();
+    await sql`
+      UPDATE tracker_connections SET linear_settings = '"corrupt"'::jsonb
+      WHERE user_id = ${USER_A} AND target = 'linear'
+    `;
+    expect(await data.getLinearSettings(USER_A)).toEqual({ aiSuggestions: true, teams: {} });
+    await data.saveLinearTeamDefaults(USER_A, "team-1", defaults);
+    expect(await data.getLinearSettings(USER_A)).toEqual({
+      aiSuggestions: true,
+      teams: { "team-1": defaults },
+    });
+
+    await data.removeTrackerConnection(USER_B, "linear");
+    await data.removeTrackerConnection(USER_A, "linear");
+    expect(await data.getLinearSettings(USER_A)).toEqual({ aiSuggestions: true, teams: {} });
   });
 
   it("serves private files and TUS uploads only to the owning session's user", async () => {

@@ -223,4 +223,12 @@ CREATE INDEX oauth_refresh_tokens_user_client_idx ON oauth_refresh_tokens (user_
 DROP TABLE IF EXISTS mcp_tokens;
 `,
   },
+  {
+    id: "0002_linear_settings",
+    sql: `
+ALTER TABLE tracker_connections
+  ADD COLUMN IF NOT EXISTS linear_settings jsonb NOT NULL DEFAULT '{}'::jsonb;
+COMMENT ON COLUMN tracker_connections.linear_settings IS 'Per-user Linear AI toggle and per-team field defaults, normalized when read.';
+`,
+  },
 ];

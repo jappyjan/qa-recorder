@@ -28,6 +28,10 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   tables in `0002_mcp_oauth`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
   `add_session_usage` RPC). `user_id` is `text`; the old `drizzle/` directory and Drizzle
   dependencies were removed.
+- `0002_linear_settings` adds `tracker_connections.linear_settings` (JSONB, default `{}`): the
+  per-user Linear AI-suggestion toggle and per-team Linear field defaults
+  (project/labels/assignee/state/priority policy), normalized when read and preserved when a key is
+  replaced.
 - `0002_mcp_oauth`: `oauth_clients` (public dynamic clients: `client_id` `snag_oauth_…`,
   `client_name`, `redirect_uris` jsonb), `oauth_authorization_codes` (SHA-256 `code_hash`, client,
   user, redirect URI, PKCE challenge, scope, resource, `expires_at`, `used_at`),
