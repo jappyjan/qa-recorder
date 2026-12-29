@@ -1,0 +1,562 @@
+import { useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
+import { createFileRoute, Link, notFound } from "@tanstack/react-router";
+import { Bookmark, Download, Plus, Send } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
+import { z } from "zod";
+import { AppHeader } from "@/components/app-header";
+import { IssueEditor, type IssueFields } from "@/components/review/issue-editor";
+import { IssueList } from "@/components/review/issue-list";
+import { OpenQuestions } from "@/components/review/open-questions";
+import { SendDialog } from "@/components/review/send-dialog";
+import { Stage } from "@/components/review/stage";
+import { Timeline } from "@/components/review/timeline";
+import { Transcript } from "@/components/review/transcript";
+import { signedUrl } from "@/components/shot-image";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { supabase } from "@/integrations/supabase/client";
+import type { Json } from "@/integrations/supabase/types";
+import { answerQuestion, summarise } from "@/lib/ai.functions";
+import {
+  BUCKET,
+  fileSlug,
+  formatSize,
+  formatTime,
+  parseRegion,
+  type FullIssue,
+  type MediaFile,
+  type Question,
+  type Region,
+} from "@/lib/domain";
+import { PROBLEM_TEXT, finishWaitingJobs } from "@/lib/recorder/ai-pipeline";
+import { countJobs } from "@/lib/recorder/local-store";
+import { downloadBlob } from "@/lib/report/download";
+import { markdownReport } from "@/lib/report/issue-text";
+import { mergeIssues, separateSighting } from "@/lib/session-actions";
+import { sessionQuery, type SessionBundle } from "@/lib/session-queries";
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const Route = createFileRoute("/_authenticated/sessions/$sessionId")({
+  validateSearch: z.object({
+    t: z.number().optional().catch(undefined),
+    issue: z.string().optional().catch(undefined),
+  }),
+  loader: async ({ context, params }) => {
+    if (!UUID.test(params.sessionId)) throw notFound();
+    const bundle = await context.queryClient.fetchQuery(sessionQuery(params.sessionId));
+    if (!bundle) throw notFound();
+    return { title: bundle.session.title };
+  },
+  head: ({ loaderData }) => ({ meta: [{ title: `${loaderData?.title ?? "Session"} — Snag` }] }),
+  notFoundComponent: MissingSession,
+  component: ReviewPage,
+});
+
+function MissingSession() {
+  return (
+    <>
+      <AppHeader />
+      <main className="mx-auto max-w-5xl space-y-4 px-4 py-16 sm:px-6">
+        <h1 className="text-3xl font-semibold tracking-tight">This session doesn't exist</h1>
+        <Button asChild variant="outline">
+          <Link to="/sessions">All sessions</Link>
+        </Button>
+      </main>
+    </>
+  );
+}
+
+function ReviewPage() {
+  const { sessionId } = Route.useParams();
+  const { data } = useSuspenseQuery(sessionQuery(sessionId));
+  return data ? <Review key={sessionId} data={data} /> : <MissingSession />;
+}
+
+interface Draft {
+  atMs: number;
+  shot: Blob | null;
+  region: Region | null;
+}
+
+async function captureFrame(video: HTMLVideoElement): Promise<Blob | null> {
+  if (!video.videoWidth) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext("2d")?.drawImage(video, 0, 0);
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.88));
+}
+
+function Review({ data }: { data: SessionBundle }) {
+  const { session, issues, questions, markers, transcript, media, exports } = data;
+  const search = Route.useSearch();
+  const navigate = Route.useNavigate();
+  const queryClient = useQueryClient();
+  const video = useRef<HTMLVideoElement>(null);
+  const [time, setTime] = useState(search.t ?? 0);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  const [view, setView] = useState<"open" | "dismissed">("open");
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [sending, setSending] = useState<FullIssue[] | null>(null);
+
+  const recording = media.find((file) => file.kind === "video");
+  const { data: videoUrl, refetch: renewVideo } = useQuery({
+    queryKey: ["video", recording?.path],
+    queryFn: () => signedUrl(recording?.path ?? ""),
+    enabled: recording !== undefined,
+    staleTime: 5 * 3600 * 1000,
+  });
+
+  const open = issues.filter((issue) => issue.status === "open");
+  const shown = issues.filter((issue) => issue.status === view);
+  const waitingQuestions = questions.filter((q) => q.status === "open" || q.status === "skipped");
+  const selected = issues.find((issue) => issue.id === search.issue);
+  const pickedIssues = shown.filter((issue) => picked.has(issue.id));
+  const shownPlace = selected
+    ? [selected, ...selected.sightings].find((place) => Math.abs(time - place.at_ms) < 1500)
+    : undefined;
+  const selectedRegion = parseRegion(shownPlace?.region);
+
+  const refresh = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: ["session", session.id] }),
+    [queryClient, session.id],
+  );
+
+  function seek(ms: number) {
+    setTime(ms);
+    if (video.current) video.current.currentTime = ms / 1000;
+  }
+
+  function select(issue: FullIssue | null, atMs = issue?.at_ms ?? 0) {
+    setDraft(null);
+    if (issue) {
+      video.current?.pause();
+      seek(atMs);
+    }
+    void navigate({
+      to: ".",
+      search: issue ? { issue: issue.id, t: atMs } : {},
+      replace: true,
+      resetScroll: false,
+    });
+  }
+
+  async function attempt(work: () => Promise<void>, failure: string) {
+    try {
+      await work();
+      await refresh();
+    } catch (error) {
+      console.error(error);
+      toast.error(failure);
+    }
+  }
+
+  async function startIssue() {
+    const player = video.current;
+    player?.pause();
+    void navigate({ to: ".", search: {}, replace: true, resetScroll: false });
+    const atMs = Math.round(player ? player.currentTime * 1000 : time);
+    setDraft({ atMs, shot: player ? await captureFrame(player) : null, region: null });
+  }
+
+  async function addIssue(fields: IssueFields) {
+    if (!draft) return;
+    await attempt(async () => {
+      let path: string | null = null;
+      if (draft.shot) {
+        path = `${session.id}/shots/${crypto.randomUUID()}.jpg`;
+        const { error } = await supabase.storage
+          .from(BUCKET)
+          .upload(path, draft.shot, { contentType: "image/jpeg" });
+        if (error) throw error;
+      }
+      const { error } = await supabase.from("issues").insert({
+        ...fields,
+        session_id: session.id,
+        at_ms: draft.atMs,
+        source: "user",
+        region: parseRegion(draft.region) as unknown as Json,
+        screenshot_path: path,
+      });
+      if (error) throw error;
+      setDraft(null);
+      setView("open");
+    }, "The issue could not be added. Please try again.");
+  }
+
+  const saveIssue = (issue: FullIssue, fields: IssueFields) =>
+    attempt(async () => {
+      const { error } = await supabase.from("issues").update(fields).eq("id", issue.id);
+      if (error) throw error;
+      toast.success("Issue saved");
+      select(null);
+    }, "The changes could not be saved. Please try again.");
+
+  const setStatus = (list: FullIssue[], status: "open" | "dismissed") =>
+    attempt(async () => {
+      const { error } = await supabase
+        .from("issues")
+        .update({ status })
+        .in(
+          "id",
+          list.map((issue) => issue.id),
+        );
+      if (error) throw error;
+      setPicked(new Set());
+      select(null);
+    }, "The issues could not be changed. Please try again.");
+
+  const merge = () =>
+    attempt(async () => {
+      const [keep, ...others] = pickedIssues;
+      if (!keep || others.length === 0) return;
+      await mergeIssues(supabase, keep, others);
+      setPicked(new Set());
+    }, "The issues could not be merged. Please try again.");
+
+  const answer = (question: Question, verdict: "yes" | "no") =>
+    attempt(
+      () => answerQuestion({ data: { questionId: question.id, verdict } }),
+      "Your answer could not be saved. Please try again.",
+    );
+
+  return (
+    <>
+      <AppHeader>
+        <ExportMenu data={data} open={open} />
+        <Button size="sm" disabled={open.length === 0} onClick={() => setSending(open)}>
+          <Send /> Send issues
+        </Button>
+      </AppHeader>
+      <main className="mx-auto grid max-w-[100rem] gap-8 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_26rem]">
+        <div className="min-w-0 space-y-6">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight">{session.title}</h1>
+            {session.brief && (
+              <p className="mt-1 max-w-3xl text-muted-foreground">{session.brief}</p>
+            )}
+          </div>
+          <WaitingChecks sessionId={session.id} onDone={refresh} />
+          {recording && videoUrl ? (
+            <Stage
+              video={video}
+              src={videoUrl}
+              region={draft ? draft.region : selectedRegion}
+              drawing={draft !== null}
+              onDraw={(region) => setDraft((old) => (old ? { ...old, region } : old))}
+              onTime={setTime}
+              onReady={() => seek(time)}
+              onExpired={() => void renewVideo()}
+            />
+          ) : (
+            <div className="rounded-lg bg-stage px-6 py-16 text-stage-foreground">
+              {recording ? (
+                "Loading the recording…"
+              ) : (
+                <>
+                  The recording isn't stored yet.{" "}
+                  <Link to="/sessions" className="underline underline-offset-4">
+                    Finish saving it from your sessions
+                  </Link>
+                  .
+                </>
+              )}
+            </div>
+          )}
+          <Timeline
+            duration={recording?.duration_ms ?? session.duration_ms}
+            time={time}
+            issues={open}
+            markers={markers}
+            questions={waitingQuestions}
+            selectedId={selected?.id}
+            onSeek={seek}
+            onSelectIssue={select}
+          />
+          {markers.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="mr-1 text-muted-foreground">Moments you marked</span>
+              {markers.map((marker) => (
+                <Button
+                  key={marker.id}
+                  variant="outline"
+                  size="sm"
+                  className="font-mono"
+                  onClick={() => seek(marker.at_ms)}
+                >
+                  <Bookmark /> {formatTime(marker.at_ms)}
+                </Button>
+              ))}
+            </div>
+          )}
+          <Summary data={data} hasContent={open.length + transcript.length > 0} onDone={refresh} />
+          <Transcript segments={transcript} time={time} onSeek={seek} />
+        </div>
+
+        <aside className="min-w-0 space-y-5" aria-label="Issues">
+          {draft ? (
+            <IssueEditor
+              key={`new-${draft.atMs}`}
+              issue={null}
+              atMs={draft.atMs}
+              exports={[]}
+              onSave={addIssue}
+              onClose={() => setDraft(null)}
+            />
+          ) : selected ? (
+            <IssueEditor
+              key={selected.id}
+              issue={selected}
+              atMs={selected.at_ms}
+              exports={exports.filter((item) => item.issue_id === selected.id)}
+              onSave={(fields) => saveIssue(selected, fields)}
+              onStatus={(status) => setStatus([selected], status)}
+              onSeek={(ms) => select(selected, ms)}
+              onSeparate={(sighting) =>
+                attempt(async () => {
+                  await separateSighting(supabase, sighting, selected);
+                  toast.success("This is now its own issue");
+                }, "It could not be separated. Please try again.")
+              }
+              onClose={() => select(null)}
+            />
+          ) : (
+            <>
+              <Button size="lg" className="w-full" disabled={!videoUrl} onClick={startIssue}>
+                <Plus /> Add an issue at {formatTime(time)}
+              </Button>
+              <OpenQuestions questions={waitingQuestions} onSeek={seek} onAnswer={answer} />
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="text-lg font-semibold tracking-tight">
+                  {view === "open"
+                    ? `${open.length} ${open.length === 1 ? "issue" : "issues"}`
+                    : "Dismissed"}
+                </h2>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setView(view === "open" ? "dismissed" : "open");
+                    setPicked(new Set());
+                  }}
+                >
+                  {view === "open" ? "Show dismissed" : "Show open"}
+                </Button>
+              </div>
+              {pickedIssues.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md bg-secondary px-3 py-2">
+                  <span className="mr-auto text-sm">{pickedIssues.length} selected</span>
+                  {view === "open" ? (
+                    <>
+                      {pickedIssues.length > 1 && (
+                        <Button size="sm" variant="outline" onClick={merge}>
+                          Merge
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setStatus(pickedIssues, "dismissed")}
+                      >
+                        Dismiss
+                      </Button>
+                      <Button size="sm" onClick={() => setSending(pickedIssues)}>
+                        Send
+                      </Button>
+                    </>
+                  ) : (
+                    <Button size="sm" onClick={() => setStatus(pickedIssues, "open")}>
+                      Restore
+                    </Button>
+                  )}
+                </div>
+              )}
+              {shown.length === 0 ? (
+                <p className="border-t py-6 text-sm text-muted-foreground">
+                  {view === "open"
+                    ? "No open issues. Pause the recording where something is wrong and add one."
+                    : "Nothing was dismissed."}
+                </p>
+              ) : (
+                <IssueList
+                  issues={shown}
+                  exports={exports}
+                  picked={picked}
+                  onPick={(id, on) =>
+                    setPicked((old) => {
+                      const next = new Set(old);
+                      if (on) next.add(id);
+                      else next.delete(id);
+                      return next;
+                    })
+                  }
+                  onSelect={(issue) => select(issue)}
+                />
+              )}
+            </>
+          )}
+        </aside>
+      </main>
+      {sending && (
+        <SendDialog
+          issues={sending}
+          exports={exports}
+          sessionTitle={session.title}
+          onClose={() => setSending(null)}
+          onSent={refresh}
+        />
+      )}
+    </>
+  );
+}
+
+/** Checks that could not run while recording start by themselves; the button is for what still fails. */
+function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () => Promise<void> }) {
+  const { data: count = 0, refetch } = useQuery({
+    queryKey: ["waiting-checks", sessionId],
+    queryFn: () => countJobs(sessionId),
+  });
+  const [left, setLeft] = useState<number | null>(null);
+  const started = useRef(false);
+
+  const run = useCallback(async () => {
+    setLeft(await countJobs(sessionId));
+    const result = await finishWaitingJobs(sessionId, setLeft);
+    if (result.left === 0) await summarise({ data: { sessionId } });
+    else if (result.problem) toast.error(PROBLEM_TEXT[result.problem].split(".")[0]);
+    setLeft(null);
+    await Promise.all([refetch(), onDone()]);
+  }, [sessionId, refetch, onDone]);
+
+  useEffect(() => {
+    if (count === 0 || started.current) return;
+    started.current = true;
+    run().catch((error: unknown) => {
+      console.error(error);
+      setLeft(null);
+    });
+  }, [count, run]);
+
+  if (count === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-accent px-4 py-3">
+      <p role="status">
+        {left === null
+          ? `${count} AI ${count === 1 ? "check" : "checks"} couldn't be done yet.`
+          : `Finishing AI checks, ${left} to go…`}
+      </p>
+      {left === null && (
+        <Button size="sm" onClick={() => void run()}>
+          Try again
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function Summary({
+  data,
+  hasContent,
+  onDone,
+}: {
+  data: SessionBundle;
+  hasContent: boolean;
+  onDone: () => Promise<void>;
+}) {
+  const { session } = data;
+  const [busy, setBusy] = useState(false);
+  async function write() {
+    setBusy(true);
+    const result = await summarise({ data: { sessionId: session.id } }).catch(() => null);
+    if (!result?.ok) toast.error("DeepSeek could not write the summary. Please try again later.");
+    await onDone();
+    setBusy(false);
+  }
+  if (!session.summary && !hasContent) return null;
+  return (
+    <section aria-label="Summary" className="space-y-2">
+      <h2 className="text-lg font-semibold tracking-tight">Summary</h2>
+      {session.summary ? (
+        <p className="max-w-3xl whitespace-pre-wrap leading-relaxed">{session.summary}</p>
+      ) : (
+        <Button variant="outline" size="sm" disabled={busy} onClick={write}>
+          {busy ? "Writing…" : "Write a summary"}
+        </Button>
+      )}
+      <p className="text-xs text-muted-foreground">
+        {session.ai_checks} AI checks and {formatTime(session.ai_speech_ms)} of speech, about $
+        {session.ai_cost_usd.toFixed(session.ai_cost_usd < 0.1 ? 3 : 2)} at DeepSeek's list prices
+      </p>
+    </section>
+  );
+}
+
+function ExportMenu({ data, open }: { data: SessionBundle; open: FullIssue[] }) {
+  const { session, media } = data;
+  const [busy, setBusy] = useState(false);
+  const name = fileSlug(session.title);
+
+  async function savePdf() {
+    setBusy(true);
+    const { pdfReport, UnsupportedScriptError } = await import("@/lib/report/pdf");
+    try {
+      const blob = await pdfReport(session, open, async (path) => {
+        const { data: file, error } = await supabase.storage.from(BUCKET).download(path);
+        if (error) throw error;
+        return file.arrayBuffer();
+      });
+      downloadBlob(blob, `${name}.pdf`);
+    } catch (error) {
+      console.error(error);
+      toast.error(
+        error instanceof UnsupportedScriptError
+          ? "The PDF can't show this writing system. Use the Markdown report instead."
+          : "The PDF could not be made. Please try again.",
+      );
+    }
+    setBusy(false);
+  }
+
+  function saveMarkdown() {
+    const text = markdownReport(session, open, window.location.origin);
+    downloadBlob(new Blob([text], { type: "text/markdown;charset=utf-8" }), `${name}.md`);
+  }
+
+  async function saveMedia(file: MediaFile) {
+    const filename = `${name}-${file.track}.webm`;
+    const { data: link, error } = await supabase.storage
+      .from(BUCKET)
+      .createSignedUrl(file.path, 3600, { download: filename });
+    if (error) toast.error("The file could not be downloaded. Please try again.");
+    else window.location.assign(link.signedUrl);
+  }
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="outline" size="sm" disabled={busy}>
+          <Download /> {busy ? "Preparing…" : "Export"}
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-64">
+        <DropdownMenuItem onSelect={() => void savePdf()}>Report as PDF</DropdownMenuItem>
+        <DropdownMenuItem onSelect={saveMarkdown}>Report as Markdown</DropdownMenuItem>
+        {media.length > 0 && <DropdownMenuSeparator />}
+        {media.map((file) => (
+          <DropdownMenuItem key={file.id} onSelect={() => void saveMedia(file)}>
+            <span className="min-w-0 flex-1 truncate">{file.label}</span>
+            <span className="text-muted-foreground">{formatSize(file.size_bytes)}</span>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
