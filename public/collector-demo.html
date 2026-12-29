@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Snag log collector demo</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family:
+          system-ui,
+          -apple-system,
+          Segoe UI,
+          sans-serif;
+        line-height: 1.5;
+      }
+      body {
+        max-width: 760px;
+        margin: 2rem auto;
+        padding: 0 1rem;
+      }
+      h1 {
+        font-size: 1.5rem;
+        margin-bottom: 0.25rem;
+      }
+      p {
+        margin-top: 0.25rem;
+      }
+      label {
+        display: block;
+        font-size: 0.85rem;
+        font-weight: 600;
+        margin-top: 0.75rem;
+      }
+      input,
+      select {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 0.5rem;
+        font: inherit;
+      }
+      .row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 0.75rem;
+      }
+      .buttons {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        margin-top: 1rem;
+      }
+      button {
+        padding: 0.5rem 0.8rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      pre {
+        background: rgba(127, 127, 127, 0.12);
+        padding: 0.75rem;
+        border-radius: 6px;
+        overflow: auto;
+        min-height: 3rem;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+      .hint {
+        font-size: 0.875rem;
+        opacity: 0.8;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Snag log collector demo</h1>
+    <p class="hint">
+      Open this page and enter the endpoint and token from your session's
+      <strong>Logs → Tokens</strong> dialog. Values stay in this page's memory only (nothing is
+      saved to localStorage) and the token field is masked. Do not share URLs containing tokens.
+    </p>
+
+    <label for="endpoint">Ingest endpoint</label>
+    <input id="endpoint" placeholder="https://snag.example/api/ingest/<token>" />
+
+    <div class="row">
+      <div>
+        <label for="token">Token (optional, sent as Authorization header)</label>
+        <input id="token" type="password" placeholder="snag_ing_..." autocomplete="off" />
+      </div>
+      <div>
+        <label for="source">Source</label>
+        <select id="source">
+          <option value="browser">browser</option>
+          <option value="network">network</option>
+          <option value="custom">custom</option>
+          <option value="server">server</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="buttons">
+      <button id="start" type="button">Start collector</button>
+      <button id="log" type="button">Log sample messages</button>
+      <button id="throw" type="button">Throw uncaught error</button>
+      <button id="reject" type="button">Unhandled rejection</button>
+      <button id="fail" type="button">Failing fetch (404)</button>
+      <button id="ok" type="button">Successful fetch</button>
+      <button id="xhr" type="button">XHR request</button>
+      <button id="flush" type="button">Flush now</button>
+    </div>
+
+    <p class="hint">Status: <span id="status">not started</span></p>
+    <pre id="output"></pre>
+
+    <script src="/collector.js"></script>
+    <script>
+      (function () {
+        var $ = function (id) {
+          return document.getElementById(id);
+        };
+        // Optional query parameters are read once, then stripped from the
+        // address bar. Nothing is persisted to browser storage.
+        var params = new URLSearchParams(window.location.search);
+        $("endpoint").value = params.get("endpoint") || "/api/ingest";
+        $("token").value = params.get("token") || "";
+        $("source").value = params.get("source") || "browser";
+        if (params.has("token") || params.has("endpoint") || params.has("source")) {
+          try {
+            var clean = new URL(window.location.href);
+            clean.searchParams.delete("token");
+            clean.searchParams.delete("endpoint");
+            clean.searchParams.delete("source");
+            window.history.replaceState(null, "", clean.pathname + clean.search + clean.hash);
+          } catch (e) {}
+        }
+
+        function write(line) {
+          var output = $("output");
+          output.textContent += line + "\n";
+          output.scrollTop = output.scrollHeight;
+        }
+        function setStatus(text) {
+          $("status").textContent = text;
+        }
+        function config() {
+          return {
+            endpoint: $("endpoint").value.trim(),
+            token: $("token").value.trim(),
+            source: $("source").value,
+          };
+        }
+        $("start").addEventListener("click", function () {
+          var current = config();
+          var options = { endpoint: current.endpoint, source: current.source };
+          if (current.token) options.token = current.token;
+          window.SnagLogs.init(options);
+          setStatus("collector started → " + current.endpoint);
+          write("collector started (source=" + current.source + ")");
+        });
+        $("log").addEventListener("click", function () {
+          console.info("demo: info message", { at: new Date().toISOString() });
+          console.log("demo: log message with a token sk-1234567890abcdefghij");
+          console.warn("demo: warning with an email jane.doe@example.com");
+          console.error("demo: error message with Authorization: Bearer abcdef1234567890");
+          window.SnagLogs.log("debug", "demo: custom debug event", { feature: "demo" });
+          write("logged sample messages; queue=" + window.SnagLogs.queueSize());
+        });
+        $("throw").addEventListener("click", function () {
+          setTimeout(function () {
+            throw new Error("demo: uncaught test error");
+          }, 0);
+        });
+        $("reject").addEventListener("click", function () {
+          Promise.reject(new Error("demo: unhandled rejection test"));
+        });
+        $("fail").addEventListener("click", function () {
+          fetch("/api/demo-does-not-exist-" + Date.now()).catch(function () {});
+        });
+        $("ok").addEventListener("click", function () {
+          fetch("/healthz").catch(function () {});
+        });
+        $("xhr").addEventListener("click", function () {
+          try {
+            var xhr = new XMLHttpRequest();
+            xhr.open("GET", "/api/demo-xhr-" + Date.now());
+            xhr.send();
+          } catch (e) {}
+        });
+        $("flush").addEventListener("click", function () {
+          window.SnagLogs.flush().then(function () {
+            setStatus("flushed; queue=" + window.SnagLogs.queueSize());
+            write("flushed; queue=" + window.SnagLogs.queueSize());
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

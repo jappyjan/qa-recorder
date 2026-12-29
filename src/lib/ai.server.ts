@@ -1,13 +1,17 @@
 import {
   ANALYST_PROMPT,
+  ANALYST_PROMPT_NO_LOGS,
   LINEAR_SUGGEST_PROMPT,
   SAME_PROMPT,
   SUMMARY_PROMPT,
+  SUMMARY_PROMPT_NO_LOGS,
   linearSuggestionText,
   momentText,
   sameText,
   summaryText,
 } from "./ai-prompts";
+import { buildMomentLogContext, buildSummaryLogContext, type LogAiContext } from "./log-ai-context";
+import { loadLogAiMomentEventsRecord, loadLogAiSummaryEventsRecord } from "./logs.server";
 import {
   analysisSchema,
   answerSchema,
@@ -581,8 +585,8 @@ export async function analyseMoment(
   await assertSessionOwned(userId, sessionId);
   const sql = await getSql();
   const [sessionRows, transcript, { known, questions }] = await Promise.all([
-    sql<{ brief: string; language: string }[]>`
-      SELECT brief, language FROM sessions
+    sql<{ brief: string; language: string; logs_ai_enabled: boolean }[]>`
+      SELECT brief, language, logs_ai_enabled FROM sessions
       WHERE id = ${sessionId}::uuid AND user_id = ${userId} LIMIT 1
     `,
     sql<{ start_ms: number; text: string }[]>`
@@ -601,6 +605,20 @@ export async function analyseMoment(
       ? (transcript.find((segment) => toNumber(segment.start_ms) === atMs)?.text ?? "")
       : "";
 
+  // Logs are opt-in. Fail closed: if reading them fails, analyse without them.
+  let logContext: LogAiContext | undefined;
+  if (session.logs_ai_enabled === true) {
+    try {
+      const source = await loadLogAiMomentEventsRecord(userId, sessionId, atMs);
+      const context = buildMomentLogContext(source.events, atMs, {
+        totalEligible: source.totalEligible,
+      });
+      if (context.text) logContext = context;
+    } catch (error) {
+      console.error("Could not read session logs for the moment check", error);
+    }
+  }
+
   const content: ContentPart[] = [
     {
       type: "text",
@@ -613,6 +631,7 @@ export async function analyseMoment(
           transcript: [...transcript]
             .reverse()
             .map((segment) => ({ start_ms: toNumber(segment.start_ms), text: segment.text })),
+          logs: logContext ?? null,
         },
         trigger,
         atMs,
@@ -628,7 +647,7 @@ export async function analyseMoment(
     userId,
     sessionId,
     "deepseek-flash",
-    ANALYST_PROMPT,
+    logContext ? ANALYST_PROMPT : ANALYST_PROMPT_NO_LOGS,
     content,
     (value) => analysisSchema.safeParse(value).data ?? null,
   );
@@ -802,7 +821,20 @@ export async function summariseSession(
   const { session } = bundle;
   const open = bundle.issues.filter((issue) => issue.status === "open");
   const said = bundle.transcript;
-  if (open.length === 0 && said.length === 0) {
+  // Logs are opt-in. Fail closed: if reading them fails, summarise without them.
+  let logContext: LogAiContext | undefined;
+  if (session.logs_ai_enabled === true) {
+    try {
+      const source = await loadLogAiSummaryEventsRecord(userId, sessionId);
+      const context = buildSummaryLogContext(source.events, {
+        totalEligible: source.totalEligible,
+      });
+      if (context.text) logContext = context;
+    } catch (error) {
+      console.error("Could not read session logs for the summary", error);
+    }
+  }
+  if (open.length === 0 && said.length === 0 && !logContext) {
     // Nothing to summarise: release a claim so a later attempt can run.
     if (clientKey && claimToken)
       await releaseAiRequest(userId, sessionId, "summary", clientKey, claimToken).catch(
@@ -815,8 +847,8 @@ export async function summariseSession(
     userId,
     sessionId,
     "deepseek-v4-pro",
-    SUMMARY_PROMPT,
-    summaryText(session.title, session.brief, session.language, open, said),
+    logContext ? SUMMARY_PROMPT : SUMMARY_PROMPT_NO_LOGS,
+    summaryText(session.title, session.brief, session.language, open, said, logContext ?? null),
     (value) => {
       const parsed = summarySchema.safeParse(value);
       return parsed.success ? parsed.data : null;

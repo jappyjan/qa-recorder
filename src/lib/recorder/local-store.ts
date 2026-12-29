@@ -1,4 +1,5 @@
 /** Recording pieces, unfinished AI checks and leases, kept in this browser until safely stored. */
+import type { SessionClockData } from "../log-clock";
 import { readCachedViewer } from "../viewer-cache";
 import { newId } from "./id";
 
@@ -23,6 +24,10 @@ export interface LocalRecording {
   sessionId: string;
   title: string;
   startedAt: number;
+  /** Wall-clock start, stop and pause intervals for aligning logs to the recording. */
+  clock?: SessionClockData;
+  /** Monotonic version of `clock`, rejected by the server if stale. */
+  clockRevision?: number;
   tracks: TrackInfo[];
   details: LocalRecordingDetails;
   state: LocalRecordingState;
@@ -158,6 +163,8 @@ export function normalizeRecording(
     sessionId: input.sessionId,
     title,
     startedAt: input.startedAt,
+    ...(input.clock ? { clock: input.clock } : {}),
+    ...(typeof input.clockRevision === "number" ? { clockRevision: input.clockRevision } : {}),
     tracks: input.tracks ?? [],
     details: input.details ?? {
       title,
@@ -359,6 +366,23 @@ export async function updateRecording(
     transaction.onerror = transaction.onabort = () =>
       reject(transaction.error ?? new Error("Browser storage failed"));
   });
+}
+
+/**
+ * Updates the persisted clock of an existing local recording in ONE readwrite
+ * transaction, so concurrent pause/resume/stop updates cannot clobber a newer
+ * snapshot with an older read.
+ */
+export async function updateRecordingClock(
+  sessionId: string,
+  clock: SessionClockData,
+  revision?: number,
+): Promise<void> {
+  await updateRecording(sessionId, (current) => ({
+    ...current,
+    clock,
+    ...(revision !== undefined ? { clockRevision: revision } : {}),
+  }));
 }
 
 export const savePiece = (piece: Piece) => run("pieces", "readwrite", (store) => store.put(piece));

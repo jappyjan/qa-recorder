@@ -7,6 +7,8 @@ import {
   StreamTarget,
   WebMOutputFormat,
 } from "mediabunny";
+import type { SessionClockData } from "../log-clock";
+import { saveSessionClock } from "../log.functions";
 import { getSessionMedia, markSessionReady, upsertMediaFile } from "../session.functions";
 import { isUnauthorizedError, notifyAuthExpired } from "../auth-errors";
 import {
@@ -70,12 +72,36 @@ async function backupPieces(sessionId: string): Promise<Blob[]> {
 
 const VIDEO_TRACK: TrackInfo = { id: "video", kind: "video", label: "Screen recording" };
 
+/** Persists the recording clock from this browser (used on stop and crash recovery). */
+async function persistLocalClock(
+  sessionId: string,
+  local: Awaited<ReturnType<typeof getRecording>>,
+): Promise<void> {
+  let clock: SessionClockData | null = local?.clock ?? null;
+  if (!clock && local && Number.isFinite(local.startedAt)) {
+    clock = { startedAt: new Date(local.startedAt).toISOString(), stoppedAt: null, pauses: [] };
+  }
+  if (!clock) return;
+  try {
+    await saveSessionClock({
+      data: {
+        sessionId,
+        clock,
+        ...(typeof local?.clockRevision === "number" ? { revision: local.clockRevision } : {}),
+      },
+    });
+  } catch (error) {
+    console.error("Could not save the recording clock", error);
+  }
+}
+
 /** Turns the saved pieces into finished files. Safe to run again after it was interrupted. */
 export async function finaliseRecording(
   sessionId: string,
   onProgress: (progress: FinaliseProgress) => void,
 ): Promise<void> {
   const local = await getRecording(sessionId);
+  await persistLocalClock(sessionId, local);
   const stored = await getSessionMedia({ data: { sessionId } });
   const finished = new Set(stored.map((file) => file.track));
   let duration = Math.max(0, ...stored.map((file) => file.duration_ms));

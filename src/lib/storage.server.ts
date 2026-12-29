@@ -1,5 +1,5 @@
 import { createReadStream, createWriteStream } from "node:fs";
-import { lstat, mkdir, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -12,25 +12,47 @@ export function recordingsDir(): string {
 export const FOLDERS = ["parts", "media", "shots"] as const;
 export type Folder = (typeof FOLDERS)[number];
 
+/** Internal storage folders include logs; client-facing folder enums stay `FOLDERS`. */
+export const STORAGE_FOLDERS = [...FOLDERS, "logs"] as const;
+export type StorageFolder = (typeof STORAGE_FOLDERS)[number];
+
 export interface ParsedPath {
   sessionId: string;
-  folder: Folder;
+  folder: StorageFolder;
   name: string;
 }
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const LOG_SOURCE_NAME = /^[a-z][a-z0-9_-]{0,23}$/;
+export const LOG_CHUNK_ID = /^[a-f0-9]{16,36}$/;
 
-/** `<sessionId>/(parts|media|shots)/<name>` with no traversal or hidden files. */
+/** `<sessionId>/(parts|media|shots|logs)/<name>` with no traversal or hidden files. */
 export function parseRecordingPath(path: string): ParsedPath | null {
   const parts = path.split("/");
   if (parts.length !== 3) return null;
   const [sessionId, folder, name] = parts;
   if (!sessionId || !folder || !name) return null;
   if (!SESSION_ID.test(sessionId)) return null;
-  if (!(FOLDERS as readonly string[]).includes(folder)) return null;
+  if (!(STORAGE_FOLDERS as readonly string[]).includes(folder)) return null;
   if (!NAME.test(name) || name === "." || name === "..") return null;
-  return { sessionId, folder: folder as Folder, name };
+  return { sessionId, folder: folder as StorageFolder, name };
+}
+
+/** Server-generated log chunk path: `<sessionId>/logs/<source>-<chunkId>.ndjson`. */
+export function logChunkPath(sessionId: string, source: string, chunkId: string): string {
+  if (!SESSION_ID.test(sessionId)) throw new Error("Invalid session id");
+  if (!LOG_SOURCE_NAME.test(source)) throw new Error("Invalid log source");
+  if (!LOG_CHUNK_ID.test(chunkId)) throw new Error("Invalid log chunk id");
+  return `${sessionId}/logs/${source}-${chunkId}.ndjson`;
+}
+
+export function parseLogPath(path: string): (ParsedPath & { folder: "logs" }) | null {
+  const parsed = parseRecordingPath(path);
+  if (!parsed || parsed.folder !== "logs") return null;
+  const match = /^([a-z][a-z0-9_-]{0,23})-([a-f0-9]{16,36})\.ndjson$/.exec(parsed.name);
+  if (!match) return null;
+  return { ...parsed, folder: "logs" };
 }
 
 export function isSessionId(value: string): boolean {
@@ -167,6 +189,38 @@ export async function removeRecordingFile(path: string): Promise<void> {
   });
 }
 
+/** Lists validated log chunk files for a session (internal use; not exposed by the file API). */
+export async function listLogFiles(sessionId: string): Promise<string[]> {
+  if (!SESSION_ID.test(sessionId)) return [];
+  const dir = resolve(recordingsDir(), sessionId, "logs");
+  try {
+    await ensureNoSymlink(join(dir, "probe"));
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isFile() && parseLogPath(`${sessionId}/logs/${entry.name}`) !== null)
+      .map((entry) => `${sessionId}/logs/${entry.name}`)
+      .sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/** Reads a validated log chunk file, refusing symlinks. */
+export async function readLogFile(path: string): Promise<Buffer | null> {
+  if (!parseLogPath(path)) return null;
+  const target = resolveRecordingPath(path);
+  if (!target) return null;
+  try {
+    await ensureNoSymlink(target.file);
+    const info = await lstat(target.file);
+    if (!info.isFile()) return null;
+    return await readFile(target.file);
+  } catch {
+    return null;
+  }
+}
+
 export async function removeSessionDirectory(sessionId: string): Promise<void> {
   if (!SESSION_ID.test(sessionId)) throw new Error("Invalid session id");
   const dir = resolve(recordingsDir(), sessionId);
@@ -189,6 +243,8 @@ export function contentTypeFor(name: string): string {
       return "video/mp4";
     case ".json":
       return "application/json";
+    case ".ndjson":
+      return "application/x-ndjson";
     default:
       return "application/octet-stream";
   }

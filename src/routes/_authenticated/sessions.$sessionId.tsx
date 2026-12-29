@@ -13,12 +13,14 @@ import { z } from "zod";
 import { AppHeader } from "@/components/app-header";
 import { IssueEditor, type IssueFields } from "@/components/review/issue-editor";
 import { IssueList } from "@/components/review/issue-list";
+import { Logs } from "@/components/review/logs";
 import { OpenQuestions } from "@/components/review/open-questions";
 import { SendDialog } from "@/components/review/send-dialog";
 import { Stage } from "@/components/review/stage";
 import { Timeline } from "@/components/review/timeline";
 import { Transcript } from "@/components/review/transcript";
 import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -38,6 +40,7 @@ import {
   type Question,
   type Region,
 } from "@/lib/domain";
+import { getLogTicks, listLogIssueLinks, unlinkLogFromIssue } from "@/lib/log.functions";
 import { discardFailedAiJobs, resetAiJobsForRetry } from "@/lib/recorder/ai-pipeline";
 import { createAiJobResumer, type AiJobResumer } from "@/lib/recorder/ai-resume";
 import { clearSummaryKey, countJobs, getOrCreateSummaryKey } from "@/lib/recorder/local-store";
@@ -184,6 +187,29 @@ function Review({ data }: { data: SessionBundle }) {
   const [view, setView] = useState<"open" | "dismissed">("open");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [sending, setSending] = useState<FullIssue[] | null>(null);
+  const [showLogTicks, setShowLogTicks] = useState(true);
+
+  const linksQuery = useQuery({
+    queryKey: ["log-links", session.id],
+    queryFn: () => listLogIssueLinks({ data: { sessionId: session.id } }),
+    staleTime: 30_000,
+  });
+  const ticksQuery = useQuery({
+    queryKey: ["log-ticks", session.id],
+    queryFn: () => getLogTicks({ data: { sessionId: session.id } }),
+    staleTime: 30_000,
+  });
+  const logLinks = linksQuery.data?.links ?? [];
+  const logTicks = ticksQuery.data?.ticks ?? [];
+  const alignedLogCount = ticksQuery.data?.totalAlignedEvents ?? 0;
+
+  const refreshLinks = useCallback(
+    () => queryClient.invalidateQueries({ queryKey: ["log-links", session.id] }),
+    [queryClient, session.id],
+  );
+  const refreshLogTicks = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["log-ticks", session.id] });
+  }, [queryClient, session.id]);
 
   const recording = media.find((file) => file.kind === "video");
   const videoUrl = recording ? `/api/files/${recording.path}` : undefined;
@@ -434,6 +460,9 @@ function Review({ data }: { data: SessionBundle }) {
             selectedId={selected?.id}
             onSeek={seek}
             onSelectIssue={select}
+            logTicks={logTicks}
+            showLogTicks={showLogTicks}
+            onToggleLogTicks={() => setShowLogTicks((on) => !on)}
           />
           {markers.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -451,8 +480,35 @@ function Review({ data }: { data: SessionBundle }) {
               ))}
             </div>
           )}
-          <Summary data={data} hasContent={open.length + transcript.length > 0} onDone={refresh} />
-          <Transcript segments={transcript} time={time} onSeek={seek} />
+          <Summary
+            data={data}
+            hasContent={open.length + transcript.length > 0}
+            logsAiEnabled={session.logs_ai_enabled}
+            hasAlignedLogs={alignedLogCount > 0}
+            onDone={refresh}
+          />
+          <Tabs defaultValue="transcript" className="space-y-1">
+            <TabsList>
+              <TabsTrigger value="transcript">Transcript</TabsTrigger>
+              <TabsTrigger value="logs">Logs</TabsTrigger>
+            </TabsList>
+            <TabsContent value="transcript" className="mt-4">
+              <Transcript segments={transcript} time={time} onSeek={seek} />
+            </TabsContent>
+            <TabsContent value="logs" className="mt-4">
+              <Logs
+                sessionId={session.id}
+                issues={issues}
+                links={logLinks}
+                time={time}
+                onSeek={seek}
+                onSelectIssue={(issue) => select(issue)}
+                onLinksChanged={refreshLinks}
+                onRefresh={refreshLogTicks}
+                logsAiEnabled={session.logs_ai_enabled}
+              />
+            </TabsContent>
+          </Tabs>
         </div>
 
         <aside
@@ -485,6 +541,18 @@ function Review({ data }: { data: SessionBundle }) {
                   toast.success("This is now its own issue");
                 }, "It could not be separated. Please try again.")
               }
+              logLinks={logLinks.filter((link) => link.issue_id === selected.id)}
+              onSeekLog={(ms) => select(selected, ms)}
+              onUnlinkLog={async (link) => {
+                try {
+                  await unlinkLogFromIssue({ data: { sessionId: session.id, linkId: link.id } });
+                  await refreshLinks();
+                  toast.success("Log excerpt unlinked");
+                } catch (error) {
+                  console.error(error);
+                  toast.error("The log excerpt could not be unlinked. Please try again.");
+                }
+              }}
               onClose={() => select(null)}
             />
           ) : (
@@ -735,14 +803,19 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
 function Summary({
   data,
   hasContent,
+  logsAiEnabled,
+  hasAlignedLogs,
   onDone,
 }: {
   data: SessionBundle;
   hasContent: boolean;
+  logsAiEnabled: boolean;
+  hasAlignedLogs: boolean;
   onDone: () => Promise<void>;
 }) {
   const { session } = data;
   const [busy, setBusy] = useState(false);
+  const logsContextAvailable = logsAiEnabled && hasAlignedLogs;
   async function write() {
     setBusy(true);
     const clientKey = await getOrCreateSummaryKey(session.id).catch(() => undefined);
@@ -774,16 +847,34 @@ function Summary({
     await onDone();
     setBusy(false);
   }
-  if (!session.summary && !hasContent) return null;
+  if (!session.summary && !hasContent && !logsContextAvailable) return null;
+  const writeLabel = logsContextAvailable
+    ? session.summary
+      ? "Rewrite summary with logs"
+      : "Write summary with logs"
+    : "Write a summary";
   return (
     <section aria-label="Summary" className="space-y-2">
       <h2 className="text-lg font-semibold tracking-tight">Summary</h2>
       {session.summary ? (
-        <p className="max-w-3xl whitespace-pre-wrap leading-relaxed">{session.summary}</p>
+        <>
+          <p className="max-w-3xl whitespace-pre-wrap leading-relaxed">{session.summary}</p>
+          {logsContextAvailable && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={write}>
+              {busy ? "Writing…" : writeLabel}
+            </Button>
+          )}
+        </>
       ) : (
         <Button variant="outline" size="sm" disabled={busy} onClick={write}>
-          {busy ? "Writing…" : "Write a summary"}
+          {busy ? "Writing…" : writeLabel}
         </Button>
+      )}
+      {logsContextAvailable && (
+        <p className="text-xs text-muted-foreground">
+          Log excerpts are included in new summaries. Existing AI moment checks are not rerun
+          retroactively.
+        </p>
       )}
       <p className="text-xs text-muted-foreground">
         {session.ai_checks} AI checks and {formatTime(session.ai_speech_ms)} of speech, about $
