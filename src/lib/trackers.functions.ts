@@ -1,9 +1,11 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { decideResend } from "./export-rules";
+import { decideResend, validTrackerDestination } from "./export-rules";
 import { trackerBody } from "./report/issue-text";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { TARGETS, type Destination, type TrackerProblem } from "./trackers";
+import { requireUser } from "./auth-middleware";
+import type { Destination, TrackerProblem } from "./trackers";
+
+const TARGETS = ["github", "linear"] as const;
 
 const target = z.enum(TARGETS);
 
@@ -16,7 +18,7 @@ export type Destinations =
 
 /** Checks a key with its service and keeps it, encrypted, for the signed-in account. */
 export const connectTracker = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .inputValidator((input) =>
     z
       .object({
@@ -32,30 +34,30 @@ export const connectTracker = createServerFn({ method: "POST" })
     async ({ data, context }): Promise<{ ok: true } | { ok: false; problem: TrackerProblem }> => {
       const { keyPurpose, TrackerError, whoOwns } = await import("./trackers.server");
       const { seal } = await import("./secret-box.server");
+      const { upsertTrackerConnection } = await import("./data.server");
       let account: string;
       try {
         account = await whoOwns(data);
       } catch (failure) {
         return { ok: false, problem: failure instanceof TrackerError ? failure.problem : "failed" };
       }
-      const { error } = await context.supabase.from("tracker_connections").upsert({
-        user_id: context.userId,
-        target: data.target,
+      await upsertTrackerConnection(
+        context.user.id,
+        data.target,
         account,
-        encrypted_key: await seal(data.key, keyPurpose(context.userId, data.target)),
-      });
-      if (error) throw error;
+        await seal(data.key, keyPurpose(context.user.id, data.target)),
+      );
       return { ok: true };
     },
   );
 
 export const getDestinations = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .inputValidator((input) => z.object({ target }).parse(input))
   .handler(async ({ data, context }): Promise<Destinations> => {
     const { listDestinations, loadAccess, TrackerError } = await import("./trackers.server");
     try {
-      const access = await loadAccess(context.supabase, context.userId, data.target);
+      const access = await loadAccess(context.user.id, data.target);
       if (!access) return { status: "not-connected" };
       return { status: "ok", destinations: await listDestinations(access) };
     } catch (failure) {
@@ -65,13 +67,13 @@ export const getDestinations = createServerFn({ method: "GET" })
   });
 
 export const sendIssue = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .inputValidator((input) =>
     z
       .object({
         issueId: z.uuid(),
         target,
-        destination: z.string().regex(/^[\w.-]+(\/[\w.-]+)?$/),
+        destination: z.string().max(200).refine(validTrackerDestination, "Invalid destination"),
         destinationLabel: z.string().max(200),
         origin: z.url(),
       })
@@ -80,45 +82,40 @@ export const sendIssue = createServerFn({ method: "POST" })
   .handler(async ({ data, context }): Promise<SendResult> => {
     const { createInTracker, findInTracker, loadAccess, TrackerError } =
       await import("./trackers.server");
-    const db = context.supabase;
+    const {
+      claimIssueExport,
+      getIssueExport,
+      getIssueForSend,
+      markIssueExportFailed,
+      markIssueExportSent,
+      retryIssueExport,
+    } = await import("./data.server");
+    const userId = context.user.id;
     let access;
     try {
-      access = await loadAccess(db, context.userId, data.target);
+      access = await loadAccess(userId, data.target);
     } catch (failure) {
       if (failure instanceof TrackerError) return { ok: false, reason: failure.problem };
       throw failure;
     }
     if (!access) return { ok: false, reason: "key" };
-    const { data: issue, error } = await db
-      .from("issues")
-      .select("*, sessions!inner(title), sightings:issue_sightings(*)")
-      .eq("id", data.issueId)
-      .single();
-    if (error) throw error;
+    const loaded = await getIssueForSend(userId, data.issueId);
+    if (!loaded) throw new Error("Issue not found");
+    const { issue, sessionTitle } = loaded;
 
-    const attempt = {
-      destination: data.destination,
-      destination_label: data.destinationLabel,
-      status: "sending",
-      error: null,
-      attempted_at: new Date().toISOString(),
-    };
     // One row per issue and tracker: whoever creates or claims it is the only one sending.
     let earlier: { destination: string; created_at: string } | null = null;
-    let claim = await db
-      .from("issue_exports")
-      .insert({ ...attempt, issue_id: issue.id, target: data.target })
-      .select()
-      .maybeSingle();
-    if (claim.error) {
-      if (claim.error.code !== "23505") throw claim.error;
-      const { data: existing, error: readError } = await db
-        .from("issue_exports")
-        .select()
-        .eq("issue_id", issue.id)
-        .eq("target", data.target)
-        .single();
-      if (readError) throw readError;
+    const claim = await claimIssueExport(
+      userId,
+      issue.id,
+      data.target,
+      data.destination,
+      data.destinationLabel,
+    );
+    let row = claim.row;
+    if (!row) {
+      const existing = claim.existing;
+      if (!existing) throw new Error("Issue not found");
       const decision = decideResend(existing, Date.now());
       if (decision === "already-sent") {
         return {
@@ -130,17 +127,9 @@ export const sendIssue = createServerFn({ method: "POST" })
       }
       if (decision === "in-progress") return { ok: false, reason: "in-progress" };
       earlier = existing;
-      claim = await db
-        .from("issue_exports")
-        .update({ status: "sending", error: null, attempted_at: attempt.attempted_at })
-        .eq("id", existing.id)
-        .eq("attempted_at", existing.attempted_at)
-        .select()
-        .maybeSingle();
-      if (claim.error) throw claim.error;
+      row = await retryIssueExport(userId, existing);
+      if (!row) return { ok: false, reason: "in-progress" };
     }
-    const row = claim.data;
-    if (!row) return { ok: false, reason: "in-progress" };
 
     try {
       const found = earlier
@@ -153,24 +142,49 @@ export const sendIssue = createServerFn({ method: "POST" })
           data.destination,
           row.id,
           issue,
-          trackerBody(issue, issue.sessions.title, data.origin),
+          trackerBody(issue, sessionTitle, data.origin),
         ));
-      const { error: saveError } = await db
-        .from("issue_exports")
-        .update({
-          status: "sent",
-          external_ref: sent.ref,
-          url: sent.url,
-          ...(found
-            ? {}
-            : { destination: data.destination, destination_label: data.destinationLabel }),
-        })
-        .eq("id", row.id);
-      if (saveError) console.error("Could not record the sent issue", saveError.message);
+      await markIssueExportSent(
+        userId,
+        row.id,
+        sent,
+        found ? undefined : { id: data.destination, label: data.destinationLabel },
+      );
       return { ok: true, ...sent, alreadySent: found !== null };
     } catch (failure) {
       const message = failure instanceof Error ? failure.message : "unknown";
-      await db.from("issue_exports").update({ status: "failed", error: message }).eq("id", row.id);
+      await markIssueExportFailed(userId, row.id, message);
       return { ok: false, reason: failure instanceof TrackerError ? failure.problem : "failed" };
     }
+  });
+
+export const getTrackers = createServerFn({ method: "GET" })
+  .middleware([requireUser])
+  .handler(async ({ context }) => {
+    const { getTrackerConnections } = await import("./data.server");
+    return getTrackerConnections(context.user.id);
+  });
+
+export const setTrackerDefault = createServerFn({ method: "POST" })
+  .middleware([requireUser])
+  .inputValidator((input) =>
+    z
+      .object({
+        target,
+        destinationId: z.string().min(1).max(300),
+        destinationLabel: z.string().max(300),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data, context }) => {
+    const { setTrackerDefault: update } = await import("./data.server");
+    await update(context.user.id, data.target, data.destinationId, data.destinationLabel);
+  });
+
+export const disconnectTracker = createServerFn({ method: "POST" })
+  .middleware([requireUser])
+  .inputValidator((input) => z.object({ target }).parse(input))
+  .handler(async ({ data, context }) => {
+    const { removeTrackerConnection } = await import("./data.server");
+    await removeTrackerConnection(context.user.id, data.target);
   });

@@ -2,6 +2,7 @@ import "./lib/error-capture";
 
 import { consumeLastCapturedError } from "./lib/error-capture";
 import { renderErrorPage } from "./lib/error-page";
+import { handleAuthRequest, isAuthRoute } from "./lib/auth.server";
 
 type ServerEntry = {
   fetch: (request: Request, env: unknown, ctx: unknown) => Promise<Response> | Response;
@@ -9,8 +10,6 @@ type ServerEntry = {
 
 let serverEntry: ServerEntry | undefined;
 
-// Cache the loaded module, not the pending import: on Workers a promise shared across
-// requests never settles if the request that created it is cancelled.
 async function getServerEntry(): Promise<ServerEntry> {
   if (serverEntry) return serverEntry;
   const m = await import("@tanstack/react-start/server-entry");
@@ -44,12 +43,69 @@ function isH3SwallowedErrorBody(body: string): boolean {
   }
 }
 
-// Hosting compresses every response at the edge. Never compress a body (gzip, brotli,
-// CompressionStream) or set content-encoding here or in a server route: the body gets encoded
-// twice and renders garbled.
+let booted: Promise<void> | undefined;
+
+/** Applies the idempotent Postgres migrations on boot. Queries retry if the DB is not up yet. */
+function boot(): Promise<void> {
+  if (!booted) {
+    booted = (async () => {
+      const { startTusMaintenance } = await import("./lib/files.server");
+      startTusMaintenance();
+      if (!process.env["DATABASE_URL"]?.trim()) {
+        console.warn("[db] DATABASE_URL is not set; database routes will fail");
+        return;
+      }
+      const { ensureSchema } = await import("./lib/db.server");
+      await ensureSchema();
+      console.log("[db] schema ready");
+    })().catch((error) => {
+      console.error("[db] migration at boot failed; will retry on first query", error);
+    });
+  }
+  return booted;
+}
+
+/** Readiness: database reachable and migrations applied. */
+async function health(): Promise<Response> {
+  try {
+    if (!process.env["DATABASE_URL"]?.trim()) throw new Error("DATABASE_URL is not set");
+    const { getSql } = await import("./lib/db.server");
+    const sql = await getSql();
+    await sql`SELECT 1`;
+    return Response.json({ ok: true });
+  } catch (error) {
+    console.error("[healthz] not ready", error);
+    return Response.json({ ok: false }, { status: 503 });
+  }
+}
+
+/** Auth routes, TUS uploads, private file serving and health never go through SSR. */
+async function handleRaw(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (path === "/healthz") {
+    return health();
+  }
+  if (isAuthRoute(path)) {
+    return handleAuthRequest(request, url);
+  }
+  if (path === "/files" || path.startsWith("/files/")) {
+    const { handleTusRequest } = await import("./lib/files.server");
+    return handleTusRequest(request);
+  }
+  if (path.startsWith("/api/files/")) {
+    const { handleFileApi } = await import("./lib/files.server");
+    return handleFileApi(request, url);
+  }
+  return null;
+}
+
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      void boot();
+      const raw = await handleRaw(request);
+      if (raw) return raw;
       const handler = await getServerEntry();
       const response = await handler.fetch(request, env, ctx);
       return await normalizeCatastrophicSsrResponse(response);

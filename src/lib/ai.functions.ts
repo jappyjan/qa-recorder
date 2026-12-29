@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { SPEECH_TO_TEXT_USD_PER_HOUR, TEXT_TO_SPEECH_USD_PER_CHARACTER } from "./ai-rules";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import { requireUser } from "./auth-middleware";
 
 export type AiProblem = "key" | "balance" | "busy" | "failed";
 export type AiResult<T> = ({ ok: true } & T) | { ok: false; problem: AiProblem };
@@ -25,7 +25,7 @@ async function guarded<T extends object>(work: () => Promise<T>): Promise<AiResu
 }
 
 export const getAiStatus = createServerFn({ method: "GET" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .handler(async () =>
     guarded(async () => {
       const { balance } = await import("./deepseek.server");
@@ -34,7 +34,7 @@ export const getAiStatus = createServerFn({ method: "GET" })
   );
 
 export const transcribeSpeech = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .inputValidator((input: FormData) =>
     z
       .object({
@@ -49,26 +49,28 @@ export const transcribeSpeech = createServerFn({ method: "POST" })
     guarded(async () => {
       const { transcribe } = await import("./deepseek.server");
       const { addUsage } = await import("./ai.server");
+      const { insertTranscriptSegment } = await import("./data.server");
+      const { assertSessionOwned } = await import("./data.server");
+      const userId = context.user.id;
+      await assertSessionOwned(userId, data.sessionId);
       const { text, durationMs } = await transcribe(data.audio);
-      await addUsage(context.supabase, data.sessionId, {
+      await addUsage(userId, data.sessionId, {
         speechMs: durationMs,
         cost: (durationMs / 3_600_000) * SPEECH_TO_TEXT_USD_PER_HOUR,
       });
       if (text) {
-        const { error } = await context.supabase.from("transcript_segments").insert({
-          session_id: data.sessionId,
-          start_ms: data.startMs,
-          end_ms: data.endMs,
+        await insertTranscriptSegment(userId, data.sessionId, {
+          startMs: data.startMs,
+          endMs: data.endMs,
           text,
         });
-        if (error) throw error;
       }
       return { text };
     }),
   );
 
 export const checkMoment = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .inputValidator((input: FormData) =>
     z
       .object({
@@ -84,7 +86,7 @@ export const checkMoment = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) =>
     guarded(async () => {
       const { analyseMoment } = await import("./ai.server");
-      await analyseMoment(context.supabase, {
+      await analyseMoment(context.user.id, {
         sessionId: data.sessionId,
         trigger: data.trigger,
         atMs: data.atMs,
@@ -97,30 +99,27 @@ export const checkMoment = createServerFn({ method: "POST" })
   );
 
 export const answerQuestion = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .inputValidator((input) =>
     z.object({ questionId: z.uuid(), verdict: z.enum(["yes", "no", "skipped"]) }).parse(input),
   )
   .handler(async ({ data, context }) => {
     const { settleQuestion } = await import("./ai.server");
-    await settleQuestion(context.supabase, data.questionId, data.verdict);
+    await settleQuestion(context.user.id, data.questionId, data.verdict);
   });
 
 export const speakQuestion = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .inputValidator((input) => z.object({ questionId: z.uuid() }).parse(input))
   .handler(async ({ data, context }) =>
     guarded(async () => {
       const { speak } = await import("./deepseek.server");
       const { addUsage } = await import("./ai.server");
-      const { data: question, error } = await context.supabase
-        .from("questions")
-        .select("question, session_id")
-        .eq("id", data.questionId)
-        .single();
-      if (error) throw error;
+      const { getQuestionForUser } = await import("./data.server");
+      const question = await getQuestionForUser(context.user.id, data.questionId);
+      if (!question) throw new Error("Question not found");
       const audio = await speak(question.question.slice(0, 500));
-      await addUsage(context.supabase, question.session_id, {
+      await addUsage(context.user.id, question.session_id, {
         cost: question.question.length * TEXT_TO_SPEECH_USD_PER_CHARACTER,
       });
       return { audio: Buffer.from(audio).toString("base64") };
@@ -128,12 +127,12 @@ export const speakQuestion = createServerFn({ method: "POST" })
   );
 
 export const summarise = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
+  .middleware([requireUser])
   .inputValidator((input) => z.object({ sessionId: z.uuid() }).parse(input))
   .handler(async ({ data, context }) =>
     guarded(async () => {
       const { summariseSession } = await import("./ai.server");
-      await summariseSession(context.supabase, data.sessionId);
+      await summariseSession(context.user.id, data.sessionId);
       return {};
     }),
   );

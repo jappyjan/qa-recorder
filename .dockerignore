@@ -1,9 +1,17 @@
 # Keep the build context small and make Docker layer caching predictable.
-# Never send local env files (they hold real values and would be inlined by Vite).
+# Never send local env files or local recordings/data into the image.
+
+# Local env and secrets
 .env
 .env.*
 *.local
 .dev.vars
+
+# Local data (recordings, database dumps)
+data/
+recordings/
+*.dump
+*.sql.gz
 
 # Dependencies and build output (recreated inside the image)
 node_modules
@@ -28,7 +36,9 @@ coverage
 
 # Not needed to build or run the app
 docs
-.lovable
-supabase
-drizzle
 *.log
+
+# NOTE: schema migrations are embedded in src/lib/migrations.server.ts (compiled
+# into .output/), so no SQL files are needed at runtime. The Dockerfile still
+# copies any drizzle/, migrations/, db/ or sql/ folder if present as a safety
+# net, so this file does not ignore them.

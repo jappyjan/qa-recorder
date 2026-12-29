@@ -13,3 +13,9 @@ export function decideResend(
   }
   return "check-then-retry";
 }
+
+/** GitHub `owner/repo` or a Linear team id; never `.` or `..` path segments. */
+export function validTrackerDestination(value: string): boolean {
+  if (!/^[\w.-]+(\/[\w.-]+)?$/.test(value)) return false;
+  return !value.split("/").some((part) => part === "." || part === "..");
+}

@@ -163,16 +163,16 @@ describe("DeepSeek problems", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("accepts the old UDC_DEEPSEEK_API_KEY as a fallback, preferring DEEPSEEK_API_KEY", async () => {
+  it("only reads DEEPSEEK_API_KEY and ignores the removed UDC_DEEPSEEK_API_KEY fallback", async () => {
     process.env["UDC_DEEPSEEK_API_KEY"] = "old-key";
-    let fetchMock = vi.fn().mockResolvedValue(chatReply("{}"));
+    const fetchMock = vi.fn().mockResolvedValue(chatReply("{}"));
     vi.stubGlobal("fetch", fetchMock);
-    await askForJson("deepseek-flash", "s", "u");
-    expect(requestAt(fetchMock).headers.get("Authorization")).toBe("Bearer old-key");
+    const failure = await askForJson("deepseek-flash", "s", "u").catch((error) => error);
+    expect(failure).toBeInstanceOf(DeepSeekError);
+    expect(failure.problem).toBe("key");
+    expect(fetchMock).not.toHaveBeenCalled();
 
     process.env["DEEPSEEK_API_KEY"] = "new-key";
-    fetchMock = vi.fn().mockResolvedValue(chatReply("{}"));
-    vi.stubGlobal("fetch", fetchMock);
     await askForJson("deepseek-flash", "s", "u");
     expect(requestAt(fetchMock).headers.get("Authorization")).toBe("Bearer new-key");
   });

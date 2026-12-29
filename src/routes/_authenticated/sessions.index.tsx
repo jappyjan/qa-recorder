@@ -16,11 +16,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/integrations/supabase/client";
-import { formatTime } from "@/lib/domain";
+import { formatTime, type SessionSummary } from "@/lib/domain";
 import { finaliseRecording, type FinaliseProgress } from "@/lib/recorder/finalise";
 import { clearJobs, clearRecording } from "@/lib/recorder/local-store";
-import { listFiles, removeFiles } from "@/lib/recorder/upload";
+import { deleteSessionFn } from "@/lib/session.functions";
 import { SESSIONS_PER_PAGE, sessionsQuery } from "@/lib/session-queries";
 
 const clampPage = (page: number) => Math.max(1, Math.floor(page));
@@ -33,16 +32,10 @@ export const Route = createFileRoute("/_authenticated/sessions/")({
   component: Sessions,
 });
 
-type SessionRow = Awaited<
-  ReturnType<NonNullable<ReturnType<typeof sessionsQuery>["queryFn"]>>
->["sessions"][number];
+type SessionRow = SessionSummary;
 
 async function deleteSession(sessionId: string) {
-  for (const folder of ["media", "shots", "parts"]) {
-    await removeFiles(await listFiles(`${sessionId}/${folder}`));
-  }
-  const { error } = await supabase.from("sessions").delete().eq("id", sessionId);
-  if (error) throw error;
+  await deleteSessionFn({ data: { sessionId } });
   await Promise.all([clearRecording(sessionId), clearJobs(sessionId)]);
 }
 
@@ -140,7 +133,7 @@ function Sessions() {
 }
 
 function SessionItem({ session, onDelete }: { session: SessionRow; onDelete: () => void }) {
-  const issues = session.issues[0]?.count ?? 0;
+  const issues = session.open_issues;
   const date = new Date(session.created_at).toLocaleString(undefined, {
     dateStyle: "medium",
     timeStyle: "short",

@@ -7,7 +7,7 @@ import {
   routeFinding,
   type KnownEntry,
 } from "@/lib/ai-rules";
-import { decideResend } from "@/lib/export-rules";
+import { decideResend, validTrackerDestination } from "@/lib/export-rules";
 import { RecordingClock } from "@/lib/recorder/clock";
 import { compareThumbs, shouldCheck, THUMB_HEIGHT, THUMB_WIDTH } from "@/lib/recorder/frame-rules";
 import { SpeechDetector } from "@/lib/recorder/speech";
@@ -120,5 +120,25 @@ describe("speech", () => {
     // 2 seconds of speech plus the short lead-in and the pause that ended it.
     expect(clips[0]?.samples.length).toBeGreaterThan(2 * 16_000);
     expect(clips[0]?.samples.length).toBeLessThan(3.5 * 16_000);
+  });
+});
+
+describe("tracker destinations", () => {
+  it("accepts GitHub owner/repo and Linear team ids but no dot segments", () => {
+    expect(validTrackerDestination("me/app")).toBe(true);
+    expect(validTrackerDestination("team-123")).toBe(true);
+    for (const bad of [
+      ".",
+      "..",
+      "me/..",
+      "../app",
+      "me/./app",
+      "",
+      "a/b/c",
+      "me/app x",
+      "me//app",
+    ]) {
+      expect(validTrackerDestination(bad), bad).toBe(false);
+    }
   });
 });

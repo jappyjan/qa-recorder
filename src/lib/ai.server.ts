@@ -1,5 +1,3 @@
-import type { SupabaseClient } from "@supabase/supabase-js";
-import type { Database, Json } from "@/integrations/supabase/types";
 import {
   ANALYST_PROMPT,
   SAME_PROMPT,
@@ -21,30 +19,44 @@ import {
   type Finding,
   type KnownEntry,
 } from "./ai-rules";
+import {
+  addSightingRecords,
+  addUsageRecord,
+  assertSessionOwned,
+  claimQuestion,
+  createIssueRecord,
+  getSessionBundle,
+  linkQuestionToIssue,
+  mergeIssueRecords,
+  reopenQuestion,
+  updateIssueRecord,
+} from "./data.server";
+import { getSql, toNumber } from "./db.server";
 import { askForJson, DeepSeekError, type ContentPart } from "./deepseek.server";
-import { BUCKET, type Issue, type Region } from "./domain";
-import { addSightings, highestSeverity, mergeIssues } from "./session-actions";
-
-type Client = SupabaseClient<Database>;
+import type { Issue, Json, Region } from "./domain";
+import { writeRecordingFile } from "./storage.server";
 
 export async function addUsage(
-  client: Client,
+  userId: string,
   sessionId: string,
   usage: { checks?: number; input?: number; output?: number; speechMs?: number; cost: number },
 ) {
-  const { error } = await client.rpc("add_session_usage", {
-    p_session_id: sessionId,
-    p_checks: usage.checks ?? 0,
-    p_input: usage.input ?? 0,
-    p_output: usage.output ?? 0,
-    p_speech_ms: Math.round(usage.speechMs ?? 0),
-    p_cost: usage.cost,
-  });
-  if (error) console.error("Could not record AI usage", error.message);
+  await addUsageRecord(userId, sessionId, usage);
 }
 
+export interface Moment {
+  sessionId: string;
+  trigger: "picture" | "speech";
+  atMs: number;
+  full: Blob | null;
+  crop: Blob | null;
+  cropRegion: string | null;
+}
+
+type Candidate = Partial<Finding> & { source?: string; quote?: string };
+
 async function askChecked<T>(
-  client: Client,
+  userId: string,
   sessionId: string,
   model: DeepSeekModel,
   system: string,
@@ -54,7 +66,7 @@ async function askChecked<T>(
   // An invalid answer is asked for once more; after that the caller keeps it for later.
   for (let attempt = 0; attempt < 2; attempt++) {
     const reply = await askForJson(model, system, content);
-    await addUsage(client, sessionId, {
+    await addUsage(userId, sessionId, {
       checks: 1,
       input: reply.tokens.input + reply.tokens.cached,
       output: reply.tokens.output,
@@ -71,75 +83,132 @@ async function toDataUrl(image: Blob): Promise<string> {
   return `data:image/jpeg;base64,${base64}`;
 }
 
-export interface Moment {
-  sessionId: string;
-  trigger: "picture" | "speech";
+interface MomentPlace {
+  source: "speech" | "picture";
   atMs: number;
-  full: Blob | null;
-  crop: Blob | null;
-  cropRegion: string | null;
+  quote: string;
+  region: Region | null;
+  screenshotPath: string | null;
 }
 
-type Candidate = Partial<Finding> & { source?: string; quote?: string };
+interface ConfirmationMoment extends MomentPlace {
+  note: string;
+}
 
 interface SettleOptions {
   answer?: string;
   /** The issue this question turned out to be about, when that is already known. */
   issueId?: string;
+  /** The moment that confirmed the question (AI speech/picture check), if any. */
+  confirmation?: ConfirmationMoment;
+}
+
+function sameMoment(a: MomentPlace, b: MomentPlace): boolean {
+  return (
+    a.source === b.source &&
+    a.atMs === b.atMs &&
+    a.quote === b.quote &&
+    (a.screenshotPath ?? null) === (b.screenshotPath ?? null) &&
+    JSON.stringify(a.region ?? null) === JSON.stringify(b.region ?? null)
+  );
 }
 
 /** Closes a question and returns the issue it belongs to, if it turned out to be a defect. */
 export async function settleQuestion(
-  client: Client,
+  userId: string,
   questionId: string,
   verdict: "yes" | "no" | "skipped",
   options: SettleOptions = {},
 ): Promise<string | null> {
   // Claiming the row first keeps a click and a spoken answer from both creating an issue.
-  const { data: question, error } = await client
-    .from("questions")
-    .update({ status: verdict, answer: options.answer ?? "" })
-    .eq("id", questionId)
-    .in("status", ["open", "skipped"])
-    .select()
-    .maybeSingle();
-  if (error) throw error;
+  const question = await claimQuestion(userId, questionId, verdict, options.answer ?? "");
   if (!question || verdict !== "yes") return null;
 
   try {
     const candidate = question.candidate as Candidate;
     const finding = findingSchema.parse(candidate);
-    const place = {
-      session_id: question.session_id,
-      source: candidate.source === "speech" ? "speech" : "picture",
+    const source: "speech" | "picture" = candidate.source === "speech" ? "speech" : "picture";
+    const questionMoment: MomentPlace = {
+      source,
+      atMs: question.at_ms,
       quote: candidate.quote ?? "",
-      at_ms: question.at_ms,
-      region: question.region,
-      screenshot_path: question.screenshot_path,
+      region: (question.region as Region | null) ?? null,
+      screenshotPath: question.screenshot_path ?? null,
     };
+    const confirmation = options.confirmation;
+    const findingNote = `${finding.title}\n${finding.description}`.trim();
+    const sessionId = question.session_id;
     let issueId =
-      options.issueId ?? (await findSameIssue(client, question.session_id, finding, place.at_ms));
+      options.issueId ?? (await findSameIssue(userId, sessionId, finding, questionMoment.atMs));
     if (issueId) {
-      await addSightings(client, [
-        { ...place, issue_id: issueId, note: `${finding.title}\n${finding.description}`.trim() },
-      ]);
+      const sightings: Parameters<typeof addSightingRecords>[1] = [];
+      if (confirmation && sameMoment(questionMoment, confirmation)) {
+        // The question and its confirmation are the same moment: record it once.
+        sightings.push({
+          sessionId,
+          issueId,
+          source: confirmation.source,
+          atMs: confirmation.atMs,
+          quote: confirmation.quote,
+          note: confirmation.note || findingNote,
+          region: confirmation.region as Json | null,
+          screenshotPath: confirmation.screenshotPath,
+        });
+      } else {
+        sightings.push({
+          sessionId,
+          issueId,
+          source,
+          atMs: questionMoment.atMs,
+          quote: questionMoment.quote,
+          note: findingNote,
+          region: questionMoment.region as Json | null,
+          screenshotPath: questionMoment.screenshotPath,
+        });
+        if (confirmation) {
+          sightings.push({
+            sessionId,
+            issueId,
+            source: confirmation.source,
+            atMs: confirmation.atMs,
+            quote: confirmation.quote,
+            note: confirmation.note || findingNote,
+            region: confirmation.region as Json | null,
+            screenshotPath: confirmation.screenshotPath,
+          });
+        }
+      }
+      await addSightingRecords(userId, sightings);
     } else {
-      const { data: created, error: insertError } = await client
-        .from("issues")
-        .insert({ ...place, ...issueFields(finding) })
-        .select("id")
-        .single();
-      if (insertError) throw insertError;
+      const created = await createIssueRecord(userId, {
+        sessionId,
+        ...issueFields(finding),
+        source,
+        quote: questionMoment.quote,
+        atMs: questionMoment.atMs,
+        region: questionMoment.region as Json | null,
+        screenshotPath: questionMoment.screenshotPath,
+      });
       issueId = created.id;
+      if (confirmation && !sameMoment(questionMoment, confirmation)) {
+        await addSightingRecords(userId, [
+          {
+            sessionId,
+            issueId,
+            source: confirmation.source,
+            atMs: confirmation.atMs,
+            quote: confirmation.quote,
+            note: confirmation.note || findingNote,
+            region: confirmation.region as Json | null,
+            screenshotPath: confirmation.screenshotPath,
+          },
+        ]);
+      }
     }
-    const { error: linkError } = await client
-      .from("questions")
-      .update({ issue_id: issueId })
-      .eq("id", questionId);
-    if (linkError) console.error("Could not link the question", linkError.message);
+    await linkQuestionToIssue(userId, questionId, issueId);
     return issueId;
   } catch (failure) {
-    await client.from("questions").update({ status: "open" }).eq("id", questionId);
+    await reopenQuestion(userId, questionId);
     throw failure;
   }
 }
@@ -151,27 +220,44 @@ function issueFields(finding: Finding) {
 
 /** Looks for an issue about the same problem; without an answer from the AI there is none. */
 async function findSameIssue(
-  client: Client,
+  userId: string,
   sessionId: string,
   finding: Finding,
   atMs: number,
 ): Promise<string | null> {
-  const { data: issues, error } = await client
-    .from("issues")
-    .select("id, title, description, type, severity, at_ms, source")
-    .eq("session_id", sessionId)
-    .eq("status", "open")
-    .order("at_ms")
-    .limit(200);
-  if (error) throw error;
+  const sql = await getSql();
+  const issues = await sql<
+    {
+      id: string;
+      title: string;
+      description: string;
+      type: string;
+      severity: string;
+      at_ms: number;
+      source: string;
+    }[]
+  >`
+    SELECT i.id, i.title, i.description, i.type, i.severity, i.at_ms, i.source
+    FROM issues i JOIN sessions s ON s.id = i.session_id
+    WHERE i.session_id = ${sessionId}::uuid AND i.status = 'open' AND s.user_id = ${userId}
+    ORDER BY i.at_ms LIMIT 200
+  `;
   if (issues.length === 0) return null;
   try {
     const { same_as } = await askChecked(
-      client,
+      userId,
       sessionId,
       "deepseek-flash",
       SAME_PROMPT,
-      sameText(finding, atMs, issues),
+      sameText(
+        finding,
+        atMs,
+        issues.map((issue) => ({
+          ...issue,
+          source: issue.source as Issue["source"],
+          at_ms: toNumber(issue.at_ms),
+        })),
+      ),
       (value) => sameSchema.safeParse(value).data ?? null,
     );
     return issues.find((_, index) => `I${index + 1}` === same_as)?.id ?? null;
@@ -181,33 +267,32 @@ async function findSameIssue(
   }
 }
 
-async function loadKnown(client: Client, sessionId: string) {
+async function loadKnown(userId: string, sessionId: string) {
+  const sql = await getSql();
   const [issues, sightings, questions] = await Promise.all([
-    client
-      .from("issues")
-      .select("id, title, status, source, severity")
-      .eq("session_id", sessionId)
-      .neq("status", "merged")
-      .order("created_at")
-      .limit(300),
-    client
-      .from("issue_sightings")
-      .select("issue_id, source")
-      .eq("session_id", sessionId)
-      .limit(1000),
-    client
-      .from("questions")
-      .select("id, question, status, candidate")
-      .eq("session_id", sessionId)
-      // Questions answered with yes live on as issues.
-      .neq("status", "yes")
-      .order("created_at")
-      .limit(200),
+    sql<{ id: string; title: string; status: string; source: string; severity: string }[]>`
+      SELECT i.id, i.title, i.status, i.source, i.severity
+      FROM issues i JOIN sessions s ON s.id = i.session_id
+      WHERE i.session_id = ${sessionId}::uuid AND s.user_id = ${userId}
+        AND i.status <> 'merged'
+      ORDER BY i.created_at LIMIT 300
+    `,
+    sql<{ issue_id: string; source: string }[]>`
+      SELECT si.issue_id, si.source
+      FROM issue_sightings si JOIN sessions s ON s.id = si.session_id
+      WHERE si.session_id = ${sessionId}::uuid AND s.user_id = ${userId}
+      LIMIT 1000
+    `,
+    sql<{ id: string; question: string; status: string; candidate: Json }[]>`
+      SELECT q.id, q.question, q.status, q.candidate
+      FROM questions q JOIN sessions s ON s.id = q.session_id
+      WHERE q.session_id = ${sessionId}::uuid AND s.user_id = ${userId}
+        AND q.status <> 'yes'
+      ORDER BY q.created_at LIMIT 200
+    `,
   ]);
-  const failed = issues.error ?? sightings.error ?? questions.error;
-  if (failed) throw failed;
   const known: KnownEntry[] = [
-    ...(issues.data ?? []).map((issue, index) => ({
+    ...issues.map((issue, index) => ({
       ref: `I${index + 1}`,
       id: issue.id,
       kind: "issue" as const,
@@ -215,10 +300,10 @@ async function loadKnown(client: Client, sessionId: string) {
       closed: issue.status === "dismissed",
       sources: [
         issue.source,
-        ...(sightings.data ?? []).filter((s) => s.issue_id === issue.id).map((s) => s.source),
+        ...sightings.filter((s) => s.issue_id === issue.id).map((s) => s.source),
       ],
     })),
-    ...(questions.data ?? []).map((question, index) => {
+    ...questions.map((question, index) => {
       const candidate = question.candidate as Candidate;
       return {
         ref: `Q${index + 1}`,
@@ -230,48 +315,56 @@ async function loadKnown(client: Client, sessionId: string) {
       };
     }),
   ];
-  return { known, questions: new Map((questions.data ?? []).map((q) => [q.id, q.question])) };
+  return { known, questions: new Map(questions.map((q) => [q.id, q.question])) };
 }
 
 /** Rewrites an issue the AI wrote, so its text covers what was said as well as what was seen. */
-async function combineText(client: Client, issueId: string, finding: Finding) {
-  const { data: issue, error } = await client
-    .from("issues")
-    .select("source, severity, sessions!inner(status)")
-    .eq("id", issueId)
-    .single();
-  if (error) throw error;
+async function combineText(userId: string, issueId: string, finding: Finding) {
+  const sql = await getSql();
+  const rows = await sql<{ source: string; severity: string; status: string }[]>`
+    SELECT i.source, i.severity, s.status
+    FROM issues i JOIN sessions s ON s.id = i.session_id
+    WHERE i.id = ${issueId}::uuid AND s.user_id = ${userId}
+    LIMIT 1
+  `;
+  const issue = rows[0];
+  if (!issue) throw new Error("Issue not found");
   // Once the review has started, the text may have been edited by hand and stays as it is.
-  if (issue.source === "user" || issue.sessions.status === "ready") return;
+  if (issue.source === "user" || issue.status === "ready") return;
   const { title, description, steps, expected, actual } = finding;
   const written = Object.fromEntries(
     Object.entries({ title, description, steps, expected, actual }).filter(([, text]) => text),
   );
-  const { error: updateError } = await client
-    .from("issues")
-    .update({ ...written, severity: highestSeverity([issue.severity, finding.severity]) })
-    .eq("id", issueId);
-  if (updateError) throw updateError;
+  const { highestSeverity } = await import("./data.server");
+  await updateIssueRecord(userId, issueId, {
+    ...written,
+    severity: highestSeverity([issue.severity, finding.severity]),
+  });
 }
 
-export async function analyseMoment(client: Client, moment: Moment) {
+export async function analyseMoment(userId: string, moment: Moment) {
   const { sessionId, trigger, atMs } = moment;
-  const [session, transcript, { known, questions }] = await Promise.all([
-    client.from("sessions").select("brief, language").eq("id", sessionId).single(),
-    client
-      .from("transcript_segments")
-      .select("start_ms, text")
-      .eq("session_id", sessionId)
-      .lte("start_ms", atMs)
-      .order("start_ms", { ascending: false })
-      .limit(8),
-    loadKnown(client, sessionId),
+  await assertSessionOwned(userId, sessionId);
+  const sql = await getSql();
+  const [sessionRows, transcript, { known, questions }] = await Promise.all([
+    sql<{ brief: string; language: string }[]>`
+      SELECT brief, language FROM sessions
+      WHERE id = ${sessionId}::uuid AND user_id = ${userId} LIMIT 1
+    `,
+    sql<{ start_ms: number; text: string }[]>`
+      SELECT t.start_ms, t.text
+      FROM transcript_segments t JOIN sessions s ON s.id = t.session_id
+      WHERE t.session_id = ${sessionId}::uuid AND s.user_id = ${userId}
+        AND t.start_ms <= ${atMs}
+      ORDER BY t.start_ms DESC LIMIT 8
+    `,
+    loadKnown(userId, sessionId),
   ]);
-  if (session.error) throw session.error;
-  if (transcript.error) throw transcript.error;
+  const session = sessionRows[0];
+  if (!session) throw new Error("Session not found");
   const quote =
     trigger === "speech"
-      ? (transcript.data.find((segment) => segment.start_ms === atMs)?.text ?? "")
+      ? (transcript.find((segment) => toNumber(segment.start_ms) === atMs)?.text ?? "")
       : "";
 
   const content: ContentPart[] = [
@@ -279,11 +372,13 @@ export async function analyseMoment(client: Client, moment: Moment) {
       type: "text",
       text: momentText(
         {
-          brief: session.data.brief,
-          language: session.data.language,
+          brief: session.brief,
+          language: session.language,
           known,
           questions,
-          transcript: [...transcript.data].reverse(),
+          transcript: [...transcript]
+            .reverse()
+            .map((segment) => ({ start_ms: toNumber(segment.start_ms), text: segment.text })),
         },
         trigger,
         atMs,
@@ -296,7 +391,7 @@ export async function analyseMoment(client: Client, moment: Moment) {
   }
 
   const analysis = await askChecked(
-    client,
+    userId,
     sessionId,
     "deepseek-flash",
     ANALYST_PROMPT,
@@ -306,21 +401,29 @@ export async function analyseMoment(client: Client, moment: Moment) {
 
   let screenshot: Promise<string | null> | undefined;
   const place = async (region: Region | null) => ({
-    session_id: sessionId,
+    sessionId,
     source: trigger,
     quote,
-    at_ms: atMs,
+    atMs,
     region: region as unknown as Json,
-    screenshot_path: await (screenshot ??= storeScreenshot(client, moment)),
+    screenshotPath: await (screenshot ??= storeScreenshot(moment)),
   });
 
   const settled = new Set<string>();
   const confirm = async (entry: KnownEntry, note: string, region: Region | null) => {
     settled.add(entry.ref);
-    const issueId = await settleQuestion(client, entry.id, "yes", { answer: note });
-    if (issueId) {
-      await addSightings(client, [{ ...(await place(region)), issue_id: issueId, note }]);
-    }
+    const where = await place(region);
+    await settleQuestion(userId, entry.id, "yes", {
+      answer: note,
+      confirmation: {
+        source: where.source,
+        atMs: where.atMs,
+        quote: where.quote,
+        region,
+        screenshotPath: where.screenshotPath,
+        note,
+      },
+    });
   };
 
   if (trigger === "speech") {
@@ -330,7 +433,7 @@ export async function analyseMoment(client: Client, moment: Moment) {
       if (answer.verdict === "yes") await confirm(entry, answer.note, null);
       else {
         settled.add(entry.ref);
-        await settleQuestion(client, entry.id, "no", { answer: answer.note });
+        await settleQuestion(userId, entry.id, "no", { answer: answer.note });
       }
     }
   }
@@ -345,36 +448,54 @@ export async function analyseMoment(client: Client, moment: Moment) {
         await confirm(plan.entry, note, finding.region);
         continue;
       }
-      await addSightings(client, [
-        { ...(await place(finding.region)), issue_id: plan.entry.id, note },
+      const where = await place(finding.region);
+      await addSightingRecords(userId, [
+        {
+          sessionId,
+          issueId: plan.entry.id,
+          source: where.source,
+          atMs: where.atMs,
+          quote: where.quote,
+          note,
+          region: where.region,
+          screenshotPath: where.screenshotPath,
+        },
       ]);
       plan.entry.sources.push(trigger);
-      if (finding.same_as === plan.entry.ref) await combineText(client, plan.entry.id, finding);
+      if (finding.same_as === plan.entry.ref) await combineText(userId, plan.entry.id, finding);
       continue;
     }
 
     const where = await place(finding.region);
     const isIssue = plan.action === "issue";
-    const { source, quote: words, ...position } = where;
-    const { data: created, error } = isIssue
-      ? await client
-          .from("issues")
-          .insert({ ...where, ...issueFields(finding) })
-          .select("id")
-          .single()
-      : await client
-          .from("questions")
-          .insert({
-            ...position,
-            question: finding.question || `Is this a defect: ${finding.title}?`,
-            candidate: { ...finding, source, quote: words } as unknown as NonNullable<Json>,
-          })
-          .select("id")
-          .single();
-    if (error) throw error;
+    let createdId: string;
+    if (isIssue) {
+      const created = await createIssueRecord(userId, {
+        sessionId,
+        ...issueFields(finding),
+        source: trigger,
+        quote,
+        atMs,
+        region: where.region,
+        screenshotPath: where.screenshotPath,
+      });
+      createdId = created.id;
+    } else {
+      const rows = await sql<{ id: string }[]>`
+        INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+        SELECT s.id, ${finding.question || `Is this a defect: ${finding.title}?`},
+          ${sql.json({ ...finding, source: trigger, quote })}, ${atMs},
+          ${finding.region != null ? sql.json(finding.region) : null}, ${where.screenshotPath}
+        FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+        RETURNING id
+      `;
+      const id = rows[0]?.id;
+      if (!id) throw new Error("Session not found");
+      createdId = id;
+    }
     known.push({
-      ref: `new-${created.id}`,
-      id: created.id,
+      ref: `new-${createdId}`,
+      id: createdId,
       kind: isIssue ? "issue" : "question",
       title: finding.title,
       closed: false,
@@ -383,58 +504,43 @@ export async function analyseMoment(client: Client, moment: Moment) {
   }
 }
 
-async function storeScreenshot(client: Client, moment: Moment): Promise<string | null> {
+async function storeScreenshot(moment: Moment): Promise<string | null> {
   if (!moment.full) return null;
   const path = `${moment.sessionId}/shots/${crypto.randomUUID()}.jpg`;
-  const { error } = await client.storage
-    .from(BUCKET)
-    .upload(path, moment.full, { contentType: "image/jpeg" });
-  if (!error) return path;
-  console.error("Could not store screenshot", error.message);
-  return null;
+  try {
+    await writeRecordingFile(path, moment.full);
+    return path;
+  } catch (error) {
+    console.error(
+      "Could not store screenshot",
+      error instanceof Error ? error.message : String(error),
+    );
+    return null;
+  }
 }
 
-export async function summariseSession(client: Client, sessionId: string): Promise<void> {
-  const [session, issues, transcript, exported] = await Promise.all([
-    client.from("sessions").select("title, brief, language").eq("id", sessionId).single(),
-    client
-      .from("issues")
-      .select()
-      .eq("session_id", sessionId)
-      .eq("status", "open")
-      .order("at_ms")
-      .limit(500),
-    client
-      .from("transcript_segments")
-      .select("start_ms, text")
-      .eq("session_id", sessionId)
-      .order("start_ms")
-      .limit(1000),
-    client
-      .from("issue_exports")
-      .select("issue_id, issues!inner(session_id)")
-      .eq("issues.session_id", sessionId),
-  ]);
-  const failed = session.error ?? issues.error ?? transcript.error ?? exported.error;
-  if (failed) throw failed;
-  if (!session.data) throw new Error("Session not found");
-  const open = issues.data ?? [];
-  const said = transcript.data ?? [];
+export async function summariseSession(userId: string, sessionId: string): Promise<void> {
+  await assertSessionOwned(userId, sessionId);
+  const bundle = await getSessionBundle(userId, sessionId);
+  if (!bundle) throw new Error("Session not found");
+  const { session } = bundle;
+  const open = bundle.issues.filter((issue) => issue.status === "open");
+  const said = bundle.transcript;
   if (open.length === 0 && said.length === 0) return;
 
   const result = await askChecked(
-    client,
+    userId,
     sessionId,
     "deepseek-v4-pro",
     SUMMARY_PROMPT,
-    summaryText(session.data.title, session.data.brief, session.data.language, open, said),
+    summaryText(session.title, session.brief, session.language, open, said),
     (value) => {
       const parsed = summarySchema.safeParse(value);
       return parsed.success ? parsed.data : null;
     },
   );
 
-  const sent = new Set((exported.data ?? []).map((row) => row.issue_id));
+  const sent = new Set(bundle.exports.map((row) => row.issue_id));
   // What the owner wrote and what was already sent is never merged away.
   const available = new Map<string, Issue>(
     open.flatMap((issue, index) =>
@@ -451,11 +557,15 @@ export async function summariseSession(client: Client, sessionId: string): Promi
       return issue ? [issue] : [];
     });
     if (dropped.length === 0) continue;
-    await mergeIssues(client, keep, dropped);
+    await mergeIssueRecords(
+      userId,
+      keep.id,
+      dropped.map((issue) => issue.id),
+    );
   }
-  const { error } = await client
-    .from("sessions")
-    .update({ summary: result.summary })
-    .eq("id", sessionId);
-  if (error) throw error;
+  const sql = await getSql();
+  await sql`
+    UPDATE sessions SET summary = ${result.summary}
+    WHERE id = ${sessionId}::uuid AND user_id = ${userId}
+  `;
 }

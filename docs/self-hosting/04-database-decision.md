@@ -1,7 +1,7 @@
 # 04 — Database, auth and file storage: the minimal self-hosted stack (no Supabase)
 
-Status: **final recommendation under the owner's constraints** (research + repo audit, 2026-12-29).
-Owner of this doc: database/architecture subagent. Read-only audit — no app code, migrations or other agents' docs were changed.
+Status: **final architecture, approved by the owner** (research + repo audit, 2026-12-29). Deployment sections (§1, §3, §6, §7) are reconciled with the final env contract and `02-coolify.md`: no allowlist, and Postgres + app + volumes all live in one self-contained compose stack. Evaluation sections are kept as history.
+Owner of this doc: database/architecture subagent; the Coolify/compose agent updated the deployment-facing parts.
 
 **History / superseded recommendation.** v1 of this document recommended keeping Supabase, self-hosted on Coolify. The owner rejected that: *"i do not want to use supabase."* v2 then weighed plain Postgres + OIDC auth + S3 vs Convex vs Lakebed. The owner then narrowed the requirement to minimalism: *"dont overengineer... this tool will probably be just for me and a handful of recordings for a long time... so small db and persistent docker volume for files is good enough"*, and said they would be okay trying <https://lakebed.dev/>. This version is written for that bar. Companion docs: `02-coolify.md` (Coolify deploy), `03-deepseek.md` (AI), `05-self-hosting-audit.md` (repo-wide deployment blockers), `06-convex-evaluation.md` (Convex deep-dive) and `07-lakebed-evaluation.md` (Lakebed deep-dive) — both deep-dives independently reach the same "no" as §4 here.
 
@@ -14,19 +14,19 @@ Owner of this doc: database/architecture subagent. Read-only audit — no app co
 ```
 Browser ──https──► Coolify proxy ──► app container (TanStack Start on Node)
                                      ├─ /auth/login, /auth/callback   (openid-client, PKCE/state/nonce)
-                                     ├─ server functions              (data + AI + trackers; requireOwner)
+                                     ├─ server functions              (data + AI + trackers; session cookie auth)
                                      ├─ /files                        (TUS: @tus/server + @tus/file-store)
                                      ├─ /api/files/*                  (PUT shots/pieces, GET with Range, DELETE)
-                                     ├─ Postgres (Coolify resource, internal only: sessions/issues/… metadata)
-                                     └─ volume /data/recordings       (parts/, media/, shots/ — private files)
+                                     ├─ db: Postgres 17 (compose service, internal only: sessions/issues/… metadata)
+                                     └─ volume snag-data → /data/recordings (parts/, media/, shots/ — private files)
                                         ▲
               owner's OIDC IdP ◄────────┘ sign-in only
 ```
 
-- **Database — Postgres** (Coolify PostgreSQL resource, internal network only). It already matches the 4 existing SQL migrations, the `postgres` driver (4.4.0) and `drizzle-orm` (0.45.4) are already in the repo, and Coolify gives scheduled `pg_dump` backups for free. The 9 active tables are tiny metadata (sessions, issues, transcripts, questions, markers, exports, tracker keys) — kilobytes to a few megabytes. **SQLite is a genuine alternative** (one container total, DB file on the same volume, backup = volume snapshot) but has no upside here: it forces a dialect rewrite of the existing Postgres DDL/types (`uuid`, `jsonb`, `timestamptz`, `numeric`, `gen_random_uuid()`, `add_session_usage`) and loses Coolify's automated DB backup. Keep Postgres.
-- **Auth — thin OIDC**: `openid-client` (current 6.9.1, certified OIDC relying party: discovery, authorization code + PKCE, state, nonce, ID-token validation) in two server routes (`/auth/login`, `/auth/callback`), a signed HttpOnly session cookie (`jose` HS256 with `SESSION_SECRET`, 30-day expiry), and an **owner allowlist** (`OWNER_OIDC_SUB` or `OWNER_EMAIL`). No auth tables, no session store, no Better Auth/Supabase-Auth platform. Better Auth's `genericOAuth` plugin on TanStack Start is the acceptable alternative if you'd rather not own the OIDC glue — it adds 4 auth tables (user/session/account/verification) and a dependency, nothing else.
-- **Per-user isolation — server-side scoping, no RLS.** The browser never talks to the database. Every query runs in a server function behind `requireOwner` middleware and the code passes `userId = OWNER_USER_ID` explicitly (`WHERE user_id = $1`, child tables joined through `sessions`). Drop the RLS policies and the `auth.uid()` defaults in one new migration. With a single owner (and `sessions.user_id` still on the table for later) RLS buys nothing and costs `auth.uid()`/Supabase coupling.
-- **Files — persistent Docker volume, served through the app.** Mount a Coolify persistent volume at `/data`; recordings live at `/data/recordings/<sessionId>/{parts,media,shots}/…`. Resumable multi-GB uploads keep using the `tus-js-client` code already in `upload.ts` against an in-process TUS endpoint (`@tus/server` + `@tus/file-store`, mounted at `/files` via `handleWeb(Request)` inside a TanStack Start server route), authenticated by the session cookie. Small files (live piece backups, screenshots) use plain cookie-authed `PUT /api/files/*`. Playback/download/screenshots are served by `GET /api/files/*` (same-origin cookie, `Range` support, `Content-Disposition` for downloads). **No S3/MinIO/RustFS, no presigned URLs, no TUS sidecar, no Redis, no extra microservice.**
+- **Database — fresh Postgres 17 as a `db` service in the same compose stack** (`docker-compose.yml`: `postgres:17-alpine`, internal network only, no published port, named volume `snag-db`, healthcheck, `app` waits for it). Keeping it in the stack means one Coolify resource provisions everything and `DATABASE_URL` is computed by compose from `POSTGRES_USER` / `SERVICE_PASSWORD_DB` / `POSTGRES_DB` — no separate Coolify database resource to wire up. The schema is fresh (no Supabase roles/RLS); the app's own migrations are embedded in `src/lib/migrations.server.ts` and applied at boot. The 9 active tables are tiny metadata (sessions, issues, transcripts, questions, markers, exports, tracker keys) — kilobytes to a few megabytes. **SQLite was considered** (one container total, DB file on the same volume, backup = volume snapshot) but the owner approved fresh Postgres. Backups are yours either way: schedule a `pg_dump` of the `db` container (compose volumes are not covered by Coolify's managed-database backups).
+- **Auth — thin OIDC, no allowlist**: `openid-client` (current 6.9.1, certified OIDC relying party: discovery, authorization code + PKCE, state, nonce, ID-token validation) in server routes (`/auth/login`, `/auth/callback`, `/auth/logout`), a signed HttpOnly session cookie (`jose` HS256 with `SESSION_SECRET`, 30-day expiry), and no auth tables or session store. The redirect URI is `${APP_URL}/auth/callback` (optional `OIDC_REDIRECT_URI` override). **Final decision: no user allowlist** — any account the OIDC provider authenticates may sign in; the user identity is the OIDC `sub` and data is scoped per user server-side. Better Auth's `genericOAuth` plugin was the considered alternative; it is not used.
+- **Per-user isolation — server-side scoping, no RLS.** The browser never talks to the database. Every query runs in a server function or file route behind auth middleware that verifies the session cookie and passes the signed-in user's id (OIDC `sub`) explicitly (`WHERE user_id = $1`, child tables joined through `sessions`). The fresh schema has no RLS policies and no `auth.uid()` defaults; `sessions.user_id` is the owner key of every row.
+- **Files — persistent Docker volume, served through the app.** Mount the compose named volume `snag-data` at `/data`; recordings live at `/data/recordings/<sessionId>/{parts,media,shots}/…`. Resumable multi-GB uploads keep using the `tus-js-client` code already in `upload.ts` against an in-process TUS endpoint (`@tus/server` + `@tus/file-store`, mounted at `/files` via `handleWeb(Request)` inside a TanStack Start server route), authenticated by the session cookie. Small files (live piece backups, screenshots) use plain cookie-authed `PUT /api/files/*`. Playback/download/screenshots are served by `GET /api/files/*` (same-origin cookie, `Range` support, `Content-Disposition` for downloads). **No S3/MinIO/RustFS, no presigned URLs, no TUS sidecar, no Redis, no extra microservice.**
 - **Lakebed and Convex are rejected against the simplicity bar** (§4): Lakebed cannot run on Coolify at all (hosted `npx lakebed deploy` only), caps files at **5 MiB each / 100 MiB total**, has **Google-only** sign-in, and is a different runtime (Preact "capsules", no npm/Node built-ins) — adopting it means rewriting the whole app into something that cannot hold one recording. Convex is a full backend rewrite plus another stateful service to operate, and its upload path (single POST, 2-minute timeout, no TUS, no expiring URLs, 100 MiB HTTP-action response cap) is worse for 2 GB recordings.
 
 **What this costs:** one focused rewrite of the data/auth/storage plumbing — **~4–7 developer-days** (estimate below), zero new platforms, and the lightest ops the app can have short of moving to a hosted service the owner doesn't want.
@@ -82,7 +82,7 @@ Non-Supabase vars for the stack: `APP_ENCRYPTION_KEY` (`secret-box.server.ts`; s
 
 - `0000` creates `is_owner()` reading `auth.users.email_confirmed_at`, policies on `storage.objects`, and needs roles `anon`/`authenticated`/`service_role` and `auth`/`storage` schemas. It also inserts the owner email into `app_owners` and `0002` backfills `sessions.user_id` from a hard-coded email. On a **fresh plain Postgres** those Supabase-specific statements must be stripped; the easiest path is to run the migrations once against a Postgres that has stub `auth`/`storage` schemas and roles, or to generate a clean baseline schema from a `pg_dump --schema-only` of the restored database (recommended, see §6 Phase 2).
 - For an existing database, **restore a dump** rather than replaying migrations; then apply one new migration to remove RLS/defaults.
-- `tracker_connections.encrypted_key` is sealed with AAD `tracker:${userId}:${target}`. **Keep the owner's existing UUID** (from the dump's `auth.users.id`) as `OWNER_USER_ID` so `sessions.user_id` and `tracker_connections.user_id` stay valid and saved tracker keys keep decrypting. If user IDs change, tracker keys must be re-entered.
+- `tracker_connections.encrypted_key` is sealed with AAD `tracker:${userId}:${target}`. The v2 draft kept the old `auth.users.id` as `OWNER_USER_ID`; **superseded** — the fresh schema keys rows by the OIDC `sub`, so any legacy tracker rows imported under a different user id cannot be decrypted and their keys must be re-entered.
 
 ---
 
@@ -92,41 +92,43 @@ Non-Supabase vars for the stack: `APP_ENCRYPTION_KEY` (`secret-box.server.ts`; s
 
 | Component | What it is | Why it stays minimal |
 |---|---|---|
-| **App container** | Today's TanStack Start app on Node (Nitro `node-server` target, not the Lovable `cloudflare-module` default; see `05-self-hosting-audit.md` SH-01) | One process hosts SSR, server functions, OIDC routes, TUS and file serving. No sidecars. |
-| **Postgres** | Coolify PostgreSQL resource (v17/18), private Docker network, scheduled `pg_dump` backups | ~100–200 MB RAM; one internal `DATABASE_URL`; already the app's SQL dialect. |
-| **Volume `/data`** | Coolify named volume `snag-data` mounted at `/data` on the app container; `RECORDINGS_DIR=/data/recordings` (matches `02-coolify.md`) | Recording bytes live here; one backup job covers them. 2 GB per 60-min video × a handful of recordings = tens of GB. |
-| **OIDC IdP** | The owner's existing provider | Only sign-in; app stores no identities beyond the allowlist env. |
+| **App container** | Today's TanStack Start app on Node (Nitro `node-server` target, built by the repo `Dockerfile`; see `02-coolify.md`) | One process hosts SSR, server functions, OIDC routes, TUS and file serving. No sidecars. |
+| **Postgres** | `db` service in the same `docker-compose.yml` (`postgres:17-alpine`), private compose network, named volume `snag-db`, healthcheck, no published port | ~100–200 MB RAM; one internal `DATABASE_URL` computed by compose; fresh schema migrated at boot; back up with `pg_dump` from the container. |
+| **Volume `/data`** | Named compose volume `snag-data` mounted at `/data` on the app container; `RECORDINGS_DIR=/data/recordings` (matches `02-coolify.md`) | Recording bytes live here; one backup job covers them. 2 GB per 60-min video × a handful of recordings = tens of GB. |
+| **OIDC IdP** | The owner's existing provider | Only sign-in; app stores no identities and has no allowlist — the OIDC `sub` is the user id. |
 
 Not provisioned: S3/MinIO/RustFS, Redis, Supabase, Convex, PocketBase, a TUS sidecar, a separate auth service. (Coolify already removed MinIO from its one-click catalog and has RustFS temporarily disabled; we need neither — <https://coolify.io/docs/services/minio>, <https://coolify.io/docs/services/rustfs>.)
 
-### 3.2 Auth — thin OIDC + allowlist
+### 3.2 Auth — thin OIDC (no allowlist)
 
 New module `src/lib/auth.server.ts` plus three small server routes:
 
 | Route | Behaviour |
 |---|---|
 | `GET /auth/login` | Discover IdP metadata (cached), generate `code_verifier`, `state`, `nonce`; keep them in a short-lived signed HttpOnly cookie (10 min); 302 to the IdP authorization endpoint (PKCE S256, scopes `openid email profile`). |
-| `GET /auth/callback` | Verify state cookie; exchange the code with `openid-client` (client secret + PKCE, validates ID-token signature/iss/aud/exp/nonce); accept only if `sub === OWNER_OIDC_SUB` or `email === OWNER_EMAIL`; otherwise 403. Set `__Host-session` cookie — signed JWT `{ sub, email, exp: now + 30d }` (HS256 via `jose` with `SESSION_SECRET`), `HttpOnly; Secure; SameSite=Lax; Path=/`. Redirect to `/sessions`. |
-| `POST /auth/logout` | Clear the session cookie (CSRF-safe: same-origin check + `SameSite=Lax`; the app's existing `createCsrfMiddleware` covers server-fn RPCs). |
+| `GET /auth/callback` | Verify state cookie; exchange the code with `openid-client` (client secret + PKCE, validates ID-token signature/iss/aud/exp/nonce). **No allowlist:** any successfully authenticated account is accepted (`sub` is required and becomes the user id). Set the session cookie — signed JWT `{ sub, email, purpose, exp: now + 30d }` (HS256 via `jose` with `SESSION_SECRET`), `HttpOnly; SameSite=Lax; Path=/`, plus `Secure` when `APP_URL` is https. Redirect to `/sessions`. |
+| `POST /auth/logout` | **POST only** (other methods → 405) and same-origin only (checks `Origin`, `Sec-Fetch-Site` or `Referer` against `APP_URL`; cross-site → 403). Clears the session cookie and the OIDC state cookie and answers `303` to `/auth`. |
 
-- `requireOwner` — TanStack Start server middleware for server functions (replaces `requireSupabaseAuth`): reads the cookie, verifies the JWT, checks the allowlist, injects `context.user = { id: OWNER_USER_ID, email }`; throws 401 otherwise. Server routes (`/files`, `/api/files/*`) call the same `getOwnerFromRequest()` helper.
+- OIDC client authentication at the token endpoint: `client_secret_post` by default; set the optional `OIDC_CLIENT_AUTH_METHOD=client_secret_basic` when the IdP requires HTTP Basic (any other value is a config error on `/auth/login`).
+- Auth middleware — TanStack Start server middleware for server functions (`requireUser` in `src/lib/auth-middleware.ts`, replacing `requireSupabaseAuth`): reads the session cookie, verifies the JWT, injects the user (`userId` = OIDC `sub`, `email`); throws 401 otherwise. Server routes (`/files`, `/api/files/*`) call the same viewer helper. No allowlist check anywhere.
 - Guards: `src/routes/_authenticated/route.tsx` `beforeLoad` calls a `getViewer` server fn (returns `{ userId, email }` or `null`); `/` and `/auth` do the same check and redirect. `src/routes/auth.tsx` becomes a single "Sign in" button linking to `/auth/login`. `__root.tsx` drops `onAuthStateChange`; `sign-out.ts` posts to `/auth/logout` and clears the query cache. `/auth?problem=1` can still be triggered by a `?error=` in the callback redirect.
 - TanStack Start already exposes `getCookie`/`setCookie`/`deleteCookie`/`getRequestHeaders` in `@tanstack/react-start/server` (present in installed `@tanstack/start-server-core` 1.168.61), so no extra session library is needed.
 - No auth tables, no refresh-token storage: the app never calls IdP APIs after sign-in, only its own local session. Re-login after 30 days (or rotate `SESSION_SECRET` to force sign-out everywhere).
-- **Alternative:** Better Auth 1.7.x with `genericOAuth` + `tanstackStartCookies` (documented TanStack Start integration) gives the same flow with library-managed sessions at the cost of 4 tables (`user`, `session`, `account`, `verification`) and `npx auth migrate`. Either is fine; the doc recommends `openid-client` because the single-owner allowlist makes the session layer trivial and table-free.
+- **Alternative:** Better Auth 1.7.x with `genericOAuth` + `tanstackStartCookies` (documented TanStack Start integration) gives the same flow with library-managed sessions at the cost of 4 tables (`user`, `session`, `account`, `verification`) and `npx auth migrate`. Either is fine; the doc recommends `openid-client` because it keeps the session layer trivial and table-free (no auth tables, no allowlist).
 
 ### 3.3 Data — Postgres, server-only, explicit scoping
 
-- Driver: `postgres` 4.4.0 (already in the repo, move from `devDependencies` to `dependencies`) via a single `src/lib/db.server.ts` (`postgres(DATABASE_URL, { max: 5 })`). `drizzle-orm` 0.45.4 is also installed if typed query building is preferred; plain tagged SQL is enough for the ~20 statements involved and keeps the diff readable.
+- Driver: `postgres` 4.4.0 only, via a single `src/lib/db.server.ts` (`postgres(DATABASE_URL, { max: 5 })`, tagged SQL). The Drizzle dependencies and `drizzle.config.ts` were removed in the final tree — there is no ORM/query builder layer.
 - All 54 `.from()` sites move from browser code into TanStack Start server functions (files `src/lib/session.functions.ts`, `src/lib/recorder.functions.ts`, `src/lib/trackers.functions.ts`, existing `src/lib/ai.functions.ts`, plus `settings` queries). The browser only calls server fns; there is no database credential in the client bundle at all.
-- Every server fn is wrapped in `requireOwner`. Queries take `userId` as a mandatory argument and filter explicitly:
+- Every server fn requires an authenticated viewer (session cookie verified by auth middleware). Queries take `userId` (the OIDC `sub`) as a mandatory argument and filter explicitly:
   - `sessions`: `WHERE id = $1 AND user_id = $2`; lists `WHERE user_id = $1 ORDER BY created_at DESC, id LIMIT/OFFSET`.
   - children (`media_files`, `transcript_segments`, `issues`, `issue_sightings`, `questions`, `markers`, `issue_exports`): `JOIN sessions s ON s.id = t.session_id WHERE t.session_id = $1 AND s.user_id = $2` (or an `EXISTS` sub-select for writes).
   - `tracker_connections`: `WHERE user_id = $1`.
 - Multi-statement operations become single transactions via `sql.begin(...)`: `mergeIssues` (move sightings, update dropped, update kept), `separateSighting` (insert + delete, rollback on failure), `deleteSession` (delete owned storage folder + `DELETE FROM sessions` cascading metadata), `finalise` (upsert `media_files` + update `sessions`).
 - `add_session_usage` RPC → `UPDATE sessions SET ai_checks = ai_checks + $1, … WHERE id = $N AND user_id = $M` inside the AI server fn.
 - Replace PostgREST embeds/counts with straightforward SQL: `sessions` list with open-issue count (`LEFT JOIN LATERAL (SELECT count(*) …)` or a grouped subquery + `count(*) OVER ()` for the exact total), session bundle in 2–3 queries inside a read transaction, `tracker` issue lookup with `json_agg` for sightings or a second query.
-- **Schema change (one new migration, `drizzle/migrations/0004_plain_postgres.sql`):**
+- **Schema (final implementation — fresh start):** the app owns its schema in `src/lib/migrations.server.ts` and applies it at boot (`ensureSchema()` in `src/lib/db.server.ts`, guarded by an advisory lock). It creates the tables directly, without Supabase roles, RLS policies, `auth.uid()` defaults, `auth`/`storage` schemas or the old `drizzle/migrations/0000`–`0003` files. `sessions.user_id` is `text` and holds the signed-in user's id (OIDC `sub`), always set server-side; `tracker_connections` is keyed by `(user_id, target)`. No data import is needed for this deployment.
+- **If a legacy Lovable/Supabase database is ever reused** (not part of the approved deployment), a cleanup migration would be needed; the draft was:
   ```sql
   DROP POLICY IF EXISTS "Own sessions" ON public.sessions;          -- …one per policy
   ALTER TABLE public.sessions ALTER COLUMN user_id DROP DEFAULT;     -- was auth.uid()
@@ -134,11 +136,9 @@ New module `src/lib/auth.server.ts` plus three small server routes:
   ALTER TABLE public.sessions DISABLE ROW LEVEL SECURITY;            -- …and the other 9 tables
   DROP FUNCTION IF EXISTS public.is_owner();
   DROP TABLE IF EXISTS public.app_owners;
-  -- optional hardening for the app role: only DML on public tables, no DDL
   ```
-  Columns, constraints, indexes, triggers and FKs stay exactly as they are. `sessions.user_id uuid` stays, always set to `OWNER_USER_ID`; nothing in the schema blocks adding real multi-user later (then re-enable RLS with an app-set GUC or keep server-side scoping).
-- Data import from Lovable Cloud: `pg_dump --data-only` of `public` (or the full dump restricted to `public`), restore into the new database; set `sessions.user_id` and `tracker_connections.user_id` to `OWNER_USER_ID` if the old UUID is not reused; `setval` nothing (all IDs are UUIDs). Verify row counts per table.
-- **Postgres vs SQLite, honestly:** for one owner and a handful of recordings, SQLite (e.g. `better-sqlite3` in the same container, database file on the `/data` volume) would remove the Postgres container, the `pg_dump` schedule and the network hop, with no practical runtime downside (single writer, tiny data). It is not recommended here only because the repo already has 4 Postgres migrations and Postgres-typed columns (`uuid`, `jsonb`, `timestamptz`, `numeric`), so switching means rewriting DDL, import scripts and some queries for a small ops saving. If the owner would rather have **one container total**, SQLite is a defensible swap; it does not change anything else in this plan.
+  Imported `sessions.user_id` / `tracker_connections.user_id` values would then have to be mapped to the account that should own them (the user id derived from that account's OIDC `sub`); sealed tracker keys from a different user id cannot be decrypted and must be re-entered.
+- **Postgres vs SQLite:** SQLite was considered as a one-container alternative (DB file on `/data`), but the owner approved fresh Postgres in the compose stack; SQLite is no longer the plan.
 
 ### 3.4 Files — persistent volume + in-process TUS
 
@@ -162,7 +162,7 @@ Layout under `RECORDINGS_DIR` (default `/data/recordings`), mirroring today's bu
 | `storage.list(folder)` / `storage.remove(paths)` (`upload.ts`, `finalise.ts`, `sessions.index.tsx`) | Small server functions using `fs.readdir` / `fs.rm` under `RECORDINGS_DIR` (or `GET`/`DELETE /api/files/<sessionId>/<folder>` routes). Path validation always: `<uuid>/(parts|media|shots)/[A-Za-z0-9._-]+`. |
 | `ai.server.ts` screenshot upload | `fs.writeFile` to `/data/recordings/<sessionId>/shots/<uuid>.jpg` (validate `sessionId` is a UUID). |
 
-- Security: the volume is never exposed by the proxy; only the app reads it. Every route checks the signed cookie first, then the owner id against `sessions.user_id`, then a strict path allow-list (no `..`, no absolute paths, no symlinks). `GET /api/files/*` uses `fs.createReadStream` and rejects non-files. TUS `onIncomingRequest` throws `{ status_code: 401/403 }` on any failure.
+- Security: the volume is never exposed by the proxy; only the app reads it. Every route checks the signed cookie first, then the owner id against `sessions.user_id`, then a strict path allow-list (`<uuid>/(parts|media|shots)/[A-Za-z0-9][A-Za-z0-9._-]*`, resolved under `RECORDINGS_DIR` with a prefix check; `..` and encoded separators are rejected before any DB lookup). `src/lib/storage.server.ts` also rejects any existing symlink in the path below `RECORDINGS_DIR` (`lstat` on each existing component, including the target file). `GET /api/files/*` streams with `fs.createReadStream` and rejects non-files. TUS `onIncomingRequest` throws `{ status_code: 401/403 }` on any failure.
 - Body size / proxy: TUS chunks are 6 MB and piece PUTs are a few MB, so Coolify's default proxy body limits are fine; no `client_max_body_size 2g` needed. `maxSize` guards the final upload.
 - Disk sizing: next to the DB, the volume holds all recordings; 60 min of screen video is typically several hundred MB to ~2 GB. Start with 50–100 GB and monitor. Old sessions delete their folder with the row.
 - Backups: a scheduled job (restic/rclone container or host cron) copies `/data/recordings` to offsite object storage/S3, alongside Coolify's `pg_dump` schedule. Restore = restore DB dump + restore volume.
@@ -222,7 +222,7 @@ PocketBase is a single Go binary with SQLite, auth collections (incl. OAuth2 pro
 
 ## 5. Minimal code rewrite required (file by file)
 
-New files: `src/lib/auth.server.ts` (openid-client + cookie JWT + allowlist + `getOwnerFromRequest`), `src/lib/require-owner.ts` (server-fn middleware), `src/lib/db.server.ts` (postgres client), `src/lib/files.server.ts` (safe path resolution, fs helpers), `src/lib/session.functions.ts`, `src/lib/recorder.functions.ts`, `src/routes/auth.login.ts`, `src/routes/auth.callback.ts`, `src/routes/auth.logout.ts`, a server route for `/files` + `/files/*` (TUS `handleWeb`), `src/routes/api.files.$.ts` (PUT/GET/HEAD/DELETE small files + streaming), `src/routes/api.health.ts`, `drizzle/migrations/0004_plain_postgres.sql`.
+**Final implementation files** (superseding the sketch below where they differ; details in `08-rewrite-notes.md`): `src/lib/auth.server.ts` (openid-client + cookie JWT + `/auth/*` handlers + viewer helpers), `src/lib/auth-middleware.ts` (`requireUser`), `src/lib/auth.functions.ts` (`getViewer` etc.), `src/lib/db.server.ts` (`getSql`, `ensureSchema`), `src/lib/migrations.server.ts` (embedded schema), `src/lib/data.server.ts`, `src/lib/session.functions.ts`, `src/lib/storage.server.ts` (path safety, fs helpers), `src/lib/files.server.ts` (`/files` TUS + `/api/files/*`), `src/lib/server-fn-errors.ts`. Raw routes (`/healthz`, `/auth/*`, `/files*`, `/api/files/*`) are dispatched in `src/server.ts` — the earlier idea of separate `src/routes/auth.login.ts` / `auth.callback.ts` / `api.health.ts` route files and a `0004` Drizzle migration was not used (schema lives in `migrations.server.ts`).
 
 | Existing file | Today | Change |
 |---|---|---|
@@ -242,8 +242,8 @@ New files: `src/lib/auth.server.ts` (openid-client + cookie JWT + allowlist + `g
 | `src/components/shot-image.tsx` (1 site) | `signedUrl` query | `<img src={fileUrl(path)}>` (same-origin cookie); drop the query |
 | `src/lib/domain.ts` | types from generated Supabase `Database`, `BUCKET` | local row types (or inferred from `drizzle/schema.ts`); remove `BUCKET` |
 | `src/start.ts` | `functionMiddleware: [attachSupabaseAuth]` | remove it; keep CSRF + error middleware |
-| `drizzle/migrations/` | 4 Supabase-coupled migrations | keep files untouched; add `0004_plain_postgres.sql`; `drizzle.config.ts` reads `DATABASE_URL` |
-| `package.json` | `postgres`, `drizzle-*` in devDeps; Supabase + Lovable auth deps | move `postgres` to deps; add `openid-client`, `jose`, `@tus/server`, `@tus/file-store`; remove `@supabase/supabase-js`, `@lovable.dev/cloud-auth-js`; `tus-js-client` stays |
+| `drizzle/migrations/` | 4 Supabase-coupled migrations | **final implementation:** `drizzle/` and Drizzle dependencies were removed; the fresh schema is embedded in `src/lib/migrations.server.ts` and applied at boot (`ensureSchema()`, tracked in `schema_migrations`). The earlier "keep files + add `0004`" plan was not used. |
+| `package.json` | `postgres`, `drizzle-*` in devDeps; Supabase + Lovable auth deps | **final implementation:** `postgres` moved to deps; added `openid-client`, `jose`, `@tus/server`, `@tus/file-store`; removed `@supabase/supabase-js`, `@lovable.dev/cloud-auth-js`, Drizzle and the Lovable Vite wrapper; added `start` script (`node .output/server/index.mjs`); `tus-js-client` stays |
 
 **Rough size:** 54 `.from()` sites become ~20–24 server functions/repository methods; 1 RPC becomes 1 `UPDATE`; 11 storage sites become 2 file routes + 1 TUS route + 3 fs helpers; 7 auth calls become 3 auth routes + 1 middleware + 1 `getViewer`. The AI prompts/DeepSeek client, PDF/Markdown report code, recorder frame rules, domain rules and existing tests are untouched except for the data-access swap.
 
@@ -251,47 +251,47 @@ New files: `src/lib/auth.server.ts` (openid-client + cookie JWT + allowlist + `g
 
 ## 6. Phased implementation plan
 
-Assumes the owner can still export from Lovable Cloud (DB connection string / `LOVABLE_DB_MIGRATION_URL`, and the `recordings` bucket files) and can add a redirect URI at the OIDC IdP. Keep the Lovable app running until cutover is verified.
+**Approved deployment = fresh start:** the compose stack stands up an empty Postgres and an empty recordings volume; the old Lovable data is not migrated. Phases 0–2 below keep the export/import instructions as an **optional** path for carrying old data over, and Phase 1 describes the final self-contained Coolify stack.
 
-### Phase 0 — Export and freeze (2–3 h)
+### Phase 0 — (optional) Export from the old stack (2–3 h)
 1. Record counts: every public table, plus object counts/sizes for `recordings/{media,shots,parts}/`.
-2. `pg_dump --format=custom` of the Lovable database (need `public` data; `auth.users` only to capture the owner's old UUID for `OWNER_USER_ID`). Keep the dump off-repo.
+2. `pg_dump --format=custom` of the old database if its data is wanted. Keep the dump off-repo.
 3. Download the `recordings` bucket to a staging directory, preserving `<sessionId>/…` paths (skip `parts/` if you like; it is transient).
-4. Collect IdP values for the app's client: issuer URL, client id/secret (rotate the secret if it was only in Lovable), and the owner's `sub` and email for the allowlist.
+4. Collect IdP values for the app's client: issuer URL, client id/secret (rotate the secret if it was only in the old host).
 
-### Phase 1 — Provision minimal infra in Coolify (1–2 h)
-1. **Postgres**: new Coolify PostgreSQL resource (17/18), private network only, no public port; copy its internal `DATABASE_URL`; enable scheduled backups (custom-format `pg_dump`) to offsite S3 or another host.
-2. **App**: one application resource from the repo (Node build with Nitro `node-server` preset, Dockerfile or Nixpacks; port from `PORT`; health check `/api/health`), domain `https://app.<domain>`, and a persistent volume mounted at `/data`.
-3. **IdP**: add redirect URI `https://app.<domain>/auth/callback` to the existing client.
-4. **Smoke**: Postgres reachable from the app network; volume writable by the app user.
+### Phase 1 — Provision the stack in Coolify (1–2 h)
+1. **One Docker Compose resource** from the repo (`Base Directory: /`, `Docker Compose Location: /docker-compose.yml`): it brings up `app` (built from `Dockerfile`, Nitro `node-server`, port 3000, health `/healthz` with fallback `/`), `db` (`postgres:17-alpine`, internal only, no published port, named volume `snag-db`) and the recordings volume `snag-data` at `/data`. Coolify assigns the domain via `SERVICE_FQDN_APP_3000` and generates `SERVICE_PASSWORD_DB`, `SESSION_SECRET` and `APP_ENCRYPTION_KEY` (env table and magic-variable details: `02-coolify.md`).
+2. **Env**: set `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `DEEPSEEK_API_KEY`. `DATABASE_URL` is computed by compose (`postgresql://${POSTGRES_USER}:${SERVICE_PASSWORD_DB}@db:5432/${POSTGRES_DB}`), `APP_URL` defaults to Coolify's generated base `SERVICE_URL_APP` (set `APP_URL=https://<domain>` explicitly for a custom domain or if it is blank), `SESSION_SECRET`/`APP_ENCRYPTION_KEY` may stay empty to use Coolify's generated values.
+3. **IdP**: add redirect URI `https://<app-domain>/auth/callback` to the existing client.
+4. **Smoke**: both containers healthy; Postgres reachable from `app`; `/data` writable by the `node` user.
+5. **Backups**: schedule `pg_dump` of the `db` container and a copy of the `snag-data` volume off-host (compose volumes are not covered by Coolify's managed-database backups).
 
-### Phase 2 — Schema and data (2–3 h)
-1. Restore the dump into the new Postgres (or restore into a scratch database on the same server, then dump `--schema-only public` to create a clean, Supabase-free baseline for future migrations).
-2. Apply `0004_plain_postgres.sql` (drop policies, drop `auth.uid()` defaults, disable RLS, drop `is_owner`/`app_owners`).
-3. Set `OWNER_USER_ID` to the dump's old `auth.users.id` so `sessions.user_id` and `tracker_connections.user_id` need no change and sealed tracker keys keep decrypting. (If starting with a fresh DB, generate a UUID once and use it for all inserts.)
-4. Import `public` data; compare row counts against Phase 0.
-5. Copy recordings into `/data/recordings/` preserving paths, `chown` to the app container user, verify a file count/size checksum.
+### Phase 2 — (optional) Data import into the fresh Postgres (2–3 h)
+1. **Default: nothing to do** — the app creates its own schema at boot on the empty `db` database.
+2. If old data is wanted: restore the dump's `public` part into the new database, drop any Supabase-specific defaults/policies it carries, then import rows; map `sessions.user_id` and `tracker_connections.user_id` to the account that should own them (the user id derived from that account's OIDC `sub`). Sealed tracker keys from a different user id must be re-entered.
+3. Compare row counts against Phase 0 if importing.
+4. Copy recordings into `/data/recordings/` preserving `<sessionId>/{parts,media,shots}/…` paths, `chown` them to the app container user, and verify a file count/size checksum.
 
 ### Phase 3 — Code rewrite on a branch (3–5 dev-days)
 Suggested order so each step is testable:
-1. `auth.server.ts` + auth routes + `requireOwner` + `getViewer`; replace route guards and sign-out; verify real IdP sign-in, non-owner rejection, cookie expiry, logout.
+1. `auth.server.ts` + auth routes + auth middleware + `getViewer`; replace route guards and sign-out; verify real IdP sign-in, session cookie/expiry, logout, and that a second account is scoped to its own data.
 2. `db.server.ts` + `session.functions.ts`; switch sessions list, session view, issue add/edit, merge/separate, delete.
 3. `files.server.ts` + `/api/files/*` + `/files` TUS route; switch `upload.ts`, `finalise.ts`, `controller.ts` piece backup, `shot-image.tsx`, PDF screenshot fetch, media download, AI screenshot write.
 4. Recorder server fns + `ai.server.ts`/`trackers.server.ts` data swaps; replace `add_session_usage`; settings tracker fns.
-5. Delete Supabase integration, generated files, Lovable dead auth; prune env/deps; add `/api/health`; add/adjust unit tests for path validation, cookie verification, allowlist and ownership queries.
-6. Run `npm test`, `tsc`, and a local end-to-end pass with `DATABASE_URL` + local `RECORDINGS_DIR` + the real IdP (or a dev client).
+5. Delete Supabase integration, generated files, Lovable dead auth; prune env/deps; add `/healthz` (implemented in `src/server.ts`); add/adjust unit tests for path validation, cookie verification, auth middleware and ownership queries.
+6. Run `bun run test`, `bunx tsc --noEmit`, and a local end-to-end pass with `DATABASE_URL` + local `RECORDINGS_DIR` (code default `./data/recordings`) + the real IdP (or a dev client). Optional DB/TUS/file-scoping integration tests run against a disposable Postgres: `TEST_DATABASE_URL=postgresql://... bun run test:integration` (runs `src/test/db.integration.test.ts`; skipped when `TEST_DATABASE_URL` is unset).
 
 ### Phase 4 — Cutover and verification (½–1 day)
 1. Deploy with env from §7. Put the Lovable app read-only/frozen for the window (new writes after the dump would otherwise be lost).
-2. Smoke checklist: sign-in round-trip and non-allowlisted account rejected; sessions list/pagination; open existing session (old video plays and seeks, screenshots render); add issue with screenshot; record 2+ min → stop → finalise (TUS upload, size check, parts cleaned) → playback/download; PDF and Markdown export; GitHub/Linear connect + send (existing connection still decrypts); delete session (row + folder gone); sign-out; refresh in a private window redirects to `/auth`.
+2. Smoke checklist: sign-in round-trip; a second provider account sees only its own (empty) data; sessions list/pagination; add issue with screenshot; record 2+ min → stop → finalise (TUS upload, size check, parts cleaned) → playback/download; PDF and Markdown export; GitHub/Linear connect + send; delete session (row + folder gone); sign-out; refresh in a private window redirects to `/auth`.
 3. Rollback: old Lovable stack stays untouched for a week; any writes made after cutover would have to be re-entered if rolling back — hence the freeze.
 
 ### Phase 5 — Backups, operations, cleanup (ongoing)
-1. **DB backup**: Coolify scheduled `pg_dump` (daily) to offsite; keep 7–30 days; test a restore.
-2. **Volume backup**: nightly `restic`/`rclone`/`tar` job of `/data/recordings` to offsite storage; test restoring one recording. (The DB dump does not contain recordings.)
-3. **Upgrades**: bump the app image when convenient (no platform cadence); Postgres minor upgrades via Coolify; nothing else to patch.
-4. **Monitoring**: `/api/health` (DB `SELECT 1` + volume writable), disk-space alert on `/data`, Coolify backup failure alerts.
-5. Optional cleanup PR: remove `.lovable/` metadata, `LOVABLE_*` docs in `AGENTS.md`, `src/lib/lovable-error-reporting.ts` hook, and swap `@lovable.dev/vite-tanstack-config` for plain Vite/TanStack config when the Coolify agent tackles `05-self-hosting-audit.md`.
+1. **DB backup**: scheduled `pg_dump` of the `db` compose container (e.g. `docker exec <db> pg_dump -U snag -Fc snag`) to offsite; keep 7–30 days; test a restore.
+2. **Volume backup**: nightly `restic`/`rclone`/`tar` job of the `snag-data` volume (`/data/recordings`) to offsite storage; test restoring one recording. (The DB dump does not contain recordings.)
+3. **Upgrades**: bump the app image when convenient (no platform cadence); Postgres minor upgrades by changing the `postgres:17-alpine` tag; nothing else to patch.
+4. **Monitoring**: the app's `/healthz` is a real readiness check — `200 {"ok":true}` only when `DATABASE_URL` is set, Postgres answers `SELECT 1` and the boot schema migration (`ensureSchema()`) has completed; `503 {"ok":false}` (logged as `[healthz] not ready`) when the database is unreachable or the migration fails, and the compose healthcheck marks `app` unhealthy accordingly. It does not check OIDC, DeepSeek or the volume, so also watch `db`'s `pg_isready` healthcheck, the `[db] schema ready` boot log line, disk space on `/data`, and backup failure alerts.
+5. **Cleanup already done in the rewrite**: `.lovable/` metadata and plan, `src/lib/lovable-error-reporting.ts`, `src/integrations/lovable/`, the Lovable Vite wrapper and the `LOVABLE_*` rules in `AGENTS.md` were removed or rewritten during detachment (see `08-rewrite-notes.md`); nothing is left to remove here.
 
 ### Effort and risks
 
@@ -306,9 +306,9 @@ Suggested order so each step is testable:
 | Risk | Mitigation |
 |---|---|
 | Data loss or mismatch in export/import | Counts + checksums in Phase 0/2; keep Lovable stack intact during verification; freeze writes during cutover. |
-| Tracker keys stop decrypting | Keep old owner UUID as `OWNER_USER_ID`; otherwise re-enter keys. |
-| Session cookie flaws | `HttpOnly; Secure; SameSite=Lax`, HS256/HS512 with 32+ byte `SESSION_SECRET`, 30-day exp, allowlist check on every request, rotate secret to revoke; CSRF middleware already on server fns; logout is POST with same-origin check. |
-| Path traversal / IDOR in file routes | Single `resolveOwnedPath(ownerId, relPath)` helper: strict regex `<uuid>/(parts|media|shots)/<safe-name>`, owner check on `sessions`, `fs.realpath` contained under `RECORDINGS_DIR`, used by every route/TUS hook. |
+| Tracker keys stop decrypting | Imported rows must keep the same user id (OIDC `sub`) and the same `APP_ENCRYPTION_KEY`; otherwise re-enter keys. |
+| Session cookie flaws | `HttpOnly; SameSite=Lax` (+ `Secure` on https), HS256 with 32+ byte `SESSION_SECRET` (Coolify generates 64 chars), 30-day exp, every server fn and file route requires a valid session and checks ownership, rotate secret to revoke; CSRF middleware already on server fns; logout is POST-only and rejected cross-site (403) by the same-origin check. |
+| Path traversal / IDOR in file routes | `src/lib/storage.server.ts` helpers: strict regex `<uuid>/(parts|media|shots)/[A-Za-z0-9][A-Za-z0-9._-]*`, resolved path must stay under `RECORDINGS_DIR`, `lstat` rejects any existing symlink in the path (session, folder or file), owner check on `sessions`, used by every route/TUS hook. |
 | Recording upload interrupted / server restarted mid-upload | TUS resumes from the file-store offset by design; pieces stay in browser IndexedDB too. |
 | Single host disk fills | Disk alert; delete old sessions removes their folder; volume size chosen for expected recordings. |
 | Volume or DB lost (one host) | Offsite DB dump + offsite volume backup, with a restore drill. |
@@ -317,26 +317,24 @@ Suggested order so each step is testable:
 
 ---
 
-## 7. Handoff for the Coolify / compose agent
+## 7. Handoff for the Coolify / compose agent — reconciled with the approved stack
 
-*(Deploy steps live in `02-coolify.md`; its "Database and persistent data (provisional)" section should be reconciled with this one.)*
+*(Deploy steps, env table and magic-variable verification live in `02-coolify.md`. Final state approved by the owner: fresh Postgres + app + volumes in one self-contained compose stack, thin OIDC sign-in with **no allowlist**, no Supabase, all configuration through runtime env vars.)*
 
-- **Provision exactly three things**: (1) Coolify **PostgreSQL** resource (internal only, scheduled offsite `pg_dump` backup); (2) **app** application resource from this repo (Node/Nitro `node-server` build, health `/api/health`), with domain `https://app.<domain>`; (3) one **persistent volume** mounted at `/data` on the app container. Nothing else — no S3/MinIO/RustFS, no Redis, no TUS sidecar, no Supabase, no Convex, no auth service.
-- **Add a volume backup job**: scheduled `restic`/`rclone`/`tar` of `/data/recordings` to offsite storage; contains recordings, not in the DB dump.
-- **IdP**: redirect URI `https://app.<domain>/auth/callback` on the existing client.
-- **App env**:
-  - `DATABASE_URL` — Coolify Postgres internal URL
-  - `RECORDINGS_DIR=/data/recordings` (named volume `snag-data` mounted at `/data`, owned by the app user; same variable name as `02-coolify.md`)
-  - `APP_URL=https://app.<domain>`
-  - `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URI` (default `${APP_URL}/auth/callback`)
-  - `OWNER_OIDC_SUB`, `OWNER_EMAIL` (allowlist), `OWNER_USER_ID` (old `auth.users.id` UUID from the Lovable dump, or a new fixed UUID on a fresh DB)
-  - `SESSION_SECRET` (32+ random bytes; `openssl rand -base64 48`)
-  - existing: `APP_ENCRYPTION_KEY`, `DEEPSEEK_API_KEY` (see `03-deepseek.md`)
-  - **not needed any more**: `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `VITE_SUPABASE_*`, `SUPABASE_PROJECT_ID`, `LOVABLE_*`. No Supabase keys/URLs are baked into the client bundle.
-- **Build note**: the repo's `vite.config.ts` uses `@lovable.dev/vite-tanstack-config`, whose Nitro preset defaults to `cloudflare-module`; the Coolify build needs a Node server target (override via Nitro config / `LOVABLE_NITRO_PRESET`) — same blocker as `05-self-hosting-audit.md` SH-01.
-- **Proxy**: default body limits are fine (TUS chunks 6 MB, piece PUTs a few MB); long read timeouts for AI server functions per `05-self-hosting-audit.md` SH-10; run the app non-root and ensure `/data` is writable by that user.
-- **Data migration job** (one-off, needs DB + volume access): restore dump → apply `0004` → import `public` rows → copy `recordings/{media,shots}` into `/data/recordings/<sessionId>/…` → verify counts.
-- **Do not**: provision object storage, expose Postgres publicly, or add an auth platform for a single-owner allowlist.
+- **One Coolify resource:** a Git-based **Docker Compose** resource from `docker-compose.yml` (base dir `/`). It provisions:
+  - `app` — built from `Dockerfile` (Bun build with `NITRO_PRESET=node-server`, Node 24 runtime, non-root `node`, port 3000, healthcheck `/healthz` falling back to `/`), volume `snag-data:/data` (`RECORDINGS_DIR=/data/recordings`), `depends_on: db (service_healthy)`.
+  - `db` — `postgres:17-alpine`, internal only (no published port), volume `snag-db:/var/lib/postgresql/data`, `pg_isready` healthcheck, `POSTGRES_USER`/`POSTGRES_DB` default `snag`.
+  - `DATABASE_URL` is computed by compose: `postgresql://${POSTGRES_USER:-snag}:${SERVICE_PASSWORD_DB}@db:5432/${POSTGRES_DB:-snag}`; setting `DATABASE_URL` explicitly (`${DATABASE_URL:-...}`) overrides it, e.g. to use another Postgres.
+- **Coolify magic variables:** `SERVICE_FQDN_APP_3000` (domain → port 3000; Coolify also generates the base pair `SERVICE_URL_APP` / `SERVICE_FQDN_APP`), `SERVICE_PASSWORD_DB`, `SERVICE_BASE64_64_SESSIONSECRET`, `SERVICE_BASE64_64_APPENCRYPTIONKEY`. `APP_URL` defaults to `${SERVICE_URL_APP}` (https://host, no port); if Coolify ever leaves it blank, set `APP_URL=https://<domain>` explicitly.
+- **App env (final contract):**
+  - required: `APP_URL`, `DATABASE_URL` (computed by compose, explicitly overridable), `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `SESSION_SECRET`, `APP_ENCRYPTION_KEY`, `DEEPSEEK_API_KEY`
+  - optional: `OIDC_REDIRECT_URI` (empty → `${APP_URL}/auth/callback`), `OIDC_CLIENT_AUTH_METHOD` (`client_secret_post` default, or `client_secret_basic`), `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL_FLASH`, `DEEPSEEK_MODEL_PRO`, `RECORDINGS_DIR` (compose sets `/data/recordings`; the code's own default outside compose is `./data/recordings`), `PORT`/`HOST`/`NODE_ENV` (image defaults), `POSTGRES_USER`/`POSTGRES_DB` (compose defaults `snag`)
+  - removed / never needed: `SUPABASE_*`, `VITE_SUPABASE_*`, `LOVABLE_*`, `OWNER_EMAIL`, `OWNER_OIDC_SUB`, `OWNER_USER_ID`, anything allowlist-related, and any build-time `VITE_*` variable. No configuration is baked into the image.
+- **IdP:** redirect URI `https://<app-domain>/auth/callback` on the existing client. No allowlist env vars.
+- **Ingress:** allow ≥ 24 MB request bodies and ~120 s timeouts at any proxy in front (AI checks post up to ~16 MB to `/_serverFn/` and call DeepSeek synchronously; `05-self-hosting-audit.md` SH-10); TUS recording uploads are 6 MB chunks; HTTPS at a root hostname (no subpath).
+- **Backups:** `pg_dump` from the `db` container + copy of the `snag-data` volume off-host; keep `APP_ENCRYPTION_KEY` / `SESSION_SECRET` in a secret backup.
+- **Fresh start:** no data import or migration job required; recordings are not migrated unless copied into `/data/recordings` later.
+- **Do not:** provision object storage, a separate database resource, an auth platform, or expose Postgres publicly.
 
 ---
 
@@ -374,8 +372,10 @@ Suggested order so each step is testable:
 
 ### Repo evidence index
 
-- Schema/RLS/storage policies: `drizzle/migrations/0000_create_qa_sessions.sql`, `0001_combine_issue_sightings.sql`, `0002_migration.sql`, `0003_create_tracker_connections.sql`
+*(Audit of the pre-rewrite tree. The final implementation lives in `src/lib/migrations.server.ts`, `src/lib/db.server.ts`, `src/lib/auth.server.ts`, `src/lib/auth-middleware.ts`, `src/lib/storage.server.ts`, `src/lib/files.server.ts`, `src/lib/session.functions.ts`, `src/lib/data.server.ts`; `drizzle/`, `supabase/` and `src/integrations/*` are deleted — see `08-rewrite-notes.md`.)*
+
+- Schema/RLS/storage policies (removed): `drizzle/migrations/0000_create_qa_sessions.sql`, `0001_combine_issue_sightings.sql`, `0002_migration.sql`, `0003_create_tracker_connections.sql`
 - Supabase plumbing to remove: `src/integrations/supabase/{client.ts,client.server.ts,auth-attacher.ts,auth-middleware.ts,cron-auth.ts,previewAuthStorage.ts,types.ts}`, `src/integrations/lovable/index.ts`, `src/start.ts`
 - Auth UI/guards: `src/routes/auth.tsx`, `src/routes/_authenticated/route.tsx`, `src/routes/index.tsx`, `src/routes/__root.tsx`, `src/lib/sign-out.ts`
 - Data access: `src/lib/session-queries.ts`, `session-actions.ts`, `ai.functions.ts`, `ai.server.ts`, `trackers.functions.ts`, `trackers.server.ts`, `trackers.ts`, `src/lib/recorder/{controller,finalise,upload}.ts`, `src/routes/_authenticated/{sessions.index.tsx,sessions.$sessionId.tsx,settings.tsx}`, `src/components/shot-image.tsx`, `src/lib/domain.ts` (`BUCKET`)
-- Config: `.env`, `drizzle.config.ts`, `package.json` (`postgres` 4.4.0, `drizzle-orm` 0.45.4, `tus-js-client`), `supabase/config.toml`, `vite.config.ts`
+- Config then: `.env`, `drizzle.config.ts` (removed), `package.json` (`postgres` 4.4.0 and `tus-js-client` remain; Drizzle, Supabase and Lovable packages were removed), `supabase/config.toml` (removed), `vite.config.ts` (now plain Vite + TanStack Start + Nitro)

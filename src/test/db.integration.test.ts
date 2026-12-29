@@ -1,0 +1,510 @@
+// @vitest-environment node
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createSessionCookieForTest } from "./test-helpers";
+import * as data from "@/lib/data.server";
+import { closeDb, ensureSchema, getSql } from "@/lib/db.server";
+import { handleFileApi, handleTusRequest } from "@/lib/files.server";
+
+const TEST_URL = process.env["TEST_DATABASE_URL"];
+const run = TEST_URL ? describe : describe.skip;
+
+const suffix = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+const USER_A = `it-user-a-${suffix}`;
+const USER_B = `it-user-b-${suffix}`;
+let recordings = "";
+
+run("Postgres data layer (TEST_DATABASE_URL)", () => {
+  beforeAll(async () => {
+    process.env["DATABASE_URL"] = TEST_URL;
+    recordings = await mkdtemp(join(tmpdir(), "snag-it-recordings-"));
+    process.env["RECORDINGS_DIR"] = recordings;
+    process.env["SESSION_SECRET"] = "integration-session-secret-0123456789abcdef";
+    process.env["APP_URL"] = "http://localhost:3000";
+    await ensureSchema();
+    await ensureSchema();
+  });
+
+  afterAll(async () => {
+    try {
+      const sql = await getSql();
+      await sql`DELETE FROM sessions WHERE user_id IN (${USER_A}, ${USER_B})`;
+      await sql`DELETE FROM tracker_connections WHERE user_id IN (${USER_A}, ${USER_B})`;
+    } finally {
+      await closeDb();
+      await rm(recordings, { recursive: true, force: true });
+    }
+  });
+
+  it("creates the clean schema without Supabase objects", async () => {
+    const sql = await getSql();
+    const tables = await sql<{ table_name: string }[]>`
+      SELECT table_name FROM information_schema.tables
+      WHERE table_schema = 'public' ORDER BY table_name
+    `;
+    expect(tables.map((t) => t.table_name)).toEqual([
+      "issue_exports",
+      "issue_sightings",
+      "issues",
+      "markers",
+      "media_files",
+      "questions",
+      "schema_migrations",
+      "sessions",
+      "tracker_connections",
+      "transcript_segments",
+    ]);
+    const migrations = await sql<{ id: string }[]>`SELECT id FROM schema_migrations`;
+    expect(migrations.map((m) => m.id)).toContain("0001_initial_schema");
+    const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
+      SELECT relname, relrowsecurity FROM pg_class
+      WHERE relname IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'public')
+        AND relnamespace = 'public'::regnamespace AND relkind = 'r'
+    `;
+    expect(rls.every((row) => row.relrowsecurity === false)).toBe(true);
+  });
+
+  it("scopes sessions, issues and sightings to their owner", async () => {
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Owner A session",
+      brief: "brief",
+      language: "en",
+      surface: "window",
+    });
+    const sessionB = await data.createSessionRecord(USER_B, {
+      title: "Owner B session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+
+    const listA = await data.listSessions(USER_A, 1, 30);
+    const listB = await data.listSessions(USER_B, 1, 30);
+    expect(listA.sessions.map((s) => s.id)).toEqual([sessionA]);
+    expect(listA.total).toBe(1);
+    expect(listB.sessions.map((s) => s.id)).toEqual([sessionB]);
+
+    expect(await data.getSessionBundle(USER_B, sessionA)).toBeNull();
+
+    const issue = await data.createIssueRecord(USER_A, {
+      sessionId: sessionA,
+      title: "Button does nothing",
+      description: "clicked it",
+      source: "user",
+      severity: "high",
+      type: "functional",
+      atMs: 1200,
+      region: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 },
+    });
+    expect(issue.at_ms).toBe(1200);
+    expect(issue.region).toEqual({ x: 0.1, y: 0.2, w: 0.3, h: 0.4 });
+
+    await expect(
+      data.createIssueRecord(USER_B, { sessionId: sessionA, title: "intrusion" }),
+    ).rejects.toThrow();
+    await expect(data.updateIssueRecord(USER_B, issue.id, { title: "hacked" })).rejects.toThrow();
+    await expect(data.setIssuesStatus(USER_B, [issue.id], "dismissed")).rejects.toThrow();
+    await expect(
+      data.addSightingRecords(USER_B, [
+        { sessionId: sessionA, issueId: issue.id, source: "speech", atMs: 1 },
+      ]),
+    ).rejects.toThrow();
+    await expect(data.getLiveState(USER_B, sessionA)).rejects.toThrow();
+    await expect(data.deleteSessionRecord(USER_B, sessionA)).resolves.toBeUndefined();
+
+    await data.updateIssueRecord(USER_A, issue.id, { title: "Renamed", severity: "critical" });
+    await data.setIssuesStatus(USER_A, [issue.id], "dismissed");
+    await data.setIssuesStatus(USER_A, [issue.id], "open");
+    await data.addSightingRecords(USER_A, [
+      { sessionId: sessionA, issueId: issue.id, source: "speech", atMs: 1500, quote: "it broke" },
+    ]);
+    const bundle = await data.getSessionBundle(USER_A, sessionA);
+    expect(bundle?.issues).toHaveLength(1);
+    expect(bundle?.issues[0]).toMatchObject({ title: "Renamed", severity: "critical" });
+    expect(bundle?.issues[0]?.sightings).toHaveLength(1);
+
+    // A second issue can be merged into the first, then a sighting separated again.
+    const second = await data.createIssueRecord(USER_A, {
+      sessionId: sessionA,
+      title: "Second problem",
+      description: "details",
+      source: "picture",
+      severity: "critical",
+      type: "visual",
+      atMs: 2000,
+    });
+    await expect(data.mergeIssueRecords(USER_B, issue.id, [second.id])).rejects.toThrow();
+    await data.mergeIssueRecords(USER_A, issue.id, [second.id]);
+    const merged = await data.getSessionBundle(USER_A, sessionA);
+    expect(merged?.issues.find((i) => i.id === second.id)?.status).toBe("merged");
+    expect(merged?.issues.find((i) => i.id === issue.id)?.sightings).toHaveLength(2);
+    const sighting = merged!.issues.find((i) => i.id === issue.id)!.sightings[0]!;
+    await expect(data.separateSightingRecord(USER_B, sighting.id)).rejects.toThrow();
+    const createdId = await data.separateSightingRecord(USER_A, sighting.id);
+    const afterSeparate = await data.getSessionBundle(USER_A, sessionA);
+    expect(afterSeparate?.issues.some((i) => i.id === createdId)).toBe(true);
+    expect(afterSeparate?.issues.find((i) => i.id === issue.id)?.sightings).toHaveLength(1);
+  });
+
+  it("keeps AI usage, transcript, questions and tracker keys per user", async () => {
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Usage session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    await data.addUsageRecord(USER_A, sessionA, {
+      checks: 2,
+      input: 100,
+      output: 20,
+      speechMs: 500,
+      cost: 0.012345,
+    });
+    await data.addUsageRecord(USER_B, sessionA, { checks: 99, cost: 50 });
+    await data.insertTranscriptSegment(USER_A, sessionA, {
+      startMs: 0,
+      endMs: 1000,
+      text: "hello",
+    });
+    await expect(
+      data.insertTranscriptSegment(USER_B, sessionA, { startMs: 0, endMs: 1, text: "no" }),
+    ).rejects.toThrow();
+
+    const session = await data.getSession(USER_A, sessionA);
+    expect(session?.ai_checks).toBe(2);
+    expect(session?.ai_speech_ms).toBe(500);
+    expect(session?.ai_cost_usd).toBeCloseTo(0.012345, 6);
+
+    const sql = await getSql();
+    const questions = await sql<{ id: string }[]>`
+      INSERT INTO questions (session_id, question, candidate, at_ms)
+      VALUES (${sessionA}::uuid, 'Is it broken?', ${sql.json({ title: "Broken" })}, 100)
+      RETURNING id
+    `;
+    const questionId = questions[0]!.id;
+    expect(await data.claimQuestion(USER_B, questionId, "yes")).toBeNull();
+    expect(await data.getQuestionForUser(USER_B, questionId)).toBeNull();
+    const claimed = await data.claimQuestion(USER_A, questionId, "no", "not a bug");
+    expect(claimed?.status).toBe("no");
+    expect(await data.getQuestionForUser(USER_A, questionId)).toMatchObject({
+      question: "Is it broken?",
+      session_id: sessionA,
+    });
+
+    await data.upsertTrackerConnection(USER_A, "github", "octocat", "sealed-a");
+    await data.upsertTrackerConnection(USER_A, "github", "octocat2", "sealed-a2");
+    await expect(data.getTrackerKey(USER_B, "github")).resolves.toBeNull();
+    await expect(data.getTrackerKey(USER_A, "github")).resolves.toBe("sealed-a2");
+    await data.setTrackerDefault(USER_A, "github", "me/app", "me/app");
+    await expect(data.setTrackerDefault(USER_B, "github", "x", "x")).rejects.toThrow();
+    expect(await data.getTrackerConnections(USER_A)).toEqual([
+      {
+        target: "github",
+        account: "octocat2",
+        default_destination: "me/app",
+        default_destination_label: "me/app",
+      },
+    ]);
+    expect(await data.getTrackerConnections(USER_B)).toEqual([]);
+    await data.removeTrackerConnection(USER_B, "github");
+    expect(await data.getTrackerKey(USER_A, "github")).toBe("sealed-a2");
+    await data.removeTrackerConnection(USER_A, "github");
+    await expect(data.getTrackerKey(USER_A, "github")).resolves.toBeNull();
+
+    await expect(data.markSessionReady(USER_B, sessionA, 1000)).resolves.toBeUndefined();
+    expect((await data.getSession(USER_A, sessionA))?.status).toBe("recording");
+    await data.markSessionReady(USER_A, sessionA, 1000);
+    expect((await data.getSession(USER_A, sessionA))?.status).toBe("ready");
+  });
+
+  it("serves private files and TUS uploads only to the owning session's user", async () => {
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Files session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const cookieA = await createSessionCookieForTest(USER_A, "a@example.com");
+    const cookieB = await createSessionCookieForTest(USER_B, "b@example.com");
+
+    const shotUrl = new URL(`http://localhost:3000/api/files/${sessionA}/shots/s.jpg`);
+    const upload = await handleFileApi(
+      new Request(shotUrl, { method: "PUT", headers: { cookie: cookieA }, body: "jpeg-data" }),
+      shotUrl,
+    );
+    expect(upload.status).toBe(200);
+    const readA = await handleFileApi(
+      new Request(shotUrl, { headers: { cookie: cookieA, range: "bytes=0-3" } }),
+      shotUrl,
+    );
+    expect(readA.status).toBe(206);
+    expect(await readA.text()).toBe("jpeg");
+    const readB = await handleFileApi(
+      new Request(shotUrl, { headers: { cookie: cookieB } }),
+      shotUrl,
+    );
+    expect(readB.status).toBe(404);
+
+    // TUS: create + PATCH moves the finished upload into <sessionId>/media/video.webm.
+    const objectName = `${sessionA}/media/video.webm`;
+    const metadata = `objectName ${Buffer.from(objectName).toString("base64")}`;
+    const create = await handleTusRequest(
+      new Request("http://localhost:3000/files", {
+        method: "POST",
+        headers: {
+          cookie: cookieA,
+          "Tus-Resumable": "1.0.0",
+          "Upload-Length": "11",
+          "Upload-Metadata": metadata,
+        },
+      }),
+    );
+    expect(create.status).toBe(201);
+    const location = create.headers.get("location") ?? "";
+    expect(location).toContain("http://localhost:3000/files/");
+    const patch = await handleTusRequest(
+      new Request(location, {
+        method: "PATCH",
+        headers: {
+          cookie: cookieA,
+          "Tus-Resumable": "1.0.0",
+          "Upload-Offset": "0",
+          "Content-Type": "application/offset+octet-stream",
+        },
+        body: "hello world",
+      }),
+    );
+    expect(patch.status).toBe(204);
+    const mediaUrl = new URL(`http://localhost:3000/api/files/${objectName}`);
+    const media = await handleFileApi(
+      new Request(mediaUrl, { headers: { cookie: cookieA } }),
+      mediaUrl,
+    );
+    expect(await media.text()).toBe("hello world");
+    const wrongUser = await handleFileApi(
+      new Request(mediaUrl, { headers: { cookie: cookieB } }),
+      mediaUrl,
+    );
+    expect(wrongUser.status).toBe(404);
+
+    const denied = await handleTusRequest(
+      new Request("http://localhost:3000/files", {
+        method: "POST",
+        headers: {
+          cookie: cookieB,
+          "Tus-Resumable": "1.0.0",
+          "Upload-Length": "4",
+          "Upload-Metadata": metadata,
+        },
+      }),
+    );
+    expect(denied.status).toBe(403);
+  });
+
+  it("deletes a session's rows with cascade", async () => {
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "To delete",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    await data.createIssueRecord(USER_A, { sessionId: sessionA, title: "Gone soon" });
+    await data.deleteSessionRecord(USER_A, sessionA);
+    expect(await data.getSession(USER_A, sessionA)).toBeNull();
+    const sql = await getSql();
+    const rows = await sql`SELECT id FROM issues WHERE session_id = ${sessionA}::uuid`;
+    expect(rows).toHaveLength(0);
+  });
+
+  it("scopes question links and issue export updates to the owning user and session", async () => {
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Link session A",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const sessionA2 = await data.createSessionRecord(USER_A, {
+      title: "Link session A2",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const sessionB = await data.createSessionRecord(USER_B, {
+      title: "Link session B",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const issueA = await data.createIssueRecord(USER_A, {
+      sessionId: sessionA,
+      title: "Own issue",
+    });
+    const issueA2 = await data.createIssueRecord(USER_A, {
+      sessionId: sessionA2,
+      title: "Other session issue",
+    });
+    const issueB = await data.createIssueRecord(USER_B, { sessionId: sessionB, title: "B issue" });
+    const sql = await getSql();
+    const questions = await sql<{ id: string }[]>`
+      INSERT INTO questions (session_id, question, candidate, at_ms)
+      VALUES (${sessionA}::uuid, 'Link me?', ${sql.json({ title: "Link" })}, 50)
+      RETURNING id
+    `;
+    const questionId = questions[0]!.id;
+    await expect(data.linkQuestionToIssue(USER_B, questionId, issueA.id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(data.linkQuestionToIssue(USER_A, questionId, issueB.id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(data.linkQuestionToIssue(USER_A, questionId, issueA2.id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await data.linkQuestionToIssue(USER_A, questionId, issueA.id);
+    const linked = await sql<{ issue_id: string | null }[]>`
+      SELECT issue_id FROM questions WHERE id = ${questionId}::uuid
+    `;
+    expect(linked[0]?.issue_id).toBe(issueA.id);
+
+    const claim = await data.claimIssueExport(USER_A, issueA.id, "github", "me/app", "me/app");
+    expect(claim.row?.status).toBe("sending");
+    const exportId = claim.row!.id;
+    await data.markIssueExportSent(USER_B, exportId, { ref: "#9", url: "https://example.com/9" });
+    expect((await data.getIssueExport(USER_A, issueA.id, "github"))?.status).toBe("sending");
+    await data.markIssueExportFailed(USER_B, exportId, "hacked");
+    expect((await data.getIssueExport(USER_A, issueA.id, "github"))?.error).toBeNull();
+    await data.markIssueExportSent(USER_A, exportId, { ref: "#1", url: "https://example.com/1" });
+    expect(await data.getIssueExport(USER_A, issueA.id, "github")).toMatchObject({
+      status: "sent",
+      external_ref: "#1",
+      url: "https://example.com/1",
+    });
+    await data.markIssueExportFailed(USER_B, exportId, "hacked");
+    expect((await data.getIssueExport(USER_A, issueA.id, "github"))?.status).toBe("sent");
+    await data.markIssueExportFailed(USER_A, exportId, "boom");
+    expect(await data.getIssueExport(USER_A, issueA.id, "github")).toMatchObject({
+      status: "failed",
+      error: "boom",
+    });
+  });
+
+  it("adds one sighting when an AI confirmation is the same moment as its question", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        choices: [
+          { message: { content: JSON.stringify({ same_as: "I1" }) }, finish_reason: "stop" },
+        ],
+        usage: { prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 10, completion_tokens: 5 },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { settleQuestion } = await import("@/lib/ai.server");
+      const sessionId = await data.createSessionRecord(USER_A, {
+        title: "Confirmation session",
+        brief: "",
+        language: "en",
+        surface: null,
+      });
+      const existing = await data.createIssueRecord(USER_A, {
+        sessionId,
+        title: "Broken button",
+        description: "details",
+        source: "picture",
+        severity: "high",
+        type: "functional",
+        atMs: 100,
+      });
+      const sql = await getSql();
+      const candidate = {
+        title: "Broken button",
+        description: "details",
+        type: "functional",
+        severity: "high",
+        confidence: 0.5,
+        source: "picture",
+        quote: "q",
+      };
+      const insertQuestion = async () => {
+        const rows = await sql<{ id: string }[]>`
+          INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+          VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100, NULL, NULL)
+          RETURNING id
+        `;
+        return rows[0]!.id;
+      };
+      const countSightings = async () => {
+        const rows = await sql<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM issue_sightings WHERE issue_id = ${existing.id}::uuid
+        `;
+        return rows[0]!.count;
+      };
+
+      // Same moment as the question: settleQuestion must not add a second sighting.
+      const firstQuestion = await insertQuestion();
+      const resolved = await settleQuestion(USER_A, firstQuestion, "yes", {
+        answer: "yes",
+        confirmation: {
+          source: "picture",
+          atMs: 100,
+          quote: "q",
+          region: null,
+          screenshotPath: null,
+          note: "seen again",
+        },
+      });
+      expect(resolved).toBe(existing.id);
+      expect(await countSightings()).toBe(1);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // A later confirmation is a distinct moment: question moment + confirmation, still no duplicate.
+      const secondQuestion = await insertQuestion();
+      await settleQuestion(USER_A, secondQuestion, "yes", {
+        answer: "yes",
+        confirmation: {
+          source: "picture",
+          atMs: 200,
+          quote: "later",
+          region: { x: 0.1, y: 0.1, w: 0.2, h: 0.2 },
+          screenshotPath: null,
+          note: "seen later",
+        },
+      });
+      expect(await countSightings()).toBe(3);
+
+      // A new issue confirmed at its own moment gets no redundant sighting row.
+      const freshSession = await data.createSessionRecord(USER_A, {
+        title: "Fresh confirmation session",
+        brief: "",
+        language: "en",
+        surface: null,
+      });
+      const freshQuestionRows = await sql<{ id: string }[]>`
+        INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+        VALUES (${freshSession}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100, NULL, NULL)
+        RETURNING id
+      `;
+      const freshQuestion = freshQuestionRows[0]!.id;
+      const newIssueId = await settleQuestion(USER_A, freshQuestion, "yes", {
+        answer: "yes",
+        confirmation: {
+          source: "picture",
+          atMs: 100,
+          quote: "q",
+          region: null,
+          screenshotPath: null,
+          note: "seen again",
+        },
+      });
+      expect(newIssueId).toBeTruthy();
+      const freshBundle = await data.getSessionBundle(USER_A, freshSession);
+      expect(freshBundle?.issues[0]?.sightings ?? []).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+});

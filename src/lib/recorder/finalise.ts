@@ -7,9 +7,9 @@ import {
   StreamTarget,
   WebMOutputFormat,
 } from "mediabunny";
-import { supabase } from "@/integrations/supabase/client";
-import { BUCKET } from "../domain";
+import { getSessionMedia, markSessionReady, upsertMediaFile } from "../session.functions";
 import { clearRecording, getRecording, readPieces, type TrackInfo } from "./local-store";
+import { safeTrackId } from "./track-id";
 import { listFiles, removeFiles, uploadResumable } from "./upload";
 
 export interface FinaliseProgress {
@@ -42,10 +42,10 @@ export async function makeSeekable(
 
 async function backupPieces(sessionId: string): Promise<Blob[]> {
   const pieces: Blob[] = [];
-  for (const path of await listFiles(`${sessionId}/parts`)) {
-    const { data, error } = await supabase.storage.from(BUCKET).download(path);
-    if (error) throw error;
-    pieces.push(data);
+  for (const path of await listFiles(sessionId, "parts")) {
+    const response = await fetch(`/api/files/${path}`, { credentials: "same-origin" });
+    if (!response.ok) throw new Error("A saved piece of the recording is missing");
+    pieces.push(await response.blob());
   }
   return pieces;
 }
@@ -58,17 +58,14 @@ export async function finaliseRecording(
   onProgress: (progress: FinaliseProgress) => void,
 ): Promise<void> {
   const local = await getRecording(sessionId);
-  const { data: stored, error: storedError } = await supabase
-    .from("media_files")
-    .select("track, duration_ms")
-    .eq("session_id", sessionId);
-  if (storedError) throw storedError;
+  const stored = await getSessionMedia({ data: { sessionId } });
   const finished = new Set(stored.map((file) => file.track));
   let duration = Math.max(0, ...stored.map((file) => file.duration_ms));
 
   const tracks = local?.tracks ?? [VIDEO_TRACK];
   for (const track of tracks) {
-    if (finished.has(track.id)) continue;
+    const trackId = safeTrackId(track.id);
+    if (finished.has(trackId)) continue;
     const label = track.kind === "video" ? "Saving the recording" : `Saving ${track.label}`;
     onProgress({ label, fraction: 0 });
     let pieces = local ? await readPieces(sessionId, track.id) : [];
@@ -80,35 +77,29 @@ export async function finaliseRecording(
     const mimeType = track.kind === "video" ? "video/webm" : "audio/webm";
     const result = await makeSeekable(
       new Blob(pieces, { type: mimeType }),
-      `${sessionId}-${track.id}.webm`,
+      `${sessionId}-${trackId}.webm`,
     );
-    const path = `${sessionId}/media/${track.id}.webm`;
+    const path = `${sessionId}/media/${trackId}.webm`;
     await uploadResumable(result.file, path, mimeType, (fraction) =>
       onProgress({ label, fraction }),
     );
-    const { error } = await supabase.from("media_files").upsert(
-      {
-        session_id: sessionId,
-        track: track.id,
+    await upsertMediaFile({
+      data: {
+        sessionId,
+        track: trackId,
         kind: track.kind,
         label: track.label,
         path,
-        mime_type: mimeType,
-        size_bytes: result.file.size,
-        duration_ms: result.durationMs,
+        mimeType,
+        sizeBytes: result.file.size,
+        durationMs: result.durationMs,
       },
-      { onConflict: "session_id,track" },
-    );
-    if (error) throw error;
+    });
     if (track.kind === "video") duration = result.durationMs;
     await result.discard();
   }
 
-  const { error } = await supabase
-    .from("sessions")
-    .update({ status: "ready", duration_ms: duration })
-    .eq("id", sessionId);
-  if (error) throw error;
+  await markSessionReady({ data: { sessionId, durationMs: duration } });
   await clearRecording(sessionId);
-  await removeFiles(await listFiles(`${sessionId}/parts`));
+  await removeFiles(sessionId, await listFiles(sessionId, "parts"));
 }

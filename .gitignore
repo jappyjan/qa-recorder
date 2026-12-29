@@ -16,9 +16,6 @@ dist-ssr
 .nitro
 *.local
 
-# Wrangler / Cloudflare
-.wrangler/
-.dev.vars
 
 # Editor directories and files
 .vscode/*
@@ -36,11 +33,11 @@ dist-ssr
 .env.*
 !.env.example
 
-# Local Supabase / Supabase CLI temp artifacts
-supabase/.temp/
-supabase/.branches/
-.supabase/
-.branches/
+# Local data, recordings and Cloudflare/Wrangler leftovers
+data/
+recordings/
+.dev.vars
+.wrangler/
 
 # Build / test output
 coverage

@@ -1,12 +1,13 @@
-import { supabase } from "@/integrations/supabase/client";
 import { answerQuestion, speakQuestion, summarise, type AiProblem } from "../ai.functions";
-import { BUCKET, OTHER_LANGUAGE, type Issue, type Question } from "../domain";
+import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
+import { addMarker, createSession, getLiveState, setSessionStatus } from "../session.functions";
 import { AiPipeline, finishWaitingJobs } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
 import { savePiece, saveRecording, type TrackInfo } from "./local-store";
 import { SpeechDetector, toWav, type SpeechClip } from "./speech";
+import { deviceTrackId } from "./track-id";
 
 export const WARNING_AT_MS = 55 * 60_000;
 export const LIMIT_MS = 60 * 60_000;
@@ -172,7 +173,7 @@ export class RecorderController {
       },
     });
     const label = stream.getAudioTracks()[0]?.label || (voice ? "Microphone" : "Audio input");
-    const id = voice ? "voice" : `input-${deviceId.slice(0, 12)}`;
+    const id = voice ? "voice" : deviceTrackId(deviceId);
     if (voice) this.disconnect("voice");
     await this.connect(id, label, role, stream);
     if (voice) await this.listen();
@@ -199,17 +200,14 @@ export class RecorderController {
     const picture = screen?.stream.getVideoTracks()[0];
     if (!screen || !picture) throw new Error("Choose what to record first");
     const audio = await this.context();
-    const { data: session, error } = await supabase
-      .from("sessions")
-      .insert({
+    const session = await createSession({
+      data: {
         title: details.title,
         brief: details.brief,
         language: details.language,
         surface: screen.surface,
-      })
-      .select("id")
-      .single();
-    if (error) throw error;
+      },
+    });
 
     const tracks: { info: TrackInfo; stream: MediaStream }[] = [
       {
@@ -264,10 +262,9 @@ export class RecorderController {
     const { sessionId } = this.state;
     if (!sessionId || !this.isActive()) return;
     this.set({ marks: this.state.marks + 1 });
-    const { error } = await supabase
-      .from("markers")
-      .insert({ session_id: sessionId, at_ms: this.position() });
-    if (error) {
+    try {
+      await addMarker({ data: { sessionId, atMs: Math.round(this.position()) } });
+    } catch (error) {
       this.set({ marks: this.state.marks - 1 });
       throw error;
     }
@@ -299,11 +296,13 @@ export class RecorderController {
     );
     this.release();
     await this.writes;
-    const { error } = await supabase
-      .from("sessions")
-      .update({ status: "processing", duration_ms: duration })
-      .eq("id", sessionId);
-    if (error) console.error("Could not update the session", error.message);
+    try {
+      await setSessionStatus({
+        data: { sessionId, status: "processing", durationMs: Math.round(duration) },
+      });
+    } catch (error) {
+      console.error("Could not update the session", error);
+    }
     await this.save();
   }
 
@@ -430,8 +429,16 @@ export class RecorderController {
       if (this.position() >= LIMIT_MS) void this.stop();
       const path = `${sessionId}/parts/${String(piece.seq).padStart(6, "0")}.webm`;
       this.backups = this.backups.then(async () => {
-        const { error } = await supabase.storage.from(BUCKET).upload(path, data, { upsert: true });
-        if (error) console.warn("Backup of a piece failed", error.message);
+        try {
+          const response = await fetch(`/api/files/${path}`, {
+            method: "PUT",
+            credentials: "same-origin",
+            body: data,
+          });
+          if (!response.ok) console.warn("Backup of a piece failed", response.status);
+        } catch (error) {
+          console.warn("Backup of a piece failed", error);
+        }
       });
     });
     return recorder;
@@ -516,25 +523,12 @@ export class RecorderController {
   private async refresh() {
     const { sessionId } = this.state;
     if (!sessionId) return;
-    const [issues, questions] = await Promise.all([
-      supabase
-        .from("issues")
-        .select()
-        .eq("session_id", sessionId)
-        .eq("status", "open")
-        .order("created_at", { ascending: false })
-        .limit(100),
-      supabase
-        .from("questions")
-        .select()
-        .eq("session_id", sessionId)
-        .eq("status", "open")
-        .order("created_at")
-        .limit(50),
-    ]);
-    if (issues.data && questions.data) {
-      this.set({ issues: issues.data, questions: questions.data });
+    try {
+      const { issues, questions } = await getLiveState({ data: { sessionId } });
+      this.set({ issues, questions });
       void this.askAloud();
+    } catch (error) {
+      console.error("Could not refresh the live issues", error);
     }
   }
 

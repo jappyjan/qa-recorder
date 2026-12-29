@@ -12,7 +12,6 @@ import { SendDialog } from "@/components/review/send-dialog";
 import { Stage } from "@/components/review/stage";
 import { Timeline } from "@/components/review/timeline";
 import { Transcript } from "@/components/review/transcript";
-import { signedUrl } from "@/components/shot-image";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -21,11 +20,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { supabase } from "@/integrations/supabase/client";
-import type { Json } from "@/integrations/supabase/types";
 import { answerQuestion, summarise } from "@/lib/ai.functions";
 import {
-  BUCKET,
   fileSlug,
   formatSize,
   formatTime,
@@ -39,7 +35,13 @@ import { PROBLEM_TEXT, finishWaitingJobs } from "@/lib/recorder/ai-pipeline";
 import { countJobs } from "@/lib/recorder/local-store";
 import { downloadBlob } from "@/lib/report/download";
 import { markdownReport } from "@/lib/report/issue-text";
-import { mergeIssues, separateSighting } from "@/lib/session-actions";
+import {
+  createIssue,
+  mergeIssuesFn,
+  separateSightingFn,
+  setIssueStatus,
+  updateIssue,
+} from "@/lib/session.functions";
 import { sessionQuery, type SessionBundle } from "@/lib/session-queries";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -108,12 +110,7 @@ function Review({ data }: { data: SessionBundle }) {
   const [sending, setSending] = useState<FullIssue[] | null>(null);
 
   const recording = media.find((file) => file.kind === "video");
-  const { data: videoUrl, refetch: renewVideo } = useQuery({
-    queryKey: ["video", recording?.path],
-    queryFn: () => signedUrl(recording?.path ?? ""),
-    enabled: recording !== undefined,
-    staleTime: 5 * 3600 * 1000,
-  });
+  const videoUrl = recording ? `/api/files/${recording.path}` : undefined;
 
   const open = issues.filter((issue) => issue.status === "open");
   const shown = issues.filter((issue) => issue.status === view);
@@ -173,20 +170,22 @@ function Review({ data }: { data: SessionBundle }) {
       let path: string | null = null;
       if (draft.shot) {
         path = `${session.id}/shots/${crypto.randomUUID()}.jpg`;
-        const { error } = await supabase.storage
-          .from(BUCKET)
-          .upload(path, draft.shot, { contentType: "image/jpeg" });
-        if (error) throw error;
+        const uploaded = await fetch(`/api/files/${path}`, {
+          method: "PUT",
+          credentials: "same-origin",
+          body: draft.shot,
+        });
+        if (!uploaded.ok) throw new Error("The screenshot could not be uploaded");
       }
-      const { error } = await supabase.from("issues").insert({
-        ...fields,
-        session_id: session.id,
-        at_ms: draft.atMs,
-        source: "user",
-        region: parseRegion(draft.region) as unknown as Json,
-        screenshot_path: path,
+      await createIssue({
+        data: {
+          sessionId: session.id,
+          fields,
+          atMs: draft.atMs,
+          region: parseRegion(draft.region),
+          screenshotPath: path,
+        },
       });
-      if (error) throw error;
       setDraft(null);
       setView("open");
     }, "The issue could not be added. Please try again.");
@@ -194,22 +193,16 @@ function Review({ data }: { data: SessionBundle }) {
 
   const saveIssue = (issue: FullIssue, fields: IssueFields) =>
     attempt(async () => {
-      const { error } = await supabase.from("issues").update(fields).eq("id", issue.id);
-      if (error) throw error;
+      await updateIssue({ data: { issueId: issue.id, fields } });
       toast.success("Issue saved");
       select(null);
     }, "The changes could not be saved. Please try again.");
 
   const setStatus = (list: FullIssue[], status: "open" | "dismissed") =>
     attempt(async () => {
-      const { error } = await supabase
-        .from("issues")
-        .update({ status })
-        .in(
-          "id",
-          list.map((issue) => issue.id),
-        );
-      if (error) throw error;
+      await setIssueStatus({
+        data: { issueIds: list.map((issue) => issue.id), status },
+      });
       setPicked(new Set());
       select(null);
     }, "The issues could not be changed. Please try again.");
@@ -218,7 +211,9 @@ function Review({ data }: { data: SessionBundle }) {
     attempt(async () => {
       const [keep, ...others] = pickedIssues;
       if (!keep || others.length === 0) return;
-      await mergeIssues(supabase, keep, others);
+      await mergeIssuesFn({
+        data: { keepId: keep.id, dropIds: others.map((issue) => issue.id) },
+      });
       setPicked(new Set());
     }, "The issues could not be merged. Please try again.");
 
@@ -254,7 +249,7 @@ function Review({ data }: { data: SessionBundle }) {
               onDraw={(region) => setDraft((old) => (old ? { ...old, region } : old))}
               onTime={setTime}
               onReady={() => seek(time)}
-              onExpired={() => void renewVideo()}
+              onExpired={() => undefined}
             />
           ) : (
             <div className="rounded-lg bg-stage px-6 py-16 text-stage-foreground">
@@ -322,7 +317,7 @@ function Review({ data }: { data: SessionBundle }) {
               onSeek={(ms) => select(selected, ms)}
               onSeparate={(sighting) =>
                 attempt(async () => {
-                  await separateSighting(supabase, sighting, selected);
+                  await separateSightingFn({ data: { sightingId: sighting.id } });
                   toast.success("This is now its own issue");
                 }, "It could not be separated. Please try again.")
               }
@@ -509,9 +504,9 @@ function ExportMenu({ data, open }: { data: SessionBundle; open: FullIssue[] }) 
     const { pdfReport, UnsupportedScriptError } = await import("@/lib/report/pdf");
     try {
       const blob = await pdfReport(session, open, async (path) => {
-        const { data: file, error } = await supabase.storage.from(BUCKET).download(path);
-        if (error) throw error;
-        return file.arrayBuffer();
+        const response = await fetch(`/api/files/${path}`, { credentials: "same-origin" });
+        if (!response.ok) throw new Error("A screenshot could not be loaded");
+        return response.arrayBuffer();
       });
       downloadBlob(blob, `${name}.pdf`);
     } catch (error) {
@@ -530,13 +525,9 @@ function ExportMenu({ data, open }: { data: SessionBundle; open: FullIssue[] }) 
     downloadBlob(new Blob([text], { type: "text/markdown;charset=utf-8" }), `${name}.md`);
   }
 
-  async function saveMedia(file: MediaFile) {
+  function saveMedia(file: MediaFile) {
     const filename = `${name}-${file.track}.webm`;
-    const { data: link, error } = await supabase.storage
-      .from(BUCKET)
-      .createSignedUrl(file.path, 3600, { download: filename });
-    if (error) toast.error("The file could not be downloaded. Please try again.");
-    else window.location.assign(link.signedUrl);
+    window.location.assign(`/api/files/${file.path}?download=${encodeURIComponent(filename)}`);
   }
 
   return (
@@ -551,7 +542,7 @@ function ExportMenu({ data, open }: { data: SessionBundle; open: FullIssue[] }) 
         <DropdownMenuItem onSelect={saveMarkdown}>Report as Markdown</DropdownMenuItem>
         {media.length > 0 && <DropdownMenuSeparator />}
         {media.map((file) => (
-          <DropdownMenuItem key={file.id} onSelect={() => void saveMedia(file)}>
+          <DropdownMenuItem key={file.id} onSelect={() => saveMedia(file)}>
             <span className="min-w-0 flex-1 truncate">{file.label}</span>
             <span className="text-muted-foreground">{formatSize(file.size_bytes)}</span>
           </DropdownMenuItem>

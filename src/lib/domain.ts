@@ -1,19 +1,142 @@
-import type { Database } from "@/integrations/supabase/types";
+/** Row shapes used by the app's own Postgres schema (see lib/migrations.server.ts). */
 
-type Tables = Database["public"]["Tables"];
-export type Session = Tables["sessions"]["Row"];
-export type Issue = Tables["issues"]["Row"];
-export type Sighting = Tables["issue_sightings"]["Row"];
-export type Question = Tables["questions"]["Row"];
-export type Marker = Tables["markers"]["Row"];
-export type Segment = Tables["transcript_segments"]["Row"];
-export type MediaFile = Tables["media_files"]["Row"];
-export type IssueExport = Tables["issue_exports"]["Row"];
+export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];
+
+export interface Session {
+  id: string;
+  user_id: string;
+  title: string;
+  brief: string;
+  language: string;
+  status: "recording" | "processing" | "ready";
+  surface: string | null;
+  duration_ms: number;
+  summary: string | null;
+  ai_checks: number;
+  ai_input_tokens: number;
+  ai_output_tokens: number;
+  ai_speech_ms: number;
+  ai_cost_usd: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Issue {
+  id: string;
+  session_id: string;
+  title: string;
+  description: string;
+  steps: string;
+  expected: string;
+  actual: string;
+  notes: string;
+  type: string;
+  severity: string;
+  source: "user" | "speech" | "picture";
+  status: "open" | "dismissed" | "merged";
+  merged_into: string | null;
+  confidence: number | null;
+  at_ms: number;
+  region: Json | null;
+  screenshot_path: string | null;
+  quote: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Sighting {
+  id: string;
+  session_id: string;
+  issue_id: string;
+  source: "user" | "speech" | "picture";
+  at_ms: number;
+  quote: string;
+  note: string;
+  region: Json | null;
+  screenshot_path: string | null;
+  created_at: string;
+}
+
+export interface Question {
+  id: string;
+  session_id: string;
+  question: string;
+  candidate: Json;
+  at_ms: number;
+  region: Json | null;
+  screenshot_path: string | null;
+  status: "open" | "skipped" | "yes" | "no";
+  answer: string;
+  issue_id: string | null;
+  created_at: string;
+}
+
+export interface Marker {
+  id: string;
+  session_id: string;
+  at_ms: number;
+  note: string;
+  created_at: string;
+}
+
+export interface Segment {
+  id: string;
+  session_id: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+  created_at: string;
+}
+
+export interface MediaFile {
+  id: string;
+  session_id: string;
+  track: string;
+  kind: "video" | "audio";
+  label: string;
+  path: string;
+  mime_type: string;
+  size_bytes: number;
+  duration_ms: number;
+  created_at: string;
+}
+
+export interface IssueExport {
+  id: string;
+  issue_id: string;
+  target: "github" | "linear";
+  destination: string;
+  destination_label: string;
+  status: "sending" | "sent" | "failed";
+  external_ref: string | null;
+  url: string | null;
+  error: string | null;
+  attempted_at: string;
+  created_at: string;
+}
+
+export interface TrackerConnection {
+  user_id: string;
+  target: "github" | "linear";
+  encrypted_key: string;
+  account: string;
+  default_destination: string | null;
+  default_destination_label: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  status: Session["status"];
+  duration_ms: number;
+  created_at: string;
+  open_issues: number;
+}
 
 /** An issue with every further moment at which it was mentioned or seen. */
 export type FullIssue = Issue & { sightings: Sighting[] };
-
-export const BUCKET = "recordings";
 
 export const ISSUE_TYPES = [
   "visual",
@@ -114,4 +237,21 @@ export const OTHER_LANGUAGE = "other";
 
 export function languageName(code: string): string {
   return LANGUAGES.find((language) => language.code === code)?.name ?? "English";
+}
+
+export interface SessionBundle {
+  session: Session;
+  issues: FullIssue[];
+  questions: Question[];
+  markers: Marker[];
+  transcript: Segment[];
+  media: MediaFile[];
+  exports: IssueExport[];
+}
+
+export interface TrackerSummary {
+  target: "github" | "linear";
+  account: string;
+  default_destination: string | null;
+  default_destination_label: string | null;
 }

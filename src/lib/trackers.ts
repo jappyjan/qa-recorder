@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
-import { supabase } from "@/integrations/supabase/client";
+import { getTrackers } from "./trackers.functions";
 
 export const TARGETS = ["github", "linear"] as const;
 export type Target = (typeof TARGETS)[number];
@@ -19,11 +19,5 @@ export const TRACKERS: Record<Target, { service: string; place: string }> = {
 
 export const trackersQuery = queryOptions({
   queryKey: ["trackers"],
-  queryFn: async () => {
-    const { data, error } = await supabase
-      .from("tracker_connections")
-      .select("target, account, default_destination, default_destination_label");
-    if (error) throw error;
-    return data;
-  },
+  queryFn: () => getTrackers(),
 });

@@ -1,5 +1,4 @@
-import type { SupabaseClient } from "@supabase/supabase-js";
-import type { Database } from "@/integrations/supabase/types";
+import { getTrackerKey } from "./data.server";
 import type { Issue } from "./domain";
 import { unseal } from "./secret-box.server";
 import type { Destination, Target, TrackerProblem } from "./trackers";
@@ -27,21 +26,11 @@ export class TrackerError extends Error {
 export const keyPurpose = (userId: string, target: Target) => `tracker:${userId}:${target}`;
 
 /** The signed-in account's own connection, or null when it has none. */
-export async function loadAccess(
-  client: SupabaseClient<Database>,
-  userId: string,
-  target: Target,
-): Promise<Access | null> {
-  const { data, error } = await client
-    .from("tracker_connections")
-    .select("encrypted_key")
-    .eq("user_id", userId)
-    .eq("target", target)
-    .maybeSingle();
-  if (error) throw error;
-  if (!data) return null;
+export async function loadAccess(userId: string, target: Target): Promise<Access | null> {
+  const encrypted = await getTrackerKey(userId, target);
+  if (!encrypted) return null;
   try {
-    return { target, key: await unseal(data.encrypted_key, keyPurpose(userId, target)) };
+    return { target, key: await unseal(encrypted, keyPurpose(userId, target)) };
   } catch (failure) {
     console.error(`The stored ${target} key can't be read`, failure);
     throw new TrackerError("key", `The stored ${target} key can't be read`);

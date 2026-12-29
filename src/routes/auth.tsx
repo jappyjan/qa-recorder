@@ -1,16 +1,16 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useState } from "react";
-import { z } from "zod";
 import { Brand } from "@/components/brand";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/integrations/supabase/client";
+import { normalizeAuthSearch } from "@/lib/auth-search";
+import { getViewer } from "@/lib/auth.functions";
 
 export const Route = createFileRoute("/auth")({
   ssr: false,
-  validateSearch: z.object({ problem: z.boolean().optional() }),
+  validateSearch: (search) => normalizeAuthSearch(search as Record<string, unknown>),
   beforeLoad: async () => {
-    const { data } = await supabase.auth.getSession();
-    if (data.session) throw redirect({ to: "/sessions" });
+    const viewer = await getViewer();
+    if (viewer) throw redirect({ to: "/sessions" });
   },
   head: () => ({
     meta: [
@@ -33,21 +33,12 @@ function SignIn() {
     problem ? "Your sign-in provider didn't complete the sign-in. Please try again." : null,
   );
 
-  async function signIn() {
+  function signIn() {
     setBusy(true);
     setError(null);
-    const { error: failure } = await supabase.auth.signInWithOAuth({
-      provider: "custom:app-oidc",
-      options: { redirectTo: window.location.origin },
-    });
-    // Without an error the browser is already on its way to the provider.
-    if (failure) {
-      console.error(failure);
-      setError("Your sign-in provider couldn't be reached. Please try again.");
-      setBusy(false);
-    }
+    // Full-page navigation: /auth/login answers with a redirect to the OIDC provider.
+    window.location.assign("/auth/login");
   }
-
   return (
     <main className="grid min-h-screen lg:grid-cols-[1.1fr_1fr]">
       <section className="flex flex-col justify-between gap-12 bg-stage p-8 text-stage-foreground lg:p-14">

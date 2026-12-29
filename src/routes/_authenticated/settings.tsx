@@ -8,7 +8,6 @@ import { DestinationPicker } from "@/components/destination-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { supabase } from "@/integrations/supabase/client";
 import {
   TARGETS,
   TRACKERS,
@@ -17,7 +16,7 @@ import {
   type Target,
   type TrackerProblem,
 } from "@/lib/trackers";
-import { connectTracker } from "@/lib/trackers.functions";
+import { connectTracker, disconnectTracker, setTrackerDefault } from "@/lib/trackers.functions";
 
 export const Route = createFileRoute("/_authenticated/settings")({
   loader: async ({ context }) => {
@@ -90,15 +89,15 @@ function TrackerSettings({
   const [replacing, setReplacing] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  async function change(work: () => PromiseLike<{ error: unknown }>, done: string) {
+  async function change(work: () => Promise<void>, done: string) {
     setBusy(true);
-    const { error } = await work();
-    if (error) {
-      console.error(error);
-      toast.error("That could not be saved. Please try again.");
-    } else {
+    try {
+      await work();
       await queryClient.invalidateQueries({ queryKey: ["trackers"] });
       toast.success(done);
+    } catch (error) {
+      console.error(error);
+      toast.error("That could not be saved. Please try again.");
     }
     setBusy(false);
   }
@@ -106,21 +105,18 @@ function TrackerSettings({
   const setDefault = (destination: Destination) =>
     change(
       () =>
-        supabase
-          .from("tracker_connections")
-          .update({
-            default_destination: destination.id,
-            default_destination_label: destination.label,
-          })
-          .eq("target", target),
+        setTrackerDefault({
+          data: {
+            target,
+            destinationId: destination.id,
+            destinationLabel: destination.label,
+          },
+        }),
       `Issues go to ${destination.label} by default`,
     );
 
   async function disconnect() {
-    await change(
-      () => supabase.from("tracker_connections").delete().eq("target", target),
-      `${service} disconnected`,
-    );
+    await change(() => disconnectTracker({ data: { target } }), `${service} disconnected`);
     queryClient.removeQueries({ queryKey: ["destinations", target] });
   }
 

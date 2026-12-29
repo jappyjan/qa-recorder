@@ -1,6 +1,18 @@
 import { Upload } from "tus-js-client";
-import { supabase } from "@/integrations/supabase/client";
-import { BUCKET } from "../domain";
+import { listRecordingFiles, removeRecordingFiles } from "../session.functions";
+import type { Folder } from "../storage-types";
+
+/** Size of an already finished file, or null when the target does not exist yet. */
+async function storedSize(path: string): Promise<number | null> {
+  const head = await fetch(`/api/files/${path}`, {
+    method: "HEAD",
+    credentials: "same-origin",
+  });
+  if (!head.ok) return null;
+  const raw = head.headers.get("content-length");
+  const size = Number(raw);
+  return raw !== null && Number.isFinite(size) ? size : null;
+}
 
 /** Uploads a large file in parts and picks up where it left off after a lost connection. */
 export async function uploadResumable(
@@ -9,29 +21,23 @@ export async function uploadResumable(
   mimeType: string,
   onProgress: (fraction: number) => void,
 ): Promise<void> {
+  // A retry after a lost final response finds the finished file already in place.
+  if ((await storedSize(path)) === file.size) {
+    onProgress(1);
+    return;
+  }
   await new Promise<void>((resolve, reject) => {
     const upload = new Upload(file, {
-      endpoint: `${import.meta.env["VITE_SUPABASE_URL"]}/storage/v1/upload/resumable`,
+      endpoint: `${window.location.origin}/files`,
       chunkSize: 6 * 1024 * 1024,
       retryDelays: [0, 2000, 5000, 10_000, 20_000, 30_000],
       uploadDataDuringCreation: true,
       removeFingerprintOnSuccess: true,
-      headers: {
-        apikey: String(import.meta.env["VITE_SUPABASE_PUBLISHABLE_KEY"]),
-        "x-upsert": "true",
-      },
       metadata: {
-        bucketName: BUCKET,
         objectName: path,
         contentType: mimeType,
-        cacheControl: "3600",
       },
       fingerprint: async () => `snag:${path}:${file.size}`,
-      // A long upload can outlive one sign-in token, so each request asks for the current one.
-      onBeforeRequest: async (request) => {
-        const { data } = await supabase.auth.getSession();
-        request.setHeader("Authorization", `Bearer ${data.session?.access_token ?? ""}`);
-      },
       onProgress: (sent, total) => onProgress(total > 0 ? sent / total : 0),
       onSuccess: () => resolve(),
       onError: reject,
@@ -45,27 +51,17 @@ export async function uploadResumable(
       .catch(reject);
   });
 
-  const { data, error } = await supabase.storage.from(BUCKET).info(path);
-  if (error) throw error;
-  if (data.size !== file.size) throw new Error("The stored recording is incomplete");
+  const size = await storedSize(path);
+  if (size === null) throw new Error("The stored recording is missing");
+  if (size !== file.size) throw new Error("The stored recording is incomplete");
 }
 
-/** Lists every file in a folder; storage answers with at most `limit` names at a time. */
-export async function listFiles(folder: string): Promise<string[]> {
-  const names: string[] = [];
-  for (;;) {
-    const { data, error } = await supabase.storage
-      .from(BUCKET)
-      .list(folder, { limit: 500, offset: names.length, sortBy: { column: "name", order: "asc" } });
-    if (error) throw error;
-    if (data.length === 0) return names.map((name) => `${folder}/${name}`);
-    names.push(...data.map((file) => file.name));
-  }
+/** Lists every file in a session folder. */
+export async function listFiles(sessionId: string, folder: Folder): Promise<string[]> {
+  return listRecordingFiles({ data: { sessionId, folder } });
 }
 
-export async function removeFiles(paths: string[]): Promise<void> {
-  for (let i = 0; i < paths.length; i += 200) {
-    const { error } = await supabase.storage.from(BUCKET).remove(paths.slice(i, i + 200));
-    if (error) throw error;
-  }
+export async function removeFiles(sessionId: string, paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  await removeRecordingFiles({ data: { sessionId, paths } });
 }

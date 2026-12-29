@@ -29,10 +29,9 @@ function problemFor(status: number): AiProblem {
   return "failed";
 }
 
-/** Server-only DeepSeek key. `UDC_DEEPSEEK_API_KEY` is read as a migration fallback. */
+/** Server-only DeepSeek key. */
 function apiKey(): string | undefined {
-  const key =
-    process.env["DEEPSEEK_API_KEY"]?.trim() || process.env["UDC_DEEPSEEK_API_KEY"]?.trim();
+  const key = process.env["DEEPSEEK_API_KEY"]?.trim();
   return key || undefined;
 }
 

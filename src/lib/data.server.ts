@@ -1,0 +1,916 @@
+import { getSql, toNumber, toNumberOrNull, toText, jsonValue } from "./db.server";
+import {
+  SEVERITIES,
+  type FullIssue,
+  type Issue,
+  type IssueExport,
+  type Json,
+  type Marker,
+  type MediaFile,
+  type Question,
+  type Segment,
+  type Session,
+  type SessionBundle,
+  type SessionSummary,
+  type Sighting,
+  type TrackerSummary,
+} from "./domain";
+
+type Raw = Record<string, unknown>;
+
+const str = (value: unknown, fallback = ""): string =>
+  value === null || value === undefined ? fallback : toText(value);
+const nullableStr = (value: unknown): string | null =>
+  value === null || value === undefined ? null : toText(value);
+const json = (value: unknown): Json | null =>
+  value === null || value === undefined ? null : (jsonValue(value) as Json);
+
+function mapSession(row: Raw): Session {
+  return {
+    id: str(row["id"]),
+    user_id: str(row["user_id"]),
+    title: str(row["title"]),
+    brief: str(row["brief"]),
+    language: str(row["language"], "en"),
+    status: str(row["status"], "recording") as Session["status"],
+    surface: nullableStr(row["surface"]),
+    duration_ms: toNumber(row["duration_ms"]),
+    summary: nullableStr(row["summary"]),
+    ai_checks: toNumber(row["ai_checks"]),
+    ai_input_tokens: toNumber(row["ai_input_tokens"]),
+    ai_output_tokens: toNumber(row["ai_output_tokens"]),
+    ai_speech_ms: toNumber(row["ai_speech_ms"]),
+    ai_cost_usd: toNumber(row["ai_cost_usd"]),
+    created_at: str(row["created_at"]),
+    updated_at: str(row["updated_at"]),
+  };
+}
+
+function mapIssue(row: Raw): Issue {
+  return {
+    id: str(row["id"]),
+    session_id: str(row["session_id"]),
+    title: str(row["title"]),
+    description: str(row["description"]),
+    steps: str(row["steps"]),
+    expected: str(row["expected"]),
+    actual: str(row["actual"]),
+    notes: str(row["notes"]),
+    type: str(row["type"], "other"),
+    severity: str(row["severity"], "medium"),
+    source: str(row["source"], "user") as Issue["source"],
+    status: str(row["status"], "open") as Issue["status"],
+    merged_into: nullableStr(row["merged_into"]),
+    confidence: toNumberOrNull(row["confidence"]),
+    at_ms: toNumber(row["at_ms"]),
+    region: json(row["region"]),
+    screenshot_path: nullableStr(row["screenshot_path"]),
+    quote: str(row["quote"]),
+    created_at: str(row["created_at"]),
+    updated_at: str(row["updated_at"]),
+  };
+}
+
+function mapSighting(row: Raw): Sighting {
+  return {
+    id: str(row["id"]),
+    session_id: str(row["session_id"]),
+    issue_id: str(row["issue_id"]),
+    source: str(row["source"], "user") as Sighting["source"],
+    at_ms: toNumber(row["at_ms"]),
+    quote: str(row["quote"]),
+    note: str(row["note"]),
+    region: json(row["region"]),
+    screenshot_path: nullableStr(row["screenshot_path"]),
+    created_at: str(row["created_at"]),
+  };
+}
+
+function mapQuestion(row: Raw): Question {
+  return {
+    id: str(row["id"]),
+    session_id: str(row["session_id"]),
+    question: str(row["question"]),
+    candidate: (json(row["candidate"]) ?? {}) as Json,
+    at_ms: toNumber(row["at_ms"]),
+    region: json(row["region"]),
+    screenshot_path: nullableStr(row["screenshot_path"]),
+    status: str(row["status"], "open") as Question["status"],
+    answer: str(row["answer"]),
+    issue_id: nullableStr(row["issue_id"]),
+    created_at: str(row["created_at"]),
+  };
+}
+
+function mapMarker(row: Raw): Marker {
+  return {
+    id: str(row["id"]),
+    session_id: str(row["session_id"]),
+    at_ms: toNumber(row["at_ms"]),
+    note: str(row["note"]),
+    created_at: str(row["created_at"]),
+  };
+}
+
+function mapSegment(row: Raw): Segment {
+  return {
+    id: str(row["id"]),
+    session_id: str(row["session_id"]),
+    start_ms: toNumber(row["start_ms"]),
+    end_ms: toNumber(row["end_ms"]),
+    text: str(row["text"]),
+    created_at: str(row["created_at"]),
+  };
+}
+
+function mapMedia(row: Raw): MediaFile {
+  return {
+    id: str(row["id"]),
+    session_id: str(row["session_id"]),
+    track: str(row["track"]),
+    kind: str(row["kind"], "video") as MediaFile["kind"],
+    label: str(row["label"]),
+    path: str(row["path"]),
+    mime_type: str(row["mime_type"]),
+    size_bytes: toNumber(row["size_bytes"]),
+    duration_ms: toNumber(row["duration_ms"]),
+    created_at: str(row["created_at"]),
+  };
+}
+
+function mapExport(row: Raw): IssueExport {
+  return {
+    id: str(row["id"]),
+    issue_id: str(row["issue_id"]),
+    target: str(row["target"], "github") as IssueExport["target"],
+    destination: str(row["destination"]),
+    destination_label: str(row["destination_label"]),
+    status: str(row["status"], "sending") as IssueExport["status"],
+    external_ref: nullableStr(row["external_ref"]),
+    url: nullableStr(row["url"]),
+    error: nullableStr(row["error"]),
+    attempted_at: str(row["attempted_at"]),
+    created_at: str(row["created_at"]),
+  };
+}
+
+/* ---------- sessions ---------- */
+
+export async function sessionBelongsTo(userId: string, sessionId: string): Promise<boolean> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT 1 FROM sessions WHERE id = ${sessionId}::uuid AND user_id = ${userId} LIMIT 1
+  `;
+  return rows.length > 0;
+}
+
+export async function assertSessionOwned(userId: string, sessionId: string): Promise<void> {
+  if (!(await sessionBelongsTo(userId, sessionId))) {
+    throw Object.assign(new Error("Session not found"), { statusCode: 404 });
+  }
+}
+
+export async function listSessions(
+  userId: string,
+  page: number,
+  perPage: number,
+): Promise<{ sessions: SessionSummary[]; total: number }> {
+  const sql = await getSql();
+  const offset = Math.max(0, (page - 1) * perPage);
+  const [rows, counted] = await Promise.all([
+    sql<Raw[]>`
+      SELECT s.id, s.title, s.status, s.duration_ms, s.created_at,
+        (SELECT count(*)::int FROM issues i WHERE i.session_id = s.id AND i.status = 'open') AS open_issues
+      FROM sessions s
+      WHERE s.user_id = ${userId}
+      ORDER BY s.created_at DESC, s.id
+      LIMIT ${perPage} OFFSET ${offset}
+    `,
+    sql<{ total: number }[]>`SELECT count(*)::int AS total FROM sessions WHERE user_id = ${userId}`,
+  ]);
+  return {
+    sessions: rows.map((row) => ({
+      id: str(row["id"]),
+      title: str(row["title"]),
+      status: str(row["status"], "recording") as SessionSummary["status"],
+      duration_ms: toNumber(row["duration_ms"]),
+      created_at: str(row["created_at"]),
+      open_issues: toNumber(row["open_issues"]),
+    })),
+    total: toNumber(counted[0]?.total),
+  };
+}
+
+export async function getSession(userId: string, sessionId: string): Promise<Session | null> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT * FROM sessions WHERE id = ${sessionId}::uuid AND user_id = ${userId} LIMIT 1
+  `;
+  return rows[0] ? mapSession(rows[0]) : null;
+}
+
+export async function getSessionBundle(
+  userId: string,
+  sessionId: string,
+): Promise<SessionBundle | null> {
+  const sql = await getSql();
+  const session = await getSession(userId, sessionId);
+  if (!session) return null;
+  const [issues, sightings, questions, markers, transcript, media, exports] = await Promise.all([
+    sql<Raw[]>`
+      SELECT * FROM issues WHERE session_id = ${sessionId}::uuid ORDER BY at_ms, id
+    `,
+    sql<Raw[]>`
+      SELECT * FROM issue_sightings WHERE session_id = ${sessionId}::uuid ORDER BY at_ms, id
+    `,
+    sql<Raw[]>`
+      SELECT * FROM questions WHERE session_id = ${sessionId}::uuid ORDER BY at_ms, id
+    `,
+    sql<Raw[]>`
+      SELECT * FROM markers WHERE session_id = ${sessionId}::uuid ORDER BY at_ms, id
+    `,
+    sql<Raw[]>`
+      SELECT * FROM transcript_segments WHERE session_id = ${sessionId}::uuid ORDER BY start_ms, id
+    `,
+    sql<Raw[]>`
+      SELECT * FROM media_files WHERE session_id = ${sessionId}::uuid ORDER BY created_at, id
+    `,
+    sql<Raw[]>`
+      SELECT e.* FROM issue_exports e
+      JOIN issues i ON i.id = e.issue_id
+      JOIN sessions s ON s.id = i.session_id
+      WHERE i.session_id = ${sessionId}::uuid AND s.user_id = ${userId}
+      LIMIT 1000
+    `,
+  ]);
+  const mappedSightings = sightings.map(mapSighting);
+  return {
+    session,
+    issues: issues.map((row) => {
+      const issue = mapIssue(row);
+      return { ...issue, sightings: mappedSightings.filter((s) => s.issue_id === issue.id) };
+    }),
+    questions: questions.map(mapQuestion),
+    markers: markers.map(mapMarker),
+    transcript: transcript.map(mapSegment),
+    media: media.map(mapMedia),
+    exports: exports.map(mapExport),
+  };
+}
+
+export async function createSessionRecord(
+  userId: string,
+  input: { title: string; brief: string; language: string; surface: string | null },
+): Promise<string> {
+  const sql = await getSql();
+  const rows = await sql<{ id: string }[]>`
+    INSERT INTO sessions (user_id, title, brief, language, surface)
+    VALUES (${userId}, ${input.title}, ${input.brief}, ${input.language}, ${input.surface})
+    RETURNING id
+  `;
+  const id = rows[0]?.id;
+  if (!id) throw new Error("Could not create the session");
+  return id;
+}
+
+export async function setSessionStatus(
+  userId: string,
+  sessionId: string,
+  status: Session["status"],
+  durationMs?: number,
+): Promise<void> {
+  const sql = await getSql();
+  await sql`
+    UPDATE sessions
+    SET status = ${status},
+        duration_ms = COALESCE(${durationMs ?? null}::integer, duration_ms)
+    WHERE id = ${sessionId}::uuid AND user_id = ${userId}
+  `;
+}
+
+export async function markSessionReady(
+  userId: string,
+  sessionId: string,
+  durationMs: number,
+): Promise<void> {
+  const sql = await getSql();
+  await sql`
+    UPDATE sessions SET status = 'ready', duration_ms = ${durationMs}
+    WHERE id = ${sessionId}::uuid AND user_id = ${userId}
+  `;
+}
+
+export async function deleteSessionRecord(userId: string, sessionId: string): Promise<void> {
+  const sql = await getSql();
+  await sql`DELETE FROM sessions WHERE id = ${sessionId}::uuid AND user_id = ${userId}`;
+}
+
+export async function addMarkerRecord(
+  userId: string,
+  sessionId: string,
+  atMs: number,
+): Promise<string> {
+  const sql = await getSql();
+  const rows = await sql<{ id: string }[]>`
+    INSERT INTO markers (session_id, at_ms)
+    SELECT s.id, ${atMs} FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+    RETURNING id
+  `;
+  const id = rows[0]?.id;
+  if (!id) throw new Error("Session not found");
+  return id;
+}
+
+export async function getLiveState(
+  userId: string,
+  sessionId: string,
+): Promise<{ issues: Issue[]; questions: Question[] }> {
+  await assertSessionOwned(userId, sessionId);
+  const sql = await getSql();
+  const [issues, questions] = await Promise.all([
+    sql<Raw[]>`
+      SELECT * FROM issues
+      WHERE session_id = ${sessionId}::uuid AND status = 'open'
+      ORDER BY created_at DESC LIMIT 100
+    `,
+    sql<Raw[]>`
+      SELECT * FROM questions
+      WHERE session_id = ${sessionId}::uuid AND status = 'open'
+      ORDER BY created_at LIMIT 50
+    `,
+  ]);
+  return { issues: issues.map(mapIssue), questions: questions.map(mapQuestion) };
+}
+
+export async function getSessionMedia(
+  userId: string,
+  sessionId: string,
+): Promise<{ track: string; duration_ms: number }[]> {
+  await assertSessionOwned(userId, sessionId);
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT track, duration_ms FROM media_files WHERE session_id = ${sessionId}::uuid
+  `;
+  return rows.map((row) => ({
+    track: str(row["track"]),
+    duration_ms: toNumber(row["duration_ms"]),
+  }));
+}
+
+export interface MediaInput {
+  track: string;
+  kind: MediaFile["kind"];
+  label: string;
+  path: string;
+  mimeType: string;
+  sizeBytes: number;
+  durationMs: number;
+}
+
+export async function upsertMediaRecord(
+  userId: string,
+  sessionId: string,
+  input: MediaInput,
+): Promise<void> {
+  const sql = await getSql();
+  const rows = await sql<{ id: string }[]>`
+    INSERT INTO media_files (session_id, track, kind, label, path, mime_type, size_bytes, duration_ms)
+    SELECT s.id, ${input.track}, ${input.kind}, ${input.label}, ${input.path},
+           ${input.mimeType}, ${input.sizeBytes}, ${input.durationMs}
+    FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+    ON CONFLICT (session_id, track) DO UPDATE SET
+      kind = EXCLUDED.kind,
+      label = EXCLUDED.label,
+      path = EXCLUDED.path,
+      mime_type = EXCLUDED.mime_type,
+      size_bytes = EXCLUDED.size_bytes,
+      duration_ms = EXCLUDED.duration_ms
+    RETURNING id
+  `;
+  if (!rows[0]) throw new Error("Session not found");
+}
+
+/* ---------- issues & sightings ---------- */
+
+export interface IssueInput {
+  sessionId: string;
+  title: string;
+  description?: string;
+  steps?: string;
+  expected?: string;
+  actual?: string;
+  notes?: string;
+  type?: string;
+  severity?: string;
+  source?: Issue["source"];
+  status?: Issue["status"];
+  confidence?: number | null;
+  atMs?: number;
+  quote?: string;
+  region?: Json | null;
+  screenshotPath?: string | null;
+}
+
+export async function createIssueRecord(userId: string, input: IssueInput): Promise<Issue> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    INSERT INTO issues (
+      session_id, title, description, steps, expected, actual, notes, type, severity,
+      source, status, confidence, at_ms, quote, region, screenshot_path
+    )
+    SELECT s.id, ${input.title}, ${input.description ?? ""}, ${input.steps ?? ""},
+      ${input.expected ?? ""}, ${input.actual ?? ""}, ${input.notes ?? ""},
+      ${input.type ?? "other"}, ${input.severity ?? "medium"}, ${input.source ?? "user"},
+      ${input.status ?? "open"}, ${input.confidence ?? null}, ${input.atMs ?? 0},
+      ${input.quote ?? ""}, ${input.region != null ? sql.json(input.region) : null},
+      ${input.screenshotPath ?? null}
+    FROM sessions s WHERE s.id = ${input.sessionId}::uuid AND s.user_id = ${userId}
+    RETURNING *
+  `;
+  if (!rows[0]) throw new Error("Session not found");
+  return mapIssue(rows[0]);
+}
+
+export interface IssueFieldsInput {
+  title?: string | undefined;
+  description?: string | undefined;
+  steps?: string | undefined;
+  expected?: string | undefined;
+  actual?: string | undefined;
+  notes?: string | undefined;
+  type?: string | undefined;
+  severity?: string | undefined;
+  status?: Issue["status"] | undefined;
+}
+
+export async function updateIssueRecord(
+  userId: string,
+  issueId: string,
+  fields: IssueFieldsInput,
+): Promise<void> {
+  const sql = await getSql();
+  const rows = await sql<{ id: string }[]>`
+    UPDATE issues i SET
+      title = COALESCE(${fields.title ?? null}, i.title),
+      description = COALESCE(${fields.description ?? null}, i.description),
+      steps = COALESCE(${fields.steps ?? null}, i.steps),
+      expected = COALESCE(${fields.expected ?? null}, i.expected),
+      actual = COALESCE(${fields.actual ?? null}, i.actual),
+      notes = COALESCE(${fields.notes ?? null}, i.notes),
+      type = COALESCE(${fields.type ?? null}, i.type),
+      severity = COALESCE(${fields.severity ?? null}, i.severity),
+      status = COALESCE(${fields.status ?? null}, i.status)
+    WHERE i.id = ${issueId}::uuid
+      AND EXISTS (
+        SELECT 1 FROM sessions s WHERE s.id = i.session_id AND s.user_id = ${userId}
+      )
+    RETURNING i.id
+  `;
+  if (!rows[0]) throw new Error("Issue not found");
+}
+
+export async function setIssuesStatus(
+  userId: string,
+  issueIds: string[],
+  status: Issue["status"],
+): Promise<void> {
+  const unique = [...new Set(issueIds)];
+  if (unique.length === 0) return;
+  const sql = await getSql();
+  await sql.begin(async (tx) => {
+    const owned = await tx<{ id: string }[]>`
+      SELECT i.id FROM issues i JOIN sessions s ON s.id = i.session_id
+      WHERE i.id IN ${tx(unique)} AND s.user_id = ${userId}
+    `;
+    if (owned.length !== unique.length) throw new Error("Issue not found");
+    await tx`
+      UPDATE issues SET status = ${status} WHERE id IN ${tx(unique)}
+    `;
+  });
+}
+
+export function highestSeverity(severities: string[]): string {
+  return SEVERITIES.find((severity) => severities.includes(severity)) ?? "medium";
+}
+
+export async function addSightingRecords(
+  userId: string,
+  sightings: {
+    sessionId: string;
+    issueId: string;
+    source: Sighting["source"];
+    atMs: number;
+    quote?: string;
+    note?: string;
+    region?: Json | null;
+    screenshotPath?: string | null;
+  }[],
+): Promise<void> {
+  if (sightings.length === 0) return;
+  const sql = await getSql();
+  await sql.begin(async (tx) => {
+    for (const sighting of sightings) {
+      const rows = await tx<{ id: string }[]>`
+        INSERT INTO issue_sightings (
+          session_id, issue_id, source, at_ms, quote, note, region, screenshot_path
+        )
+        SELECT i.session_id, i.id, ${sighting.source}, ${sighting.atMs}, ${sighting.quote ?? ""},
+          ${sighting.note ?? ""}, ${sighting.region != null ? tx.json(sighting.region) : null},
+          ${sighting.screenshotPath ?? null}
+        FROM issues i
+        JOIN sessions s ON s.id = i.session_id
+        WHERE i.id = ${sighting.issueId}::uuid
+          AND i.session_id = ${sighting.sessionId}::uuid
+          AND s.user_id = ${userId}
+        RETURNING id
+      `;
+      if (!rows[0]) throw new Error("Issue not found");
+    }
+  });
+}
+
+export async function mergeIssueRecords(
+  userId: string,
+  keepId: string,
+  dropIds: string[],
+): Promise<void> {
+  const ids = [...new Set(dropIds)].filter((id) => id !== keepId);
+  if (ids.length === 0) return;
+  const sql = await getSql();
+  await sql.begin(async (tx) => {
+    const owned = await tx<Raw[]>`
+      SELECT i.* FROM issues i JOIN sessions s ON s.id = i.session_id
+      WHERE i.id IN ${tx([keepId, ...ids])} AND s.user_id = ${userId}
+    `;
+    const keepRow = owned.find((row) => str(row["id"]) === keepId);
+    if (!keepRow || owned.length !== ids.length + 1) throw new Error("Issue not found");
+    const keep = mapIssue(keepRow);
+    const dropped = owned.filter((row) => str(row["id"]) !== keepId).map(mapIssue);
+    if (dropped.some((issue) => issue.session_id !== keep.session_id)) {
+      throw new Error("Issues belong to different sessions");
+    }
+    for (const issue of dropped) {
+      await tx`
+        INSERT INTO issue_sightings (session_id, issue_id, source, at_ms, quote, note, region, screenshot_path)
+        VALUES (${issue.session_id}::uuid, ${keep.id}::uuid, ${issue.source}, ${issue.at_ms},
+          ${issue.quote}, ${[issue.title, issue.description].filter(Boolean).join("\n")},
+          ${issue.region != null ? tx.json(issue.region) : null}, ${issue.screenshot_path})
+      `;
+    }
+    await tx`
+      UPDATE issue_sightings SET issue_id = ${keep.id}::uuid WHERE issue_id IN ${tx(ids)}
+    `;
+    const notes = [keep, ...dropped]
+      .map((issue) => issue.notes)
+      .filter(Boolean)
+      .join("\n\n");
+    const severity = highestSeverity([keep, ...dropped].map((issue) => issue.severity));
+    await tx`
+      UPDATE issues SET severity = ${severity}, notes = ${notes}
+      WHERE id = ${keep.id}::uuid
+    `;
+    await tx`
+      UPDATE issues SET status = 'merged', merged_into = ${keep.id}::uuid
+      WHERE id IN ${tx(ids)}
+    `;
+  });
+}
+
+export async function separateSightingRecord(userId: string, sightingId: string): Promise<string> {
+  const sql = await getSql();
+  return sql.begin(async (tx) => {
+    const rows = await tx<Raw[]>`
+      SELECT si.*, i.type AS issue_type, i.severity AS issue_severity, i.title AS issue_title
+      FROM issue_sightings si
+      JOIN issues i ON i.id = si.issue_id
+      JOIN sessions s ON s.id = i.session_id
+      WHERE si.id = ${sightingId}::uuid AND s.user_id = ${userId}
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (!row) throw new Error("Sighting not found");
+    const sighting = mapSighting(row);
+    const [firstLine = "", ...rest] = (sighting.note || sighting.quote).split("\n");
+    const created = await tx<{ id: string }[]>`
+      INSERT INTO issues (
+        session_id, title, description, type, severity, source, at_ms, quote, region, screenshot_path
+      ) VALUES (
+        ${sighting.session_id}::uuid, ${firstLine.slice(0, 200) || str(row["issue_title"])},
+        ${rest.join("\n").trim()}, ${str(row["issue_type"], "other")},
+        ${str(row["issue_severity"], "medium")}, ${sighting.source}, ${sighting.at_ms},
+        ${sighting.quote}, ${sighting.region != null ? tx.json(sighting.region) : null},
+        ${sighting.screenshot_path}
+      ) RETURNING id
+    `;
+    const createdId = created[0]?.id;
+    if (!createdId) throw new Error("Could not create the issue");
+    const removed = await tx<{ id: string }[]>`
+      DELETE FROM issue_sightings WHERE id = ${sightingId}::uuid RETURNING id
+    `;
+    if (!removed[0]) throw new Error("Could not remove the sighting");
+    return createdId;
+  });
+}
+
+/* ---------- AI usage / transcript / questions ---------- */
+
+export async function addUsageRecord(
+  userId: string,
+  sessionId: string,
+  usage: { checks?: number; input?: number; output?: number; speechMs?: number; cost: number },
+): Promise<void> {
+  try {
+    const sql = await getSql();
+    await sql`
+      UPDATE sessions SET
+        ai_checks = ai_checks + ${usage.checks ?? 0}::integer,
+        ai_input_tokens = ai_input_tokens + ${usage.input ?? 0}::bigint,
+        ai_output_tokens = ai_output_tokens + ${usage.output ?? 0}::bigint,
+        ai_speech_ms = ai_speech_ms + ${Math.round(usage.speechMs ?? 0)}::bigint,
+        ai_cost_usd = ai_cost_usd + ${usage.cost}::numeric
+      WHERE id = ${sessionId}::uuid AND user_id = ${userId}
+    `;
+  } catch (error) {
+    console.error(
+      "Could not record AI usage",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+export async function insertTranscriptSegment(
+  userId: string,
+  sessionId: string,
+  input: { startMs: number; endMs: number; text: string },
+): Promise<void> {
+  const sql = await getSql();
+  const rows = await sql<{ id: string }[]>`
+    INSERT INTO transcript_segments (session_id, start_ms, end_ms, text)
+    SELECT s.id, ${input.startMs}, ${input.endMs}, ${input.text}
+    FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+    RETURNING id
+  `;
+  if (!rows[0]) throw new Error("Session not found");
+}
+
+export async function getQuestionForUser(
+  userId: string,
+  questionId: string,
+): Promise<{ question: string; session_id: string } | null> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT q.question, q.session_id FROM questions q
+    JOIN sessions s ON s.id = q.session_id
+    WHERE q.id = ${questionId}::uuid AND s.user_id = ${userId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  return row ? { question: str(row["question"]), session_id: str(row["session_id"]) } : null;
+}
+
+/** Claims an open/skipped question for a verdict; returns the full question row or null. */
+export async function claimQuestion(
+  userId: string,
+  questionId: string,
+  verdict: "yes" | "no" | "skipped",
+  answer = "",
+): Promise<Question | null> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    UPDATE questions q
+    SET status = ${verdict}, answer = ${answer}
+    WHERE q.id = ${questionId}::uuid
+      AND q.status IN ('open', 'skipped')
+      AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id AND s.user_id = ${userId})
+    RETURNING q.*
+  `;
+  return rows[0] ? mapQuestion(rows[0]) : null;
+}
+
+export async function linkQuestionToIssue(
+  userId: string,
+  questionId: string,
+  issueId: string,
+): Promise<void> {
+  const sql = await getSql();
+  const rows = await sql<{ id: string }[]>`
+    UPDATE questions q SET issue_id = ${issueId}::uuid
+    WHERE q.id = ${questionId}::uuid
+      AND EXISTS (
+        SELECT 1 FROM sessions s WHERE s.id = q.session_id AND s.user_id = ${userId}
+      )
+      AND EXISTS (
+        SELECT 1 FROM issues i JOIN sessions si ON si.id = i.session_id
+        WHERE i.id = ${issueId}::uuid
+          AND i.session_id = q.session_id
+          AND si.user_id = ${userId}
+      )
+    RETURNING q.id
+  `;
+  if (!rows[0]) throw Object.assign(new Error("Issue not found"), { statusCode: 404 });
+}
+
+export async function reopenQuestion(userId: string, questionId: string): Promise<void> {
+  const sql = await getSql();
+  await sql`
+    UPDATE questions q SET status = 'open'
+    WHERE q.id = ${questionId}::uuid
+      AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id AND s.user_id = ${userId})
+  `;
+}
+
+/* ---------- tracker connections ---------- */
+
+export async function getTrackerConnections(userId: string): Promise<TrackerSummary[]> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT target, account, default_destination, default_destination_label
+    FROM tracker_connections WHERE user_id = ${userId} ORDER BY target
+  `;
+  return rows.map((row) => ({
+    target: str(row["target"], "github") as TrackerSummary["target"],
+    account: str(row["account"]),
+    default_destination: nullableStr(row["default_destination"]),
+    default_destination_label: nullableStr(row["default_destination_label"]),
+  }));
+}
+
+export async function upsertTrackerConnection(
+  userId: string,
+  target: "github" | "linear",
+  account: string,
+  encryptedKey: string,
+): Promise<void> {
+  const sql = await getSql();
+  await sql`
+    INSERT INTO tracker_connections (user_id, target, account, encrypted_key)
+    VALUES (${userId}, ${target}, ${account}, ${encryptedKey})
+    ON CONFLICT (user_id, target) DO UPDATE SET
+      account = EXCLUDED.account,
+      encrypted_key = EXCLUDED.encrypted_key
+  `;
+}
+
+export async function getTrackerKey(
+  userId: string,
+  target: "github" | "linear",
+): Promise<string | null> {
+  const sql = await getSql();
+  const rows = await sql<{ encrypted_key: string }[]>`
+    SELECT encrypted_key FROM tracker_connections
+    WHERE user_id = ${userId} AND target = ${target} LIMIT 1
+  `;
+  return rows[0]?.encrypted_key ?? null;
+}
+
+export async function setTrackerDefault(
+  userId: string,
+  target: "github" | "linear",
+  destinationId: string,
+  destinationLabel: string,
+): Promise<void> {
+  const sql = await getSql();
+  const rows = await sql<{ target: string }[]>`
+    UPDATE tracker_connections
+    SET default_destination = ${destinationId}, default_destination_label = ${destinationLabel}
+    WHERE user_id = ${userId} AND target = ${target}
+    RETURNING target
+  `;
+  if (!rows[0]) throw new Error("Tracker is not connected");
+}
+
+export async function removeTrackerConnection(
+  userId: string,
+  target: "github" | "linear",
+): Promise<void> {
+  const sql = await getSql();
+  await sql`DELETE FROM tracker_connections WHERE user_id = ${userId} AND target = ${target}`;
+}
+
+/* ---------- tracker sending ---------- */
+
+export async function getIssueForSend(
+  userId: string,
+  issueId: string,
+): Promise<{ issue: FullIssue; sessionTitle: string } | null> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT i.*, s.title AS session_title
+    FROM issues i JOIN sessions s ON s.id = i.session_id
+    WHERE i.id = ${issueId}::uuid AND s.user_id = ${userId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (!row) return null;
+  const sightings = await sql<Raw[]>`
+    SELECT * FROM issue_sightings WHERE issue_id = ${issueId}::uuid ORDER BY at_ms, id
+  `;
+  const issue: FullIssue = {
+    ...mapIssue(row),
+    sightings: sightings.map(mapSighting),
+  };
+  return { issue, sessionTitle: str(row["session_title"]) };
+}
+
+export async function getIssueExport(
+  userId: string,
+  issueId: string,
+  target: "github" | "linear",
+): Promise<IssueExport | null> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT e.* FROM issue_exports e
+    JOIN issues i ON i.id = e.issue_id
+    JOIN sessions s ON s.id = i.session_id
+    WHERE e.issue_id = ${issueId}::uuid AND e.target = ${target} AND s.user_id = ${userId}
+    LIMIT 1
+  `;
+  return rows[0] ? mapExport(rows[0]) : null;
+}
+
+export async function claimIssueExport(
+  userId: string,
+  issueId: string,
+  target: "github" | "linear",
+  destination: string,
+  destinationLabel: string,
+): Promise<{ row: IssueExport | null; existing: IssueExport | null }> {
+  const sql = await getSql();
+  const attemptedAt = new Date().toISOString();
+  const inserted = await sql<Raw[]>`
+    INSERT INTO issue_exports (issue_id, target, destination, destination_label, status, error, attempted_at)
+    SELECT i.id, ${target}, ${destination}, ${destinationLabel}, 'sending', NULL, ${attemptedAt}
+    FROM issues i JOIN sessions s ON s.id = i.session_id
+    WHERE i.id = ${issueId}::uuid AND s.user_id = ${userId}
+    ON CONFLICT (issue_id, target) DO NOTHING
+    RETURNING *
+  `;
+  if (inserted[0]) return { row: mapExport(inserted[0]), existing: null };
+  const existing = await getIssueExport(userId, issueId, target);
+  return { row: null, existing };
+}
+
+export async function retryIssueExport(
+  userId: string,
+  existing: IssueExport,
+): Promise<IssueExport | null> {
+  const sql = await getSql();
+  const attemptedAt = new Date().toISOString();
+  const rows = await sql<Raw[]>`
+    UPDATE issue_exports e
+    SET status = 'sending', error = NULL, attempted_at = ${attemptedAt}
+    WHERE e.id = ${existing.id}::uuid
+      AND e.attempted_at = ${existing.attempted_at}
+      AND EXISTS (
+        SELECT 1 FROM issues i JOIN sessions s ON s.id = i.session_id
+        WHERE i.id = e.issue_id AND s.user_id = ${userId}
+      )
+    RETURNING e.*
+  `;
+  return rows[0] ? mapExport(rows[0]) : null;
+}
+
+export async function markIssueExportSent(
+  userId: string,
+  exportId: string,
+  sent: { ref: string; url: string },
+  destination?: { id: string; label: string },
+): Promise<void> {
+  const sql = await getSql();
+  try {
+    await sql`
+      UPDATE issue_exports e SET
+        status = 'sent',
+        external_ref = ${sent.ref},
+        url = ${sent.url},
+        destination = COALESCE(${destination?.id ?? null}, e.destination),
+        destination_label = COALESCE(${destination?.label ?? null}, e.destination_label)
+      WHERE e.id = ${exportId}::uuid
+        AND EXISTS (
+          SELECT 1 FROM issues i JOIN sessions s ON s.id = i.session_id
+          WHERE i.id = e.issue_id AND s.user_id = ${userId}
+        )
+    `;
+  } catch (error) {
+    console.error(
+      "Could not record the sent issue",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+export async function markIssueExportFailed(
+  userId: string,
+  exportId: string,
+  message: string,
+): Promise<void> {
+  const sql = await getSql();
+  await sql`
+    UPDATE issue_exports e SET status = 'failed', error = ${message}
+    WHERE e.id = ${exportId}::uuid
+      AND EXISTS (
+        SELECT 1 FROM issues i JOIN sessions s ON s.id = i.session_id
+        WHERE i.id = e.issue_id AND s.user_id = ${userId}
+      )
+  `;
+}
