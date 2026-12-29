@@ -305,4 +305,17 @@ ALTER TABLE sessions ADD COLUMN logs_ai_enabled boolean NOT NULL DEFAULT false;
 ALTER TABLE session_clock ADD COLUMN revision integer NOT NULL DEFAULT 0;
 `,
   },
+  {
+    id: "0008_voice_answer_revisions",
+    sql: `
+ALTER TABLE questions
+  ADD COLUMN IF NOT EXISTS answered_by text NOT NULL DEFAULT 'user'
+    CHECK (answered_by IN ('user','voice','ai')),
+  ADD COLUMN IF NOT EXISTS issue_created boolean NOT NULL DEFAULT false;
+
+ALTER TABLE issue_sightings
+  ADD COLUMN IF NOT EXISTS question_id uuid REFERENCES questions(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS issue_sightings_question_idx ON issue_sightings (question_id);
+`,
+  },
 ];

@@ -26,9 +26,9 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 
 - Schema lives in `src/lib/migrations.server.ts` (17 app tables plus `schema_migrations`: the
   initial 9, four OAuth tables in `0002_mcp_oauth`, and four log tables in
-  `0004_session_logs`/`0005_log_issue_links`; no `app_owners`, no RLS, no `auth`/`storage`
-  schemas, no `add_session_usage` RPC). `user_id` is `text`; the old `drizzle/` directory and
-  Drizzle dependencies were removed.
+  `0004_session_logs`/`0005_log_issue_links`; the voice-answer migration only adds columns/index;
+  no `app_owners`, no RLS, no `auth`/`storage` schemas, no `add_session_usage` RPC). `user_id` is
+  `text`; the old `drizzle/` directory and Drizzle dependencies were removed.
 - `0002_linear_settings` adds `tracker_connections.linear_settings` (JSONB, default `{}`): the
   per-user Linear AI-suggestion toggle and per-team Linear field defaults
   (project/labels/assignee/state/priority policy), normalized when read and preserved when a key is
@@ -47,10 +47,15 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   `sessions` and `issues`); `0006_session_logs_ai_opt_in` adds
   `sessions.logs_ai_enabled boolean NOT NULL DEFAULT false` (per-session AI log opt-in, off by
   default); `0007_session_clock_revision` adds `session_clock.revision integer NOT NULL DEFAULT 0`
-  for monotonic clock writes. Dev-DB note: the log migrations were renumbered from `0002`–`0005`
-  to `0004`–`0007` when the MCP/Linear migrations were merged; unreleased pre-merge dev databases
-  from this feature branch that recorded the old log IDs in `schema_migrations` must be
-  reset/recreated. Fresh databases and databases upgraded from `origin/main` apply the new IDs
+  for monotonic clock writes.
+- `0008_voice_answer_revisions` (renumbered after the log migrations; columns/index use
+  `IF NOT EXISTS` so databases that applied origin/main's earlier `0004_voice_answer_revisions`
+  upgrade cleanly) adds `questions.answered_by`, `questions.issue_created` and
+  `issue_sightings.question_id` for reversible voice answers.
+- Dev-DB note: the log migrations were renumbered from `0002`–`0005` to `0004`–`0007` when the
+  MCP/Linear migrations were merged, and the voice migration moved to `0008`. Unreleased pre-merge
+  dev databases from this feature branch that recorded the old log IDs in `schema_migrations` must
+  be reset/recreated. Fresh databases and databases upgraded from `origin/main` apply the new IDs
   normally (no old-ID cleanup migration is added).
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first
