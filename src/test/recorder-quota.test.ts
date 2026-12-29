@@ -1,0 +1,203 @@
+// @vitest-environment node
+import "fake-indexeddb/auto";
+import { IDBFactory } from "fake-indexeddb";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const ai = vi.hoisted(() => ({
+  checkMoment: vi.fn(),
+  transcribeSpeech: vi.fn(),
+  answerQuestion: vi.fn(),
+  speakQuestion: vi.fn(),
+  summarise: vi.fn(),
+}));
+const server = vi.hoisted(() => ({
+  createSession: vi.fn(),
+  addMarker: vi.fn(),
+  getLiveState: vi.fn(),
+  setSessionStatus: vi.fn(async () => undefined),
+}));
+const finalise = vi.hoisted(() => ({ finaliseRecording: vi.fn() }));
+const pieceControl = vi.hoisted(() => ({
+  calls: 0,
+  failFrom: Number.POSITIVE_INFINITY,
+  stored: 0,
+}));
+
+vi.mock("@/lib/ai.functions", () => ai);
+vi.mock("@/lib/session.functions", () => server);
+vi.mock("@/lib/recorder/finalise", () => finalise);
+vi.mock("@/lib/recorder/local-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/recorder/local-store")>();
+  return {
+    ...actual,
+    savePiece: vi.fn(async (piece: Parameters<typeof actual.savePiece>[0]) => {
+      pieceControl.calls++;
+      if (pieceControl.calls >= pieceControl.failFrom) {
+        throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+      }
+      pieceControl.stored++;
+      return actual.savePiece(piece);
+    }),
+  };
+});
+
+import {
+  RecorderController,
+  isQuotaExceededError,
+  type RecorderState,
+} from "@/lib/recorder/controller";
+import {
+  closeLocalStore,
+  getRecording,
+  readPieces,
+  saveRecording,
+} from "@/lib/recorder/local-store";
+import { clearRecording } from "@/lib/recorder/local-store";
+
+const SESSION = "11111111-2222-4333-8444-555555555555";
+
+class FakeMediaRecorder {
+  static isTypeSupported = () => true;
+  state: "inactive" | "recording" | "paused" = "inactive";
+  private handlers = new Map<string, ((event: { data: Blob | undefined }) => void)[]>();
+  constructor(
+    public stream: unknown,
+    public options: unknown,
+  ) {}
+  addEventListener(type: string, listener: (event: { data: Blob | undefined }) => void) {
+    const list = this.handlers.get(type) ?? [];
+    list.push(listener);
+    this.handlers.set(type, list);
+  }
+  emit(type: string, data?: Blob) {
+    for (const listener of this.handlers.get(type) ?? []) listener({ data });
+  }
+  start() {
+    this.state = "recording";
+  }
+  pause() {
+    this.state = "paused";
+  }
+  resume() {
+    this.state = "recording";
+  }
+  stop() {
+    if (this.state === "inactive") return;
+    this.state = "inactive";
+    this.emit("stop");
+  }
+}
+
+interface Internals {
+  state: RecorderState;
+  recorders: FakeMediaRecorder[];
+  clock: { start(now: number): void };
+  record(
+    sessionId: string,
+    info: { id: string; kind: "video"; label: string },
+    stream: unknown,
+  ): FakeMediaRecorder;
+}
+
+beforeEach(async () => {
+  await closeLocalStore();
+  vi.stubGlobal("indexedDB", new IDBFactory());
+  vi.stubGlobal("navigator", {});
+  vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => ({ ok: true, status: 200 })),
+  );
+  pieceControl.calls = 0;
+  pieceControl.failFrom = Number.POSITIVE_INFINITY;
+  pieceControl.stored = 0;
+  server.setSessionStatus.mockClear();
+  finalise.finaliseRecording.mockClear();
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+});
+
+afterEach(async () => {
+  await clearRecording(SESSION).catch(() => undefined);
+  await closeLocalStore();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("quota-aware recording stop", () => {
+  it("recognises quota errors", () => {
+    expect(isQuotaExceededError(new DOMException("full", "QuotaExceededError"))).toBe(true);
+    expect(
+      isQuotaExceededError(Object.assign(new Error("x"), { name: "QuotaExceededError" })),
+    ).toBe(true);
+    expect(isQuotaExceededError(new Error("other"))).toBe(false);
+  });
+
+  it("stops recording, keeps written pieces and blocks on a quota error", async () => {
+    await saveRecording({
+      sessionId: SESSION,
+      title: "Quota test",
+      startedAt: 1,
+      tracks: [{ id: "video", kind: "video", label: "Screen recording" }],
+      details: {
+        title: "Quota test",
+        brief: "",
+        language: "en",
+        surface: null,
+        spokenQuestions: false,
+      },
+      state: "recording",
+      durationMs: 0,
+      updatedAt: 1,
+      activeTabId: "tab-test",
+      heartbeatAt: Date.now(),
+      lastSeq: {},
+      lastError: null,
+      progress: null,
+      backupFailures: 0,
+    });
+    const problems: string[] = [];
+    const controller = new RecorderController((message) => problems.push(message));
+    const internals = controller as unknown as Internals;
+    internals.clock.start(performance.now());
+    internals.state = { ...controller.getState(), phase: "recording", sessionId: SESSION };
+    const recorder = internals.record(
+      SESSION,
+      { id: "video", kind: "video", label: "Screen recording" },
+      {},
+    );
+    internals.recorders = [recorder];
+
+    // First piece is written, second one hits the storage quota.
+    pieceControl.failFrom = 2;
+    recorder.start();
+    recorder.emit("dataavailable", new Blob(["first piece"]));
+    recorder.emit("dataavailable", new Blob(["second piece"]));
+    // A second stop attempt must not overwrite the blocked state.
+    await controller.stop();
+
+    await vi.waitFor(() => expect(controller.getState().phase).toBe("storage-full"));
+    await vi.waitFor(() => expect(problems).toHaveLength(1));
+
+    expect(controller.getState().storageError).toContain("out of storage space");
+    expect(controller.isActive()).toBe(false);
+    expect(recorder.state).toBe("inactive");
+    expect(pieceControl.stored).toBe(1);
+    expect(pieceControl.calls).toBe(2);
+    expect(finalise.finaliseRecording).not.toHaveBeenCalled();
+    expect(server.setSessionStatus).toHaveBeenCalledWith({
+      data: { sessionId: SESSION, status: "processing", durationMs: expect.any(Number) },
+    });
+
+    const pieces = await readPieces(SESSION, "video");
+    expect(pieces).toHaveLength(1);
+    expect(await pieces[0]?.text()).toBe("first piece");
+    const stored = await getRecording(SESSION);
+    expect(stored?.state).toBe("quota-error");
+    expect(stored?.lastError).toContain("out of storage space");
+
+    // Calling stop again after it stopped is harmless and does not clear pieces.
+    await controller.stop();
+    expect(controller.getState().phase).toBe("storage-full");
+    expect(await readPieces(SESSION, "video")).toHaveLength(1);
+  });
+});

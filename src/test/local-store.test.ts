@@ -1,0 +1,239 @@
+// @vitest-environment node
+import "fake-indexeddb/auto";
+import { IDBFactory } from "fake-indexeddb";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  claimLockLease,
+  clearRecording,
+  closeLocalStore,
+  countJobs,
+  getRecording,
+  isRecordingLeaseLive,
+  listJobs,
+  listRecordings,
+  readPieces,
+  refreshRecordingLease,
+  releaseLockLease,
+  releaseRecordingLease,
+  saveJob,
+  savePiece,
+  saveRecording,
+  takeRecordingLease,
+  updateRecording,
+} from "@/lib/recorder/local-store";
+
+const SESSION = "11111111-2222-4333-8444-555555555555";
+
+beforeEach(async () => {
+  await closeLocalStore();
+  vi.stubGlobal("indexedDB", new IDBFactory());
+});
+
+afterEach(async () => {
+  await closeLocalStore();
+  vi.unstubAllGlobals();
+});
+
+async function createV1Database() {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("snag", 1);
+    request.onupgradeneeded = () => {
+      const result = request.result;
+      result.createObjectStore("recordings", { keyPath: "sessionId" });
+      result.createObjectStore("pieces", { keyPath: ["sessionId", "track", "seq"] });
+      const jobs = result.createObjectStore("jobs", { keyPath: "id", autoIncrement: true });
+      jobs.createIndex("sessionId", "sessionId");
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(["recordings", "pieces", "jobs"], "readwrite");
+    tx.objectStore("recordings").put({
+      sessionId: SESSION,
+      title: "Old recording",
+      startedAt: 1000,
+      tracks: [{ id: "video", kind: "video", label: "Screen recording" }],
+    });
+    tx.objectStore("pieces").put({
+      sessionId: SESSION,
+      track: "video",
+      seq: 0,
+      data: new Blob(["a"]),
+    });
+    tx.objectStore("pieces").put({
+      sessionId: SESSION,
+      track: "video",
+      seq: 1,
+      data: new Blob(["b"]),
+    });
+    tx.objectStore("jobs").put({
+      sessionId: SESSION,
+      kind: "picture",
+      atMs: 500,
+      full: new Blob(["image"]),
+      crop: null,
+      cropRegion: null,
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+
+describe("IndexedDB v2", () => {
+  it("upgrades v1 data without losing recordings, pieces or jobs", async () => {
+    await createV1Database();
+
+    const recordings = await listRecordings();
+    expect(recordings).toHaveLength(1);
+    expect(recordings[0]).toMatchObject({
+      sessionId: SESSION,
+      title: "Old recording",
+      startedAt: 1000,
+      state: "stopped",
+      activeTabId: null,
+      heartbeatAt: null,
+      lastSeq: {},
+      backupFailures: 0,
+      details: {
+        title: "Old recording",
+        brief: "",
+        language: "en",
+        surface: null,
+        spokenQuestions: false,
+      },
+    });
+    expect(recordings[0]?.tracks).toEqual([
+      { id: "video", kind: "video", label: "Screen recording" },
+    ]);
+
+    const pieces = await readPieces(SESSION, "video");
+    expect(pieces).toHaveLength(2);
+
+    const jobs = await listJobs(SESSION);
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toMatchObject({
+      kind: "picture",
+      atMs: 500,
+      seq: 1,
+      attempts: 0,
+    });
+    expect(typeof jobs[0]?.jobId).toBe("string");
+    expect(jobs[0]?.jobId?.length).toBeGreaterThan(10);
+    expect(await countJobs(SESSION)).toBe(1);
+
+    const next = await saveJob({
+      sessionId: SESSION,
+      kind: "picture",
+      atMs: 600,
+      full: new Blob(["next"]),
+      crop: null,
+      cropRegion: null,
+    });
+    expect(next.seq).toBe(2);
+
+    const version = await new Promise<number>((resolve, reject) => {
+      const request = indexedDB.open("snag");
+      request.onsuccess = () => {
+        const value = request.result.version;
+        request.result.close();
+        resolve(value);
+      };
+      request.onerror = () => reject(request.error);
+    });
+    expect(version).toBe(2);
+  });
+
+  it("persists recording details, state transitions and per-track last seq", async () => {
+    await saveRecording({
+      sessionId: SESSION,
+      title: "Checkout",
+      startedAt: 100,
+      tracks: [{ id: "video", kind: "video", label: "Screen recording" }],
+      details: {
+        title: "Checkout",
+        brief: "Guest checkout works",
+        language: "nl",
+        surface: "monitor",
+        spokenQuestions: true,
+      },
+      state: "recording",
+      durationMs: 0,
+      updatedAt: 100,
+      activeTabId: "tab-a",
+      heartbeatAt: 100,
+      lastSeq: {},
+      lastError: null,
+      progress: null,
+      backupFailures: 0,
+    });
+    await savePiece({ sessionId: SESSION, track: "video", seq: 0, data: new Blob(["0"]) });
+    await updateRecording(SESSION, (current) => ({
+      ...current,
+      lastSeq: { ...current.lastSeq, video: 0 },
+      durationMs: 5000,
+    }));
+    const stored = await getRecording(SESSION);
+    expect(stored).toMatchObject({
+      state: "recording",
+      durationMs: 5000,
+      lastSeq: { video: 0 },
+      details: { brief: "Guest checkout works", language: "nl", spokenQuestions: true },
+    });
+    expect(isRecordingLeaseLive(stored!, 1000)).toBe(true);
+    expect(isRecordingLeaseLive(stored!, 999_999)).toBe(false);
+
+    await takeRecordingLease(SESSION, "tab-b");
+    expect((await getRecording(SESSION))?.activeTabId).toBe("tab-b");
+    expect(await refreshRecordingLease(SESSION, "tab-a")).toBe(false);
+    expect(await refreshRecordingLease(SESSION, "tab-b")).toBe(true);
+    await releaseRecordingLease(SESSION, "tab-b");
+    expect((await getRecording(SESSION))?.activeTabId).toBeNull();
+
+    await clearRecording(SESSION);
+    expect(await getRecording(SESSION)).toBeUndefined();
+    expect(await readPieces(SESSION, "video")).toEqual([]);
+  });
+
+  it("stores AI jobs with increasing sequence and stable idempotency key", async () => {
+    const first = await saveJob({
+      sessionId: SESSION,
+      kind: "picture",
+      atMs: 1000,
+      full: new Blob(["one"]),
+      crop: null,
+      cropRegion: null,
+    });
+    const second = await saveJob({
+      sessionId: SESSION,
+      kind: "speech",
+      startMs: 2000,
+      endMs: 3000,
+      audio: new Blob(["voice"]),
+      full: null,
+      transcribed: false,
+    });
+    expect(first.id).toBeTypeOf("number");
+    expect(first.jobId).toBeTruthy();
+    expect(first.seq).toBe(1);
+    expect(second.seq).toBe(2);
+    expect(second.jobId).not.toBe(first.jobId);
+
+    const updated = await saveJob({ ...first, attempts: 2, lastProblem: "failed" });
+    expect(updated.id).toBe(first.id);
+    expect(updated.jobId).toBe(first.jobId);
+    expect(updated.seq).toBe(first.seq);
+    expect(updated.attempts).toBe(2);
+    const stored = await listJobs(SESSION);
+    expect(stored.map((job) => job.seq)).toEqual([1, 2]);
+    expect(stored[0]?.lastProblem).toBe("failed");
+  });
+
+  it("uses the IndexedDB lease fallback for exclusive locks", async () => {
+    expect(await claimLockLease("lock-a", "tab-a")).toBe(true);
+    expect(await claimLockLease("lock-a", "tab-b")).toBe(false);
+    await releaseLockLease("lock-a", "tab-a");
+    expect(await claimLockLease("lock-a", "tab-b")).toBe(true);
+  });
+});

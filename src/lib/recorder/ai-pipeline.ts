@@ -1,5 +1,6 @@
 import { checkMoment, transcribeSpeech, type AiProblem } from "../ai.functions";
 import { countJobs, deleteJob, listJobs, saveJob, type AiJob } from "./local-store";
+import { aiLockName, withExclusiveLock } from "./locks";
 
 /** Runs one check and returns what went wrong, or null when it is done. */
 async function runJob(job: AiJob): Promise<AiProblem | null> {
@@ -13,6 +14,8 @@ async function runJob(job: AiJob): Promise<AiProblem | null> {
       const result = await transcribeSpeech({ data: form });
       if (!result.ok) return result.problem;
       job.transcribed = true;
+      // Remember the transcript part right away so a retry does not transcribe it twice.
+      if (job.id !== undefined) await saveJob(job);
       if (!result.text) return null;
     }
     const form = new FormData();
@@ -40,109 +43,174 @@ export function retryDelay(problem: AiProblem, failures: number): number {
 
 /**
  * Checks one moment at a time, so each check knows what the one before it found.
- * A check that fails is kept and tried again by itself.
+ * Every job is stored before it runs and removed only once it succeeded.
  */
 export class AiPipeline {
   private queue: Promise<void> = Promise.resolve();
   private failures = 0;
   private restUntil = 0;
   private retry: ReturnType<typeof setTimeout> | undefined;
+  private sessionId: string | null = null;
+  private problem: AiProblem | null = null;
+  private stopped = false;
+  private readonly online = () => this.retryNow();
+  private readonly visible = () => {
+    if (typeof document === "undefined" || document.visibilityState === "visible") this.retryNow();
+  };
 
   constructor(
     private readonly onDone: () => void,
     private readonly onProblem: (problem: AiProblem | null) => void,
-  ) {}
+  ) {
+    if (typeof window !== "undefined") window.addEventListener("online", this.online);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.visible);
+    }
+  }
 
   add(job: AiJob): Promise<void> {
-    this.queue = this.queue.then(() => this.process(job)).catch(reportQueueError);
-    return this.queue;
+    // Start storing right away, but keep processing in the order jobs were added.
+    const saving = saveJob(job);
+    void saving.catch(() => undefined);
+    const step = this.queue
+      .then(() => saving)
+      .then((saved) => {
+        this.sessionId = saved.sessionId;
+        return this.process(saved);
+      })
+      .catch(reportQueueError);
+    this.queue = step;
+    return step;
   }
 
   /** Finishes what is running and stops retrying; the caller takes over what is still waiting. */
   async finish(): Promise<void> {
+    this.stopped = true;
+    this.removeListeners();
     clearTimeout(this.retry);
     await this.queue;
     clearTimeout(this.retry);
   }
 
+  /** Stops background retries without waiting for the current check. */
+  dispose(): void {
+    this.stopped = true;
+    this.removeListeners();
+    clearTimeout(this.retry);
+  }
+
+  private removeListeners() {
+    if (typeof window !== "undefined") window.removeEventListener("online", this.online);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visible);
+    }
+  }
+
+  private retryNow() {
+    if (this.stopped) return;
+    clearTimeout(this.retry);
+    this.retry = undefined;
+    this.restUntil = 0;
+    this.failures = 0;
+    const sessionId = this.sessionId;
+    if (!sessionId) return;
+    this.queue = this.queue.then(() => this.catchUp(sessionId)).catch(reportQueueError);
+  }
+
   private async process(job: AiJob): Promise<void> {
-    if (Date.now() < this.restUntil) {
-      await saveJob(job);
+    if (Date.now() < this.restUntil) return; // Already persisted; catchUp will pick it up.
+    const outcome = await withExclusiveLock(aiLockName(job.sessionId), async () => {
+      const problem = await runJob(job);
+      if (problem) {
+        await saveJob({
+          ...job,
+          attempts: (job.attempts ?? 0) + 1,
+          lastProblem: problem,
+        });
+      } else if (job.id !== undefined) {
+        await deleteJob(job.id);
+      }
+      return problem;
+    });
+    if (!outcome.acquired) {
+      // Another tab is running checks for this session; the job stays stored for later.
+      this.rest(job.sessionId, null);
+      this.onDone();
       return;
     }
-    const problem = await runJob(job);
-    if (problem) {
-      await saveJob(job);
-      this.rest(job.sessionId, problem);
-    } else this.recovered();
+    if (outcome.value) this.rest(job.sessionId, outcome.value);
+    else this.recovered();
     this.onDone();
   }
 
-  private rest(sessionId: string, problem: AiProblem) {
+  private rest(sessionId: string, problem: AiProblem | null) {
+    if (this.stopped) return;
     this.failures++;
-    const delay = retryDelay(problem, this.failures);
+    if (problem) this.problem = problem;
+    const delay = retryDelay(problem ?? "failed", this.failures);
     this.restUntil = Date.now() + delay;
-    this.onProblem(problem);
+    if (problem) this.onProblem(problem);
     clearTimeout(this.retry);
     this.retry = setTimeout(() => {
+      if (this.stopped) return;
       this.queue = this.queue.then(() => this.catchUp(sessionId)).catch(reportQueueError);
     }, delay);
   }
 
   private async catchUp(sessionId: string) {
+    if (this.stopped) return;
     this.restUntil = 0;
-    const { left, problem } = await runWaitingJobs(sessionId, this.onDone);
-    if (problem && left > 0) this.rest(sessionId, problem);
+    const { left, problem, busy } = await runWaitingJobs(sessionId, this.onDone);
+    if (left === 0) this.recovered();
+    else if (problem) this.rest(sessionId, problem);
+    else if (busy) this.rest(sessionId, null);
     else this.recovered();
     this.onDone();
   }
 
   private recovered() {
     this.failures = 0;
+    this.problem = null;
+    this.restUntil = 0;
     this.onProblem(null);
   }
 }
 
 const reportQueueError = (error: unknown) => console.error("An AI check could not be kept", error);
 
-/** Retries checks that could not be done earlier and returns how many are still waiting. */
+/**
+ * Retries stored checks once and returns how many are still waiting.
+ * Guarded by a per-session lock so two tabs never run the same job.
+ */
 export async function runWaitingJobs(
   sessionId: string,
   onProgress: (left: number) => void = () => undefined,
-): Promise<{ left: number; problem: AiProblem | null }> {
-  const jobs = await listJobs(sessionId);
-  let left = jobs.length;
-  let lastProblem: AiProblem | null = null;
-  for (const job of jobs) {
-    onProgress(left);
-    const problem = await runJob(job);
-    if (!problem) {
-      if (job.id !== undefined) await deleteJob(job.id);
-      left--;
-      continue;
+): Promise<{ left: number; problem: AiProblem | null; busy?: boolean }> {
+  const locked = await withExclusiveLock(aiLockName(sessionId), async () => {
+    const jobs = await listJobs(sessionId);
+    let lastProblem: AiProblem | null = null;
+    for (const job of jobs) {
+      onProgress(await countJobs(sessionId));
+      const problem = await runJob(job);
+      if (!problem) {
+        if (job.id !== undefined) await deleteJob(job.id);
+        continue;
+      }
+      await saveJob({
+        ...job,
+        attempts: (job.attempts ?? 0) + 1,
+        lastProblem: problem,
+      });
+      lastProblem = problem;
+      // One unusable answer must not hold up the checks behind it; an outage stops them all.
+      if (problem !== "failed") break;
     }
-    // The transcript part may have succeeded; remembering that avoids doing it twice.
-    await saveJob(job);
-    lastProblem = problem;
-    // One unusable answer must not hold up the checks behind it; an outage stops them all.
-    if (problem !== "failed") break;
+    return { left: await countJobs(sessionId), problem: lastProblem };
+  });
+  if (!locked.acquired) {
+    return { left: await countJobs(sessionId).catch(() => 0), problem: null, busy: true };
   }
-  return { left: await countJobs(sessionId), problem: lastProblem };
-}
-
-/** Keeps trying for up to a minute, unless only the owner can solve the problem. */
-export async function finishWaitingJobs(
-  sessionId: string,
-  onProgress?: (left: number) => void,
-): Promise<{ left: number; problem: AiProblem | null }> {
-  for (let failures = 1; ; failures++) {
-    const result = await runWaitingJobs(sessionId, onProgress);
-    const { problem, left } = result;
-    if (!problem || left === 0 || problem === "key" || problem === "balance" || failures === 5) {
-      return result;
-    }
-    await new Promise((resolve) => setTimeout(resolve, retryDelay(problem, failures)));
-  }
+  return locked.value;
 }
 
 export const PROBLEM_TEXT: Record<AiProblem, string> = {

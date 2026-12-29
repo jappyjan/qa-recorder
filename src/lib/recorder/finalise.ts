@@ -23,21 +23,28 @@ export async function makeSeekable(
   name: string,
 ): Promise<{ file: File; durationMs: number; discard: () => Promise<void> }> {
   const folder = await navigator.storage.getDirectory();
-  const handle = await folder.getFileHandle(name, { create: true });
-  const writable = await handle.createWritable();
-  const input = new Input({ source: new BlobSource(source), formats: ALL_FORMATS });
-  const output = new Output({
-    format: new WebMOutputFormat(),
-    target: new StreamTarget(writable, { chunked: true }),
-  });
-  const conversion = await Conversion.init({ input, output, showWarnings: false });
-  if (!conversion.isValid) throw new Error("The recording could not be read");
-  await conversion.execute();
-  return {
-    file: await handle.getFile(),
-    durationMs: Math.round((await input.computeDuration()) * 1000),
-    discard: () => folder.removeEntry(name).catch(() => undefined),
-  };
+  const discard = () => folder.removeEntry(name).catch(() => undefined);
+  try {
+    const handle = await folder.getFileHandle(name, { create: true });
+    const writable = await handle.createWritable();
+    const input = new Input({ source: new BlobSource(source), formats: ALL_FORMATS });
+    const output = new Output({
+      format: new WebMOutputFormat(),
+      target: new StreamTarget(writable, { chunked: true }),
+    });
+    const conversion = await Conversion.init({ input, output, showWarnings: false });
+    if (!conversion.isValid) throw new Error("The recording could not be read");
+    await conversion.execute();
+    return {
+      file: await handle.getFile(),
+      durationMs: Math.round((await input.computeDuration()) * 1000),
+      discard,
+    };
+  } catch (error) {
+    // Do not leave a half-written temporary file in browser storage.
+    await discard();
+    throw error;
+  }
 }
 
 async function backupPieces(sessionId: string): Promise<Blob[]> {
@@ -79,27 +86,44 @@ export async function finaliseRecording(
       new Blob(pieces, { type: mimeType }),
       `${sessionId}-${trackId}.webm`,
     );
-    const path = `${sessionId}/media/${trackId}.webm`;
-    await uploadResumable(result.file, path, mimeType, (fraction) =>
-      onProgress({ label, fraction }),
-    );
-    await upsertMediaFile({
-      data: {
-        sessionId,
-        track: trackId,
-        kind: track.kind,
-        label: track.label,
-        path,
-        mimeType,
-        sizeBytes: result.file.size,
-        durationMs: result.durationMs,
-      },
-    });
-    if (track.kind === "video") duration = result.durationMs;
-    await result.discard();
+    try {
+      const path = `${sessionId}/media/${trackId}.webm`;
+      await uploadResumable(result.file, path, mimeType, (fraction) =>
+        onProgress({ label, fraction }),
+      );
+      await upsertMediaFile({
+        data: {
+          sessionId,
+          track: trackId,
+          kind: track.kind,
+          label: track.label,
+          path,
+          mimeType,
+          sizeBytes: result.file.size,
+          durationMs: result.durationMs,
+        },
+      });
+      if (track.kind === "video") duration = result.durationMs;
+    } finally {
+      await result.discard();
+    }
   }
 
   await markSessionReady({ data: { sessionId, durationMs: duration } });
-  await clearRecording(sessionId);
-  await removeFiles(sessionId, await listFiles(sessionId, "parts"));
+  // The server already has the finished recording. Cleanup is retried by recovery
+  // if it fails: a lingering local record is finalised again and finds every track done.
+  await cleanupAfterReady(sessionId);
+}
+
+async function cleanupAfterReady(sessionId: string): Promise<void> {
+  try {
+    await clearRecording(sessionId);
+  } catch (error) {
+    console.error("The local copy could not be cleaned up after saving", error);
+  }
+  try {
+    await removeFiles(sessionId, await listFiles(sessionId, "parts"));
+  } catch (error) {
+    console.error("The backup pieces could not be cleaned up after saving", error);
+  }
 }

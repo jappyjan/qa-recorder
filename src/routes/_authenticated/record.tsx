@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { createFileRoute, useBlocker, useNavigate } from "@tanstack/react-router";
+import { Link, createFileRoute, useBlocker, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { AppHeader } from "@/components/app-header";
@@ -38,7 +38,7 @@ function RecordPage() {
     enableBeforeUnload: () => unsaved,
   });
 
-  useEffect(() => () => controller.release(), [controller]);
+  useEffect(() => () => controller.dispose(), [controller]);
 
   useEffect(() => {
     if (!active) close();
@@ -49,6 +49,13 @@ function RecordPage() {
       void navigate({ to: "/sessions/$sessionId", params: { sessionId: state.sessionId } });
     }
   }, [state.phase, state.sessionId, navigate]);
+
+  useEffect(() => {
+    if (state.phase !== "save-failed") return;
+    const retry = () => void controller.save();
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [state.phase, controller]);
 
   async function start(details: SessionDetails) {
     // The window must be requested first: browsers allow it only right after a click.
@@ -108,10 +115,34 @@ function RecordPage() {
           <section className="mx-auto max-w-md space-y-4 py-20">
             <h1 className="text-2xl font-semibold tracking-tight">The recording isn't saved yet</h1>
             <p className="text-muted-foreground">
-              It is still safe in this browser. Check your connection and try again, or finish
-              saving later from your sessions.
+              {state.storageError ??
+                "It is still safe in this browser. Check your connection and try again, or finish saving later from your sessions."}
             </p>
-            <Button onClick={() => void controller.save()}>Try again</Button>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void controller.save()}>Try again</Button>
+              <Button asChild variant="outline">
+                <Link to="/sessions">Your sessions</Link>
+              </Button>
+            </div>
+          </section>
+        )}
+        {state.phase === "storage-full" && (
+          <section className="mx-auto max-w-md space-y-4 py-20" role="alert">
+            <h1 className="text-2xl font-semibold tracking-tight">This browser is out of space</h1>
+            <p className="text-muted-foreground">
+              {state.storageError ??
+                "The recording was stopped so nothing else is lost. What was saved stays in this browser."}
+            </p>
+            <p className="text-sm text-muted-foreground">
+              Free up space in this browser or on this device, then try saving again. You can also
+              finish saving later from your sessions.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void controller.save()}>Try saving again</Button>
+              <Button asChild variant="outline">
+                <Link to="/sessions">Your sessions</Link>
+              </Button>
+            </div>
           </section>
         )}
       </main>

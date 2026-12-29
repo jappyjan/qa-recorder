@@ -91,6 +91,11 @@ export function RecordingPanel({
           {PROBLEM_TEXT[state.problem]}
         </p>
       )}
+      {state.backupWarning && (
+        <p role="status" className="border-b bg-secondary px-4 py-2">
+          {state.backupWarning}
+        </p>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {question && (

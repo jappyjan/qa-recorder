@@ -1,18 +1,29 @@
 import { answerQuestion, speakQuestion, summarise, type AiProblem } from "../ai.functions";
 import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
 import { addMarker, createSession, getLiveState, setSessionStatus } from "../session.functions";
-import { AiPipeline, finishWaitingJobs } from "./ai-pipeline";
+import { AiPipeline, runWaitingJobs } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
-import { savePiece, saveRecording, type TrackInfo } from "./local-store";
+import {
+  savePiece,
+  saveRecording,
+  updateRecording,
+  type LocalRecording,
+  type LocalRecordingState,
+  type TrackInfo,
+} from "./local-store";
+import { notifyTabs, takeSessionOwnership, type SessionOwnership } from "./locks";
+import { scanPending } from "./recovery";
 import { SpeechDetector, toWav, type SpeechClip } from "./speech";
+import { TAB_ID } from "./tab-id";
 import { deviceTrackId } from "./track-id";
 
 export const WARNING_AT_MS = 55 * 60_000;
 export const LIMIT_MS = 60 * 60_000;
 const PIECE_MS = 5000;
 const VIDEO_BITS_PER_SECOND = 2_500_000;
+const BACKUP_RETRY_DELAYS = [1500, 4000];
 
 export interface SourceState {
   id: string;
@@ -28,7 +39,8 @@ export interface SessionDetails {
   spokenQuestions: boolean;
 }
 
-export type Phase = "setup" | "recording" | "paused" | "saving" | "saved" | "save-failed";
+export type Phase =
+  "setup" | "recording" | "paused" | "saving" | "saved" | "save-failed" | "storage-full";
 
 export interface RecorderState {
   phase: Phase;
@@ -41,6 +53,8 @@ export interface RecorderState {
   spokenQuestions: boolean;
   problem: AiProblem | null;
   progress: FinaliseProgress | null;
+  storageError: string | null;
+  backupWarning: string | null;
 }
 
 interface Source {
@@ -62,6 +76,8 @@ const INITIAL: RecorderState = {
   spokenQuestions: false,
   problem: null,
   progress: null,
+  storageError: null,
+  backupWarning: null,
 };
 
 export function canRecord(): boolean {
@@ -69,6 +85,27 @@ export function canRecord(): boolean {
     typeof MediaStreamTrackProcessor !== "undefined" &&
     typeof navigator.mediaDevices?.getDisplayMedia === "function"
   );
+}
+
+export function isQuotaExceededError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const name = "name" in error ? String((error as { name: unknown }).name) : "";
+  const code = "code" in error ? (error as { code: unknown }).code : undefined;
+  return (
+    name === "QuotaExceededError" ||
+    name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    (typeof DOMException !== "undefined" &&
+      error instanceof DOMException &&
+      (error.name === "QuotaExceededError" || error.code === 22)) ||
+    code === 22
+  );
+}
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function messageOf(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return typeof error === "string" ? error : "Saving failed";
 }
 
 /** Owns one recording session from choosing a screen to the stored file. */
@@ -83,6 +120,13 @@ export class RecorderController {
   private writes: Promise<unknown> = Promise.resolve();
   private backups: Promise<unknown> = Promise.resolve();
   private writeFailed = false;
+  private quotaFailed = false;
+  private stopping = false;
+  private saving = false;
+  private backupUnavailable = false;
+  private backupFailures = 0;
+  private ownership: SessionOwnership | null = null;
+  private disposed = false;
   private worker: Worker | null = null;
   private grabs = new Map<number, (full: Blob | null) => void>();
   private grabId = 0;
@@ -219,23 +263,73 @@ export class RecorderController {
         stream: source.output.stream,
       })),
     ];
-    await saveRecording({
-      sessionId: session.id,
-      title: details.title,
-      startedAt: Date.now(),
-      tracks: tracks.map((track) => track.info),
-    });
 
-    if (details.language === OTHER_LANGUAGE) this.detector = null;
-    else this.detector = new SpeechDetector(audio.sampleRate);
-    this.startWatching(picture);
-    this.recorders = tracks.map((track) => this.record(session.id, track.info, track.stream));
-    this.clock.start(performance.now());
-    this.recorders.forEach((recorder) => recorder.start(PIECE_MS));
+    const ownership = await takeSessionOwnership(session.id);
+    if (!ownership) throw new Error("This recording is already being handled in another tab");
+    this.ownership = ownership;
+    this.disposed = false;
+    try {
+      await saveRecording({
+        sessionId: session.id,
+        title: details.title,
+        startedAt: Date.now(),
+        tracks: tracks.map((track) => track.info),
+        details: {
+          title: details.title,
+          brief: details.brief,
+          language: details.language,
+          surface: screen.surface,
+          spokenQuestions: details.spokenQuestions,
+        },
+        state: "recording",
+        durationMs: 0,
+        updatedAt: Date.now(),
+        activeTabId: TAB_ID,
+        heartbeatAt: Date.now(),
+        lastSeq: {},
+        lastError: null,
+        progress: null,
+        backupFailures: 0,
+      } satisfies LocalRecording);
+    } catch (error) {
+      await ownership.release().catch(() => undefined);
+      this.ownership = null;
+      throw error;
+    }
+    notifyTabs({ type: "changed", sessionId: session.id });
+
+    try {
+      if (details.language === OTHER_LANGUAGE) this.detector = null;
+      else this.detector = new SpeechDetector(audio.sampleRate);
+      this.startWatching(picture);
+      this.recorders = tracks.map((track) => this.record(session.id, track.info, track.stream));
+      this.clock.start(performance.now());
+      this.recorders.forEach((recorder) => recorder.start(PIECE_MS));
+    } catch (error) {
+      for (const recorder of this.recorders) {
+        try {
+          if (recorder.state !== "inactive") recorder.stop();
+        } catch {
+          // Already unusable.
+        }
+      }
+      this.recorders = [];
+      this.release();
+      await this.releaseOwnership();
+      await updateRecording(session.id, (current) => ({
+        ...current,
+        state: "failed",
+        lastError: messageOf(error),
+      })).catch(() => undefined);
+      notifyTabs({ type: "changed", sessionId: session.id });
+      throw error;
+    }
     this.set({
       phase: "recording",
       sessionId: session.id,
       spokenQuestions: details.spokenQuestions,
+      storageError: null,
+      backupWarning: null,
     });
     this.command({ type: "watch", on: true });
     void this.keepAwake();
@@ -248,6 +342,7 @@ export class RecorderController {
     this.recorders.forEach((recorder) => recorder.pause());
     this.command({ type: "watch", on: false });
     this.set({ phase: "paused" });
+    this.markRecordingState("paused");
   }
 
   resume(): void {
@@ -256,6 +351,7 @@ export class RecorderController {
     this.clock.resume(performance.now());
     this.command({ type: "watch", on: true });
     this.set({ phase: "recording" });
+    this.markRecordingState("recording");
   }
 
   async mark(): Promise<void> {
@@ -275,14 +371,20 @@ export class RecorderController {
     await this.refresh();
   }
 
-  async stop(): Promise<void> {
+  async stop(reason?: "user" | "quota" | "storage"): Promise<void> {
     const { sessionId } = this.state;
-    if (!sessionId || !this.isActive()) return;
+    if (!sessionId || !this.isActive() || this.stopping) return;
+    this.stopping = true;
+    const storageFailure = this.quotaFailed || reason === "quota" || reason === "storage";
     const lastWords = this.state.phase === "recording" ? this.finishSpeech() : null;
     this.clock.pause(performance.now());
     const duration = this.position();
     this.command({ type: "watch", on: false });
-    this.set({ phase: "saving", progress: { label: "Finishing the recording", fraction: 0 } });
+    if (!storageFailure) {
+      this.set({ phase: "saving", progress: { label: "Finishing the recording", fraction: 0 } });
+    } else {
+      this.set({ progress: { label: "Stopping the recording", fraction: 0 } });
+    }
     await lastWords;
     await Promise.all(
       this.recorders.map(
@@ -296,6 +398,13 @@ export class RecorderController {
     );
     this.release();
     await this.writes;
+    // A write may have hit the quota while stopping; never overwrite that state or clear pieces.
+    const failedStorage = storageFailure || this.quotaFailed || this.writeFailed;
+    await this.persistRecording(
+      failedStorage ? (this.quotaFailed ? "quota-error" : "failed") : "stopping",
+      Math.round(duration),
+      failedStorage ? this.state.storageError : null,
+    );
     try {
       await setSessionStatus({
         data: { sessionId, status: "processing", durationMs: Math.round(duration) },
@@ -303,33 +412,54 @@ export class RecorderController {
     } catch (error) {
       console.error("Could not update the session", error);
     }
+    if (failedStorage) {
+      this.set({
+        phase: "storage-full",
+        progress: null,
+        storageError:
+          this.state.storageError ??
+          "This browser ran out of space. The recording was stopped and what was saved is kept.",
+      });
+      notifyTabs({ type: "changed", sessionId });
+      return;
+    }
     await this.save();
   }
 
   /** Stores the recording; can be called again when an earlier attempt failed. */
   async save(): Promise<void> {
     const { sessionId } = this.state;
-    if (!sessionId) return;
-    this.set({ phase: "saving" });
+    if (!sessionId || this.saving) return;
+    this.saving = true;
+    this.set({ phase: "saving", progress: { label: "Looking for the recording", fraction: 0 } });
+    this.markRecordingState("uploading");
+    notifyTabs({ type: "changed", sessionId });
     try {
       await this.backups;
       await finaliseRecording(sessionId, (progress) => this.set({ progress }));
     } catch (error) {
       console.error("Saving the recording failed", error);
+      this.saving = false;
+      await this.persistRecording("failed", undefined, messageOf(error));
       this.set({ phase: "save-failed", progress: null });
+      notifyTabs({ type: "changed", sessionId });
       return;
     }
+    this.saving = false;
+    // The server now has the finished recording; others may resume the remaining AI checks.
+    await this.releaseOwnership();
+    notifyTabs({ type: "changed", sessionId });
     // From here on the recording is safe; the review offers whatever could not be finished.
     await this.finishChecks(sessionId).catch((error: unknown) =>
       console.error("The AI checks could not be finished", error),
     );
-    this.set({ phase: "saved" });
+    this.set({ phase: "saved", storageError: null });
   }
 
   private async finishChecks(sessionId: string) {
     this.set({ progress: { label: "Finishing the AI checks", fraction: 1 } });
     await this.pipeline.finish();
-    const { left } = await finishWaitingJobs(sessionId);
+    const { left } = await runWaitingJobs(sessionId);
     if (left > 0) return;
     this.set({ progress: { label: "Writing the summary", fraction: 1 } });
     await summarise({ data: { sessionId } });
@@ -355,6 +485,53 @@ export class RecorderController {
     void this.wakeLock?.release();
     this.wakeLock = null;
     this.set({ screen: null });
+  }
+
+  /** Page unmount/close: releases devices, retry timers and the session lease (keeps local data). */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.pipeline.dispose();
+    this.release();
+    const { sessionId } = this.state;
+    void this.releaseOwnership().then(() => {
+      if (!sessionId) return;
+      notifyTabs({ type: "changed", sessionId });
+      void scanPending("visible");
+    });
+  }
+
+  private async releaseOwnership(): Promise<void> {
+    const ownership = this.ownership;
+    this.ownership = null;
+    if (ownership) await ownership.release().catch(() => undefined);
+  }
+
+  private markRecordingState(state: LocalRecordingState) {
+    const { sessionId } = this.state;
+    if (!sessionId) return;
+    void updateRecording(sessionId, (current) => ({ ...current, state })).catch(() => undefined);
+  }
+
+  private async persistRecording(
+    state: LocalRecordingState,
+    durationMs?: number,
+    lastError?: string | null,
+  ): Promise<void> {
+    const { sessionId } = this.state;
+    if (!sessionId) return;
+    const duration = durationMs ?? Math.round(this.position());
+    try {
+      await updateRecording(sessionId, (current) => ({
+        ...current,
+        state,
+        durationMs: duration,
+        lastError: lastError ?? null,
+        progress: state === "quota-error" || state === "failed" ? null : current.progress,
+      }));
+    } catch (error) {
+      console.error("Could not store the recording state", error);
+    }
   }
 
   private set(change: Partial<RecorderState>) {
@@ -415,33 +592,94 @@ export class RecorderController {
     recorder.addEventListener("dataavailable", ({ data }) => {
       if (data.size === 0) return;
       const piece = { sessionId, track: info.id, seq: seq++, data };
-      this.writes = this.writes.then(() =>
-        savePiece(piece).catch((error: unknown) => {
-          console.error("Could not save a piece", error);
-          if (this.writeFailed) return;
-          this.writeFailed = true;
-          this.onWriteProblem(
-            "This browser is running out of space. Stop soon to keep what you have so far.",
-          );
-        }),
-      );
-      if (!video) return;
-      if (this.position() >= LIMIT_MS) void this.stop();
-      const path = `${sessionId}/parts/${String(piece.seq).padStart(6, "0")}.webm`;
-      this.backups = this.backups.then(async () => {
+      this.writes = this.writes.then(async () => {
         try {
-          const response = await fetch(`/api/files/${path}`, {
-            method: "PUT",
-            credentials: "same-origin",
-            body: data,
-          });
-          if (!response.ok) console.warn("Backup of a piece failed", response.status);
+          await savePiece(piece);
+          await updateRecording(sessionId, (current) => ({
+            ...current,
+            lastSeq: {
+              ...current.lastSeq,
+              [info.id]: Math.max(current.lastSeq[info.id] ?? -1, piece.seq),
+            },
+          })).catch(() => undefined);
         } catch (error) {
-          console.warn("Backup of a piece failed", error);
+          console.error("Could not save a piece", error);
+          this.onPieceFailure(error);
         }
       });
+      if (!video) return;
+      if (this.position() >= LIMIT_MS && !this.stopping && !this.writeFailed) {
+        void this.stop();
+      }
+      const path = `${sessionId}/parts/${String(piece.seq).padStart(6, "0")}.webm`;
+      this.backups = this.backups.then(() => this.backupPart(path, data));
     });
     return recorder;
+  }
+
+  private onPieceFailure(error: unknown) {
+    if (this.writeFailed) return;
+    this.writeFailed = true;
+    const quota = isQuotaExceededError(error);
+    this.quotaFailed = quota;
+    const message = quota
+      ? "This browser is out of storage space. The recording was stopped and what was saved is kept in this browser."
+      : "A piece of the recording could not be saved. The recording was stopped and what was saved is kept in this browser.";
+    this.set({ storageError: message });
+    this.onWriteProblem(message);
+    if (this.isActive()) void this.stop(quota ? "quota" : "storage");
+  }
+
+  private reportBackupFailure() {
+    this.backupFailures++;
+    const { sessionId } = this.state;
+    if (!sessionId) return;
+    void updateRecording(sessionId, (current) => ({
+      ...current,
+      backupFailures: this.backupFailures,
+    })).catch(() => undefined);
+    if (this.state.backupWarning) return;
+    const warning =
+      "A backup copy of part of the recording could not be sent. The recording stays safe in this browser.";
+    this.set({ backupWarning: warning });
+  }
+
+  private async backupPart(path: string, data: Blob): Promise<void> {
+    const attempts = this.backupUnavailable ? 1 : BACKUP_RETRY_DELAYS.length + 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        const response = await fetch(`/api/files/${path}`, {
+          method: "PUT",
+          credentials: "same-origin",
+          body: data,
+        });
+        if (response.ok) {
+          this.backupUnavailable = false;
+          return;
+        }
+        console.warn("Backup of a piece failed", response.status);
+        const permanent =
+          response.status >= 400 &&
+          response.status < 500 &&
+          response.status !== 408 &&
+          response.status !== 429;
+        if (permanent) {
+          this.reportBackupFailure();
+          return;
+        }
+      } catch (error) {
+        console.warn("Backup of a piece failed", error);
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          this.reportBackupFailure();
+          return;
+        }
+      }
+      if (attempt < attempts - 1 && !this.backupUnavailable) {
+        await delay(BACKUP_RETRY_DELAYS[Math.min(attempt, BACKUP_RETRY_DELAYS.length - 1)]!);
+      }
+    }
+    this.backupUnavailable = true;
+    this.reportBackupFailure();
   }
 
   private command(command: FrameCommand, transfer: Transferable[] = []) {

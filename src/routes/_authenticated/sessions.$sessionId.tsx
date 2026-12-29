@@ -20,7 +20,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { answerQuestion, summarise } from "@/lib/ai.functions";
+import { answerQuestion, summarise, type AiProblem } from "@/lib/ai.functions";
 import {
   fileSlug,
   formatSize,
@@ -31,8 +31,10 @@ import {
   type Question,
   type Region,
 } from "@/lib/domain";
-import { PROBLEM_TEXT, finishWaitingJobs } from "@/lib/recorder/ai-pipeline";
+import { PROBLEM_TEXT } from "@/lib/recorder/ai-pipeline";
+import { createAiJobResumer, type AiJobResumer } from "@/lib/recorder/ai-resume";
 import { countJobs } from "@/lib/recorder/local-store";
+import { useRecovery } from "@/lib/recorder/use-recovery";
 import { downloadBlob } from "@/lib/report/download";
 import { markdownReport } from "@/lib/report/issue-text";
 import {
@@ -415,41 +417,76 @@ function Review({ data }: { data: SessionBundle }) {
 
 /** Checks that could not run while recording start by themselves; the button is for what still fails. */
 function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () => Promise<void> }) {
+  const { online } = useRecovery();
   const { data: count = 0, refetch } = useQuery({
     queryKey: ["waiting-checks", sessionId],
     queryFn: () => countJobs(sessionId),
   });
   const [left, setLeft] = useState<number | null>(null);
-  const started = useRef(false);
-
-  const run = useCallback(async () => {
-    setLeft(await countJobs(sessionId));
-    const result = await finishWaitingJobs(sessionId, setLeft);
-    if (result.left === 0) await summarise({ data: { sessionId } });
-    else if (result.problem) toast.error(PROBLEM_TEXT[result.problem].split(".")[0]);
-    setLeft(null);
-    await Promise.all([refetch(), onDone()]);
-  }, [sessionId, refetch, onDone]);
+  const [problem, setProblem] = useState<AiProblem | null>(null);
+  const resumer = useRef<AiJobResumer | null>(null);
+  const summarised = useRef(false);
+  const active = count > 0;
 
   useEffect(() => {
-    if (count === 0 || started.current) return;
-    started.current = true;
-    run().catch((error: unknown) => {
+    if (!active) return;
+    summarised.current = false;
+    setLeft(null);
+    setProblem(null);
+    const runner = createAiJobResumer(sessionId, {
+      onProgress: (remaining) => setLeft(remaining),
+      onState: (state) => {
+        setProblem(state.problem);
+        setLeft(state.left > 0 ? state.left : null);
+      },
+      onFinished: async () => {
+        if (!summarised.current) {
+          summarised.current = true;
+          try {
+            await summarise({ data: { sessionId } });
+          } catch (error) {
+            console.error(error);
+          }
+        }
+        await Promise.all([refetch(), onDone()]);
+      },
+    });
+    resumer.current = runner;
+    void runner.kick().catch((error: unknown) => {
       console.error(error);
       setLeft(null);
     });
-  }, [count, run]);
+    return () => {
+      runner.stop();
+      resumer.current = null;
+    };
+  }, [sessionId, active, refetch, onDone]);
 
   if (count === 0) return null;
+  const waiting = left === null;
+  const detail = !online
+    ? "Waiting for a connection. The checks resume automatically when you are back online."
+    : problem
+      ? PROBLEM_TEXT[problem]
+      : waiting
+        ? "This will try again on its own."
+        : "Keep this page open; the checks retry automatically.";
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-accent px-4 py-3">
-      <p role="status">
-        {left === null
-          ? `${count} AI ${count === 1 ? "check" : "checks"} couldn't be done yet.`
-          : `Finishing AI checks, ${left} to go…`}
-      </p>
-      {left === null && (
-        <Button size="sm" onClick={() => void run()}>
+      <div>
+        <p role="status">
+          {waiting
+            ? `${count} AI ${count === 1 ? "check" : "checks"} waiting to run.`
+            : `Finishing AI checks, ${left} to go…`}
+        </p>
+        <p className="text-xs text-muted-foreground">{detail}</p>
+      </div>
+      {waiting && (
+        <Button
+          size="sm"
+          disabled={!online}
+          onClick={() => void resumer.current?.kick().catch(() => setLeft(null))}
+        >
           Try again
         </Button>
       )}
