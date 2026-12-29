@@ -8,9 +8,11 @@ import type { FrameCommand, FrameMessage } from "./frame-worker";
 import { savePiece, saveRecording, type TrackInfo } from "./local-store";
 import { SpeechDetector, toWav, type SpeechClip } from "./speech";
 import { deviceTrackId } from "./track-id";
+import type { VoiceVerdict } from "./voice-answer";
 
 export const WARNING_AT_MS = 55 * 60_000;
 export const LIMIT_MS = 60 * 60_000;
+export const VOICE_CORRECTION_WINDOW_MS = 20_000;
 const PIECE_MS = 5000;
 const VIDEO_BITS_PER_SECOND = 2_500_000;
 
@@ -35,6 +37,13 @@ export interface VoiceAnswerCheck {
   status: "checking" | "unclear";
 }
 
+export interface LastVoiceAnswer {
+  questionId: string;
+  verdict: VoiceVerdict;
+  at: number;
+  revised?: boolean;
+}
+
 export interface RecorderState {
   phase: Phase;
   sessionId: string | null;
@@ -50,6 +59,7 @@ export interface RecorderState {
   voiceAnswers: boolean;
   readingQuestion: boolean;
   answerCheck: VoiceAnswerCheck | null;
+  lastVoiceAnswer: LastVoiceAnswer | null;
 }
 
 interface Source {
@@ -74,6 +84,7 @@ const INITIAL: RecorderState = {
   voiceAnswers: false,
   readingQuestion: false,
   answerCheck: null,
+  lastVoiceAnswer: null,
 };
 
 export function canRecord(): boolean {
@@ -109,10 +120,19 @@ export class RecorderController {
 
   constructor(private readonly onWriteProblem: (message: string) => void) {
     this.pipeline = new AiPipeline(
-      () => void this.refresh(),
+      () => {
+        if (this.state.answerCheck?.status === "checking") this.set({ answerCheck: null });
+        void this.refresh();
+      },
       (problem) => this.set({ problem, ...(problem ? { answerCheck: null } : {}) }),
       {
         onVoiceUnclear: (questionId) => this.setAnswerCheck(questionId, "unclear"),
+        onVoiceAnswered: ({ questionId, verdict, revised }) => {
+          this.set({
+            answerCheck: null,
+            lastVoiceAnswer: { questionId, verdict, at: Date.now(), revised },
+          });
+        },
       },
     );
   }
@@ -265,6 +285,7 @@ export class RecorderController {
       spokenQuestions: details.spokenQuestions,
       voiceAnswers: this.voiceReady(),
       answerCheck: null,
+      lastVoiceAnswer: null,
     });
     this.command({ type: "watch", on: true });
     void this.keepAwake();
@@ -301,7 +322,11 @@ export class RecorderController {
 
   async answer(questionId: string, verdict: "yes" | "no" | "skipped"): Promise<void> {
     await answerQuestion({ data: { questionId, verdict } });
-    if (this.state.answerCheck?.questionId === questionId) this.set({ answerCheck: null });
+    this.set({
+      answerCheck:
+        this.state.answerCheck?.questionId === questionId ? null : this.state.answerCheck,
+      lastVoiceAnswer: null,
+    });
     await this.refresh();
   }
 
@@ -391,6 +416,7 @@ export class RecorderController {
       voiceAnswers: false,
       readingQuestion: false,
       answerCheck: null,
+      lastVoiceAnswer: null,
     });
   }
 
@@ -549,6 +575,14 @@ export class RecorderController {
     const now = this.position();
     const at = (ago: number) => Math.max(0, Math.round(now - ago));
     const answerQuestionId = this.state.voiceAnswers ? this.state.questions[0]?.id : undefined;
+    const last = this.state.lastVoiceAnswer;
+    const reviseQuestionId =
+      this.state.voiceAnswers &&
+      last &&
+      last.questionId !== answerQuestionId &&
+      Date.now() - last.at <= VOICE_CORRECTION_WINDOW_MS
+        ? last.questionId
+        : undefined;
     if (answerQuestionId) this.setAnswerCheck(answerQuestionId, "checking");
     const full = await this.grab();
     void this.pipeline.add({
@@ -560,6 +594,7 @@ export class RecorderController {
       full,
       transcribed: false,
       ...(answerQuestionId ? { answerQuestionId } : {}),
+      ...(reviseQuestionId ? { reviseQuestionId } : {}),
     });
   }
 

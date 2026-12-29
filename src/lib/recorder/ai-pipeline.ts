@@ -1,10 +1,21 @@
-import { answerQuestion, checkMoment, transcribeSpeech, type AiProblem } from "../ai.functions";
+import {
+  checkMoment,
+  transcribeSpeech,
+  voiceAnswerQuestion,
+  type AiProblem,
+} from "../ai.functions";
 import { countJobs, deleteJob, listJobs, saveJob, type AiJob } from "./local-store";
-import { parseVoiceAnswer } from "./voice-answer";
+import { isVoiceCorrection, parseVoiceAnswer, type VoiceVerdict } from "./voice-answer";
 
 export interface AiPipelineHooks {
   /** Called when a clip aimed at a question did not contain a clear yes, no or skip. */
   onVoiceUnclear?: (questionId: string) => void;
+  /** Called when a spoken answer settled, revised or confirmed a question. */
+  onVoiceAnswered?: (answer: {
+    questionId: string;
+    verdict: VoiceVerdict;
+    revised: boolean;
+  }) => void;
 }
 
 /** Runs one check and returns what went wrong, or null when it is done. */
@@ -26,23 +37,35 @@ async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<AiProble
       // Older queued jobs may be transcribed without saved text; they keep the old path.
       if (typeof job.text === "string") {
         const text = job.text;
-        if (job.answerQuestionId) {
+        if (job.answerQuestionId || job.reviseQuestionId) {
           const verdict = parseVoiceAnswer(text);
           if (verdict) {
+            const target =
+              job.reviseQuestionId && (isVoiceCorrection(text) || !job.answerQuestionId)
+                ? job.reviseQuestionId
+                : (job.answerQuestionId ?? job.reviseQuestionId!);
+            let outcome: Awaited<ReturnType<typeof voiceAnswerQuestion>>["outcome"];
             try {
-              await answerQuestion({ data: { questionId: job.answerQuestionId, verdict } });
+              ({ outcome } = await voiceAnswerQuestion({ data: { questionId: target, verdict } }));
             } catch (error) {
               console.error("A voice answer could not be saved", error);
               return "failed";
             }
-            // The utterance settled the question; no need to analyse the same moment again.
+            if (outcome === "answered" || outcome === "revised" || outcome === "unchanged") {
+              hooks.onVoiceAnswered?.({
+                questionId: target,
+                verdict,
+                revised: outcome === "revised",
+              });
+            }
+            // The utterance settled or revised the question; do not analyse the moment again.
             return null;
           }
           if (!text) {
-            hooks.onVoiceUnclear?.(job.answerQuestionId);
+            if (job.answerQuestionId) hooks.onVoiceUnclear?.(job.answerQuestionId);
             return null;
           }
-          unclearQuestionId = job.answerQuestionId;
+          if (job.answerQuestionId) unclearQuestionId = job.answerQuestionId;
         } else if (!text) return null;
       }
     }

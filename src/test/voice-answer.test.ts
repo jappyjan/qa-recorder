@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseVoiceAnswer } from "@/lib/recorder/voice-answer";
+import { isVoiceCorrection, parseVoiceAnswer } from "@/lib/recorder/voice-answer";
 
 describe("parseVoiceAnswer", () => {
   it.each([
@@ -62,6 +62,25 @@ describe("parseVoiceAnswer", () => {
   });
 
   it.each([
+    ["yes, no wait, no", "no"],
+    ["no wait, yes", "yes"],
+    ["yes, actually no", "no"],
+    ["no, I mean yes, it's a bug", "yes"],
+    ["wait, no", "no"],
+    ["yes, sorry, I meant no", "no"],
+    ["yes, actually no, it's expected", "no"],
+    ["actually, yes, it's a defect", "yes"],
+    ["yes, no wait, actually yes", "yes"],
+    ["scratch that, no", "no"],
+    ["correction: yes", "yes"],
+    ["no, make that yes", "yes"],
+    ["no, wait, yes, wait, no", "no"],
+    ["yes, wait, it's not a bug", "no"],
+  ] as const)("takes the final corrected verdict in %j", (text, verdict) => {
+    expect(parseVoiceAnswer(text)).toBe(verdict);
+  });
+
+  it.each([
     "",
     "   ",
     "I tested the yes button.",
@@ -76,6 +95,12 @@ describe("parseVoiceAnswer", () => {
     "The bug is in the checkout flow.",
     "skip the intro and test",
     "yes or no?",
+    "yes no",
+    "no, it's not working",
+    "wait for the page to load",
+    "actually the button works",
+    "sorry about that",
+    "yes wait",
     "next",
     "next question",
     "the next screen looks fine",
@@ -84,4 +109,25 @@ describe("parseVoiceAnswer", () => {
   ])("ignores %j", (text) => {
     expect(parseVoiceAnswer(text)).toBeNull();
   });
+});
+
+describe("isVoiceCorrection", () => {
+  it.each([
+    "yes, actually no",
+    "wait, no",
+    "yes, sorry, I meant no",
+    "no, I mean yes",
+    "scratch that, yes",
+    "correction: no",
+    "no, make that yes",
+  ])("detects correction language in %j", (text) => {
+    expect(isVoiceCorrection(text)).toBe(true);
+  });
+
+  it.each(["yes", "no", "no, it's not working", "I clicked yes and nothing happened", "yes no"])(
+    "does not treat %j as a correction",
+    (text) => {
+      expect(isVoiceCorrection(text)).toBe(false);
+    },
+  );
 });

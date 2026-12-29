@@ -165,4 +165,17 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
   FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
 `,
   },
+  {
+    id: "0002_voice_answer_revisions",
+    sql: `
+ALTER TABLE questions
+  ADD COLUMN answered_by text NOT NULL DEFAULT 'user'
+    CHECK (answered_by IN ('user','voice','ai')),
+  ADD COLUMN issue_created boolean NOT NULL DEFAULT false;
+
+ALTER TABLE issue_sightings
+  ADD COLUMN question_id uuid REFERENCES questions(id) ON DELETE SET NULL;
+CREATE INDEX issue_sightings_question_idx ON issue_sightings (question_id);
+`,
+  },
 ];

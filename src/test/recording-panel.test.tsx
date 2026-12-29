@@ -15,6 +15,8 @@ const question: Question = {
   status: "open",
   answer: "",
   issue_id: null,
+  answered_by: "user",
+  issue_created: false,
   created_at: "2026-01-01T00:00:00Z",
 };
 
@@ -33,6 +35,7 @@ function state(overrides: Partial<RecorderState> = {}): RecorderState {
     voiceAnswers: true,
     readingQuestion: false,
     answerCheck: null,
+    lastVoiceAnswer: null,
     ...overrides,
   };
 }
@@ -89,5 +92,53 @@ describe("QuestionCard voice hints", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "Didn't catch a yes or no — tap Yes or No.",
     );
+  });
+
+  it("shows the recent voice answer and how to change it", () => {
+    const view = render(
+      <RecordingPanel
+        controller={controller()}
+        state={state({
+          lastVoiceAnswer: {
+            questionId: "question-1",
+            verdict: "yes",
+            at: Date.now(),
+          },
+        })}
+      />,
+    );
+    expect(screen.getByText("Answered yes by voice. Say “no” to change it.")).toBeInTheDocument();
+    view.rerender(
+      <RecordingPanel
+        controller={controller()}
+        state={state({
+          lastVoiceAnswer: {
+            questionId: "question-1",
+            verdict: "no",
+            at: Date.now(),
+            revised: true,
+          },
+        })}
+      />,
+    );
+    expect(
+      screen.getByText("Answer changed to no. Say another answer to change it."),
+    ).toBeInTheDocument();
+  });
+
+  it("hides an expired voice answer note", () => {
+    render(
+      <RecordingPanel
+        controller={controller()}
+        state={state({
+          lastVoiceAnswer: {
+            questionId: "question-1",
+            verdict: "yes",
+            at: Date.now() - 60_000,
+          },
+        })}
+      />,
+    );
+    expect(screen.queryByText(/Answered yes by voice/)).not.toBeInTheDocument();
   });
 });

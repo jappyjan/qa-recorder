@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { answerQuestion, checkMoment, transcribeSpeech } from "@/lib/ai.functions";
+import { checkMoment, transcribeSpeech, voiceAnswerQuestion } from "@/lib/ai.functions";
 import { runWaitingJobs } from "@/lib/recorder/ai-pipeline";
 import type { AiJob } from "@/lib/recorder/local-store";
 import { countJobs, deleteJob, listJobs, saveJob } from "@/lib/recorder/local-store";
 
 vi.mock("@/lib/ai.functions", () => ({
-  answerQuestion: vi.fn(),
   checkMoment: vi.fn(),
   transcribeSpeech: vi.fn(),
+  voiceAnswerQuestion: vi.fn(),
 }));
 
 vi.mock("@/lib/recorder/local-store", () => ({
@@ -17,18 +17,23 @@ vi.mock("@/lib/recorder/local-store", () => ({
   saveJob: vi.fn(),
 }));
 
-function speechJob(overrides: Partial<Extract<AiJob, { kind: "speech" }>> = {}) {
+type SpeechOverrides = Omit<Partial<Extract<AiJob, { kind: "speech" }>>, "answerQuestionId"> & {
+  answerQuestionId?: string | null;
+};
+
+function speechJob(overrides: SpeechOverrides = {}): Extract<AiJob, { kind: "speech" }> {
+  const { answerQuestionId = "question-1", ...rest } = overrides;
   return {
     id: 7,
     sessionId: "session-1",
-    kind: "speech" as const,
+    kind: "speech",
     startMs: 1000,
     endMs: 2000,
     audio: new Blob(["wav"]),
     full: null,
     transcribed: false,
-    answerQuestionId: "question-1",
-    ...overrides,
+    ...(answerQuestionId ? { answerQuestionId } : {}),
+    ...rest,
   };
 }
 
@@ -36,7 +41,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(transcribeSpeech).mockResolvedValue({ ok: true, text: "yes" });
   vi.mocked(checkMoment).mockResolvedValue({ ok: true });
-  vi.mocked(answerQuestion).mockResolvedValue(undefined);
+  vi.mocked(voiceAnswerQuestion).mockResolvedValue({ outcome: "answered", verdict: "yes" });
   vi.mocked(countJobs).mockResolvedValue(0);
 });
 
@@ -48,16 +53,128 @@ describe("voice answers in the AI pipeline", () => {
   ] as const)("settles %j without analysing the moment again", async (text, verdict) => {
     vi.mocked(listJobs).mockResolvedValue([speechJob()]);
     vi.mocked(transcribeSpeech).mockResolvedValue({ ok: true, text });
+    vi.mocked(voiceAnswerQuestion).mockResolvedValue({ outcome: "answered", verdict });
+    const onVoiceAnswered = vi.fn();
 
-    const result = await runWaitingJobs("session-1");
+    const result = await runWaitingJobs("session-1", undefined, { onVoiceAnswered });
 
     expect(result).toEqual({ left: 0, problem: null });
-    expect(answerQuestion).toHaveBeenCalledTimes(1);
-    expect(answerQuestion).toHaveBeenCalledWith({
+    expect(voiceAnswerQuestion).toHaveBeenCalledTimes(1);
+    expect(voiceAnswerQuestion).toHaveBeenCalledWith({
       data: { questionId: "question-1", verdict },
+    });
+    expect(onVoiceAnswered).toHaveBeenCalledWith({
+      questionId: "question-1",
+      verdict,
+      revised: false,
     });
     expect(checkMoment).not.toHaveBeenCalled();
     expect(deleteJob).toHaveBeenCalledWith(7);
+  });
+
+  it("reports a revised answer from the server hook", async () => {
+    vi.mocked(listJobs).mockResolvedValue([speechJob({ transcribed: true, text: "no wait, no" })]);
+    vi.mocked(voiceAnswerQuestion).mockResolvedValue({ outcome: "revised", verdict: "no" });
+    const onVoiceAnswered = vi.fn();
+
+    const result = await runWaitingJobs("session-1", undefined, { onVoiceAnswered });
+
+    expect(result).toEqual({ left: 0, problem: null });
+    expect(voiceAnswerQuestion).toHaveBeenCalledWith({
+      data: { questionId: "question-1", verdict: "no" },
+    });
+    expect(onVoiceAnswered).toHaveBeenCalledWith({
+      questionId: "question-1",
+      verdict: "no",
+      revised: true,
+    });
+    expect(checkMoment).not.toHaveBeenCalled();
+  });
+
+  it("treats an unchanged answer as a normal voice answer", async () => {
+    vi.mocked(listJobs).mockResolvedValue([speechJob({ transcribed: true, text: "yes" })]);
+    vi.mocked(voiceAnswerQuestion).mockResolvedValue({ outcome: "unchanged", verdict: "yes" });
+    const onVoiceAnswered = vi.fn();
+
+    const result = await runWaitingJobs("session-1", undefined, { onVoiceAnswered });
+
+    expect(result).toEqual({ left: 0, problem: null });
+    expect(onVoiceAnswered).toHaveBeenCalledWith({
+      questionId: "question-1",
+      verdict: "yes",
+      revised: false,
+    });
+    expect(checkMoment).not.toHaveBeenCalled();
+    expect(deleteJob).toHaveBeenCalledWith(7);
+  });
+
+  it("does not hook or re-check when the question was answered elsewhere", async () => {
+    vi.mocked(listJobs).mockResolvedValue([speechJob({ transcribed: true, text: "yes" })]);
+    vi.mocked(voiceAnswerQuestion).mockResolvedValue({
+      outcome: "already-answered",
+      verdict: "yes",
+    });
+    const onVoiceAnswered = vi.fn();
+
+    const result = await runWaitingJobs("session-1", undefined, { onVoiceAnswered });
+
+    expect(result).toEqual({ left: 0, problem: null });
+    expect(onVoiceAnswered).not.toHaveBeenCalled();
+    expect(checkMoment).not.toHaveBeenCalled();
+    expect(deleteJob).toHaveBeenCalledWith(7);
+  });
+
+  it("aims a correction cue at the recent voice answer while a new question is open", async () => {
+    vi.mocked(listJobs).mockResolvedValue([
+      speechJob({
+        transcribed: true,
+        text: "yes, actually no, it's expected",
+        answerQuestionId: "question-new",
+        reviseQuestionId: "question-old",
+      }),
+    ]);
+    vi.mocked(voiceAnswerQuestion).mockResolvedValue({ outcome: "revised", verdict: "no" });
+
+    await runWaitingJobs("session-1");
+
+    expect(voiceAnswerQuestion).toHaveBeenCalledWith({
+      data: { questionId: "question-old", verdict: "no" },
+    });
+  });
+
+  it("aims a plain answer at the open question rather than the old one", async () => {
+    vi.mocked(listJobs).mockResolvedValue([
+      speechJob({
+        transcribed: true,
+        text: "yes",
+        answerQuestionId: "question-new",
+        reviseQuestionId: "question-old",
+      }),
+    ]);
+
+    await runWaitingJobs("session-1");
+
+    expect(voiceAnswerQuestion).toHaveBeenCalledWith({
+      data: { questionId: "question-new", verdict: "yes" },
+    });
+  });
+
+  it("uses the recent question when it is the only target", async () => {
+    vi.mocked(listJobs).mockResolvedValue([
+      speechJob({
+        transcribed: true,
+        text: "no",
+        answerQuestionId: null,
+        reviseQuestionId: "question-old",
+      }),
+    ]);
+    vi.mocked(voiceAnswerQuestion).mockResolvedValue({ outcome: "revised", verdict: "no" });
+
+    await runWaitingJobs("session-1");
+
+    expect(voiceAnswerQuestion).toHaveBeenCalledWith({
+      data: { questionId: "question-old", verdict: "no" },
+    });
   });
 
   it("keeps the normal checks for ambiguous speech and reports it as unclear", async () => {
@@ -71,7 +188,7 @@ describe("voice answers in the AI pipeline", () => {
     const result = await runWaitingJobs("session-1", undefined, { onVoiceUnclear });
 
     expect(result).toEqual({ left: 0, problem: null });
-    expect(answerQuestion).not.toHaveBeenCalled();
+    expect(voiceAnswerQuestion).not.toHaveBeenCalled();
     expect(checkMoment).toHaveBeenCalledTimes(1);
     expect(onVoiceUnclear).toHaveBeenCalledWith("question-1");
     expect(vi.mocked(checkMoment).mock.invocationCallOrder[0]).toBeLessThan(
@@ -99,7 +216,11 @@ describe("voice answers in the AI pipeline", () => {
   });
 
   it("keeps the old check path for a legacy transcribed job without saved text", async () => {
-    const legacy = speechJob({ transcribed: true });
+    const legacy = speechJob({
+      transcribed: true,
+      answerQuestionId: null,
+      reviseQuestionId: "question-old",
+    });
     expect("text" in legacy).toBe(false);
     vi.mocked(listJobs).mockResolvedValue([legacy]);
 
@@ -107,7 +228,7 @@ describe("voice answers in the AI pipeline", () => {
 
     expect(result).toEqual({ left: 0, problem: null });
     expect(transcribeSpeech).not.toHaveBeenCalled();
-    expect(answerQuestion).not.toHaveBeenCalled();
+    expect(voiceAnswerQuestion).not.toHaveBeenCalled();
     expect(checkMoment).toHaveBeenCalledTimes(1);
     expect(deleteJob).toHaveBeenCalledWith(7);
   });
@@ -121,7 +242,7 @@ describe("voice answers in the AI pipeline", () => {
 
     expect(result).toEqual({ left: 0, problem: null });
     expect(onVoiceUnclear).toHaveBeenCalledWith("question-1");
-    expect(answerQuestion).not.toHaveBeenCalled();
+    expect(voiceAnswerQuestion).not.toHaveBeenCalled();
     expect(checkMoment).not.toHaveBeenCalled();
   });
 
@@ -134,9 +255,9 @@ describe("voice answers in the AI pipeline", () => {
       saved = value;
       return 1;
     });
-    vi.mocked(answerQuestion)
+    vi.mocked(voiceAnswerQuestion)
       .mockRejectedValueOnce(new Error("offline"))
-      .mockResolvedValue(undefined);
+      .mockResolvedValue({ outcome: "unchanged", verdict: "yes" });
 
     const first = await runWaitingJobs("session-1");
 
@@ -150,8 +271,8 @@ describe("voice answers in the AI pipeline", () => {
 
     expect(second).toEqual({ left: 0, problem: null });
     expect(transcribeSpeech).toHaveBeenCalledTimes(1);
-    expect(answerQuestion).toHaveBeenCalledTimes(2);
-    expect(answerQuestion).toHaveBeenLastCalledWith({
+    expect(voiceAnswerQuestion).toHaveBeenCalledTimes(2);
+    expect(voiceAnswerQuestion).toHaveBeenLastCalledWith({
       data: { questionId: "question-1", verdict: "yes" },
     });
     expect(checkMoment).not.toHaveBeenCalled();
@@ -159,13 +280,16 @@ describe("voice answers in the AI pipeline", () => {
   });
 
   it("does not transcribe again for an already transcribed voice answer", async () => {
-    vi.mocked(listJobs).mockResolvedValue([speechJob({ transcribed: true, text: "Nope." })]);
+    vi.mocked(listJobs).mockResolvedValue([
+      speechJob({ transcribed: true, text: "Nope.", reviseQuestionId: "question-old" }),
+    ]);
+    vi.mocked(voiceAnswerQuestion).mockResolvedValue({ outcome: "revised", verdict: "no" });
 
     const result = await runWaitingJobs("session-1");
 
     expect(result).toEqual({ left: 0, problem: null });
     expect(transcribeSpeech).not.toHaveBeenCalled();
-    expect(answerQuestion).toHaveBeenCalledWith({
+    expect(voiceAnswerQuestion).toHaveBeenCalledWith({
       data: { questionId: "question-1", verdict: "no" },
     });
     expect(checkMoment).not.toHaveBeenCalled();

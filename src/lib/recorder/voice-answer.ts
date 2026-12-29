@@ -88,10 +88,24 @@ const SKIP_PATTERNS = [
   /^skip(?:\s+(?:it|this|that|this one|that one|the question|this question|for now|please|it please|this one please))*$/,
 ];
 
-/** Returns "yes", "no" or "skipped" only when the whole utterance is a clear answer. */
-export function parseVoiceAnswer(text: string): VoiceVerdict | null {
-  const phrase = normalize(text);
-  if (!phrase) return null;
+const CORRECTION_CUE =
+  /\b(?:let me correct that|scratch that|make that|correction|i meant|i mean|actually|sorry|wait)\b/;
+const CORRECTION_ALL = new RegExp(CORRECTION_CUE.source, "g");
+
+function afterLastCorrectionCue(phrase: string): string | null {
+  let end = -1;
+  for (const match of phrase.matchAll(CORRECTION_ALL)) {
+    end = match.index + match[0].length;
+  }
+  return end < 0 ? null : phrase.slice(end).trim();
+}
+
+/** Explicit correction language, used to aim a correction at a recent voice answer. */
+export function isVoiceCorrection(text: string): boolean {
+  return CORRECTION_CUE.test(normalize(text));
+}
+
+function parseStrict(phrase: string): VoiceVerdict | null {
   if (YES_WORDS.has(phrase)) return "yes";
   if (NO_WORDS.has(phrase)) return "no";
   if (SKIP_WORDS.has(phrase)) return "skipped";
@@ -99,4 +113,16 @@ export function parseVoiceAnswer(text: string): VoiceVerdict | null {
   if (NO_PATTERNS.some((pattern) => pattern.test(phrase))) return "no";
   if (SKIP_PATTERNS.some((pattern) => pattern.test(phrase))) return "skipped";
   return null;
+}
+
+/** Returns "yes", "no" or "skipped" only when the whole utterance is a clear answer. */
+export function parseVoiceAnswer(text: string): VoiceVerdict | null {
+  const phrase = normalize(text);
+  if (!phrase) return null;
+  const direct = parseStrict(phrase);
+  if (direct) return direct;
+  // Keep only what follows the last correction cue, then require a strict answer there.
+  const rest = afterLastCorrectionCue(phrase);
+  if (!rest) return null;
+  return parseStrict(rest);
 }

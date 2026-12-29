@@ -43,6 +43,8 @@ export type AiJob =
       text?: string;
       /** Open question this clip may answer by voice. */
       answerQuestionId?: string;
+      /** Recent voice-answered question this clip may correct. */
+      reviseQuestionId?: string;
     };
 
 let opened: Promise<IDBDatabase> | undefined;

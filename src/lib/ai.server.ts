@@ -25,10 +25,12 @@ import {
   assertSessionOwned,
   claimQuestion,
   createIssueRecord,
+  getQuestionAnswerState,
   getSessionBundle,
   linkQuestionToIssue,
   mergeIssueRecords,
   reopenQuestion,
+  revertVoiceAnswer,
   updateIssueRecord,
 } from "./data.server";
 import { getSql, toNumber } from "./db.server";
@@ -101,6 +103,7 @@ interface SettleOptions {
   issueId?: string;
   /** The moment that confirmed the question (AI speech/picture check), if any. */
   confirmation?: ConfirmationMoment;
+  answeredBy?: "user" | "voice" | "ai";
 }
 
 function sameMoment(a: MomentPlace, b: MomentPlace): boolean {
@@ -121,7 +124,13 @@ export async function settleQuestion(
   options: SettleOptions = {},
 ): Promise<string | null> {
   // Claiming the row first keeps a click and a spoken answer from both creating an issue.
-  const question = await claimQuestion(userId, questionId, verdict, options.answer ?? "");
+  const question = await claimQuestion(
+    userId,
+    questionId,
+    verdict,
+    options.answer ?? "",
+    options.answeredBy ?? "user",
+  );
   if (!question || verdict !== "yes") return null;
 
   try {
@@ -140,6 +149,7 @@ export async function settleQuestion(
     const sessionId = question.session_id;
     let issueId =
       options.issueId ?? (await findSameIssue(userId, sessionId, finding, questionMoment.atMs));
+    const createdIssue = !issueId;
     if (issueId) {
       const sightings: Parameters<typeof addSightingRecords>[1] = [];
       if (confirmation && sameMoment(questionMoment, confirmation)) {
@@ -153,6 +163,7 @@ export async function settleQuestion(
           note: confirmation.note || findingNote,
           region: confirmation.region as Json | null,
           screenshotPath: confirmation.screenshotPath,
+          questionId,
         });
       } else {
         sightings.push({
@@ -164,6 +175,7 @@ export async function settleQuestion(
           note: findingNote,
           region: questionMoment.region as Json | null,
           screenshotPath: questionMoment.screenshotPath,
+          questionId,
         });
         if (confirmation) {
           sightings.push({
@@ -175,6 +187,7 @@ export async function settleQuestion(
             note: confirmation.note || findingNote,
             region: confirmation.region as Json | null,
             screenshotPath: confirmation.screenshotPath,
+            questionId,
           });
         }
       }
@@ -201,16 +214,48 @@ export async function settleQuestion(
             note: confirmation.note || findingNote,
             region: confirmation.region as Json | null,
             screenshotPath: confirmation.screenshotPath,
+            questionId,
           },
         ]);
       }
     }
-    await linkQuestionToIssue(userId, questionId, issueId);
+    await linkQuestionToIssue(userId, questionId, issueId, createdIssue);
     return issueId;
   } catch (failure) {
     await reopenQuestion(userId, questionId);
     throw failure;
   }
+}
+
+export type VoiceAnswerOutcome = "answered" | "revised" | "unchanged" | "already-answered";
+
+export interface VoiceAnswerResult {
+  outcome: VoiceAnswerOutcome;
+  verdict: "yes" | "no" | "skipped";
+}
+
+/** Applies a spoken verdict, revising a previous voice answer when needed. */
+export async function answerVoiceQuestion(
+  userId: string,
+  questionId: string,
+  verdict: "yes" | "no" | "skipped",
+): Promise<VoiceAnswerResult> {
+  const current = await getQuestionAnswerState(userId, questionId);
+  if (!current) return { outcome: "already-answered", verdict };
+  if (current.status === "open") {
+    await settleQuestion(userId, questionId, verdict, { answeredBy: "voice" });
+    return { outcome: "answered", verdict };
+  }
+  if (current.answeredBy !== "voice") {
+    return { outcome: "already-answered", verdict: current.status };
+  }
+  if (current.status === verdict) {
+    return { outcome: "unchanged", verdict };
+  }
+  const previous = await revertVoiceAnswer(userId, questionId);
+  if (!previous) return { outcome: "already-answered", verdict: current.status };
+  await settleQuestion(userId, questionId, verdict, { answeredBy: "voice" });
+  return { outcome: "revised", verdict };
 }
 
 function issueFields(finding: Finding) {
@@ -415,6 +460,7 @@ export async function analyseMoment(userId: string, moment: Moment) {
     const where = await place(region);
     await settleQuestion(userId, entry.id, "yes", {
       answer: note,
+      answeredBy: "ai",
       confirmation: {
         source: where.source,
         atMs: where.atMs,
@@ -433,7 +479,10 @@ export async function analyseMoment(userId: string, moment: Moment) {
       if (answer.verdict === "yes") await confirm(entry, answer.note, null);
       else {
         settled.add(entry.ref);
-        await settleQuestion(userId, entry.id, "no", { answer: answer.note });
+        await settleQuestion(userId, entry.id, "no", {
+          answer: answer.note,
+          answeredBy: "ai",
+        });
       }
     }
   }

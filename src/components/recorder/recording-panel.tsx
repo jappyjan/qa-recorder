@@ -8,7 +8,9 @@ import { Switch } from "@/components/ui/switch";
 import { formatTime, parseRegion, type Question } from "@/lib/domain";
 import { PROBLEM_TEXT } from "@/lib/recorder/ai-pipeline";
 import {
+  VOICE_CORRECTION_WINDOW_MS,
   WARNING_AT_MS,
+  type LastVoiceAnswer,
   type RecorderController,
   type RecorderState,
 } from "@/lib/recorder/controller";
@@ -24,6 +26,14 @@ function useRecordingTime(controller: RecorderController) {
   return time;
 }
 
+function lastVoiceAnswerText(answer: LastVoiceAnswer): string {
+  const word = answer.verdict === "skipped" ? "skip" : answer.verdict;
+  if (answer.revised) return `Answer changed to ${word}. Say another answer to change it.`;
+  if (answer.verdict === "skipped") return "Skipped by voice. Say yes or no to change it.";
+  const other = answer.verdict === "yes" ? "no" : "yes";
+  return `Answered ${answer.verdict} by voice. Say “${other}” to change it.`;
+}
+
 /** Everything needed while testing; shown in the floating window and on the recording page. */
 export function RecordingPanel({
   controller,
@@ -36,6 +46,11 @@ export function RecordingPanel({
   const [marked, setMarked] = useState(false);
   const paused = state.phase === "paused";
   const question = state.questions[0];
+  const lastAnswer = state.lastVoiceAnswer;
+  const lastAnswerNote =
+    lastAnswer && Date.now() - lastAnswer.at <= VOICE_CORRECTION_WINDOW_MS
+      ? lastVoiceAnswerText(lastAnswer)
+      : null;
 
   async function mark() {
     try {
@@ -89,6 +104,11 @@ export function RecordingPanel({
       {state.problem && (
         <p role="status" className="border-b bg-secondary px-4 py-2">
           {PROBLEM_TEXT[state.problem]}
+        </p>
+      )}
+      {lastAnswerNote && (
+        <p role="status" className="border-b bg-secondary px-4 py-2 text-xs">
+          {lastAnswerNote}
         </p>
       )}
 

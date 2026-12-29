@@ -68,6 +68,8 @@ export interface Question {
   status: "open" | "skipped" | "yes" | "no";
   answer: string;
   issue_id: string | null;
+  answered_by: "user" | "voice" | "ai";
+  issue_created: boolean;
   created_at: string;
 }
 

@@ -57,7 +57,10 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       "transcript_segments",
     ]);
     const migrations = await sql<{ id: string }[]>`SELECT id FROM schema_migrations`;
-    expect(migrations.map((m) => m.id)).toContain("0001_initial_schema");
+    expect(migrations.map((m) => m.id)).toEqual([
+      "0001_initial_schema",
+      "0002_voice_answer_revisions",
+    ]);
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
       WHERE relname IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'public')
@@ -506,5 +509,296 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       vi.unstubAllGlobals();
       delete process.env["DEEPSEEK_API_KEY"];
     }
+  });
+
+  it("reverses and reapplies voice answers without duplicating issues", async () => {
+    const { answerVoiceQuestion } = await import("@/lib/ai.server");
+    const sql = await getSql();
+    const sessionId = await data.createSessionRecord(USER_A, {
+      title: "Voice revisions",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const candidate = {
+      title: "Broken button",
+      description: "details",
+      type: "functional",
+      severity: "high",
+      confidence: 0.5,
+      source: "picture",
+      quote: "q",
+    };
+    const insertQuestion = async () => {
+      const rows = await sql<{ id: string }[]>`
+        INSERT INTO questions (session_id, question, candidate, at_ms)
+        VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100)
+        RETURNING id
+      `;
+      return rows[0]!.id;
+    };
+    const questionId = await insertQuestion();
+    const questions = async () => (await data.getSessionBundle(USER_A, sessionId))!.questions;
+    const issues = async () => (await data.getSessionBundle(USER_A, sessionId))!.issues;
+
+    expect(await answerVoiceQuestion(USER_A, questionId, "yes")).toEqual({
+      outcome: "answered",
+      verdict: "yes",
+    });
+    const firstQuestion = (await questions())[0]!;
+    expect(firstQuestion).toMatchObject({
+      status: "yes",
+      answered_by: "voice",
+      issue_created: true,
+    });
+    expect(firstQuestion.issue_id).toBeTruthy();
+    const firstIssueId = firstQuestion.issue_id!;
+    expect(await issues()).toHaveLength(1);
+
+    expect(await answerVoiceQuestion(USER_A, questionId, "no")).toEqual({
+      outcome: "revised",
+      verdict: "no",
+    });
+    expect(await issues()).toHaveLength(0);
+    expect((await questions())[0]).toMatchObject({
+      status: "no",
+      answered_by: "voice",
+      issue_id: null,
+      issue_created: false,
+    });
+
+    expect(await answerVoiceQuestion(USER_A, questionId, "yes")).toEqual({
+      outcome: "revised",
+      verdict: "yes",
+    });
+    const secondQuestion = (await questions())[0]!;
+    expect(secondQuestion.issue_id).toBeTruthy();
+    expect(secondQuestion.issue_id).not.toBe(firstIssueId);
+    expect(secondQuestion.issue_created).toBe(true);
+    expect(await issues()).toHaveLength(1);
+
+    expect(await answerVoiceQuestion(USER_A, questionId, "yes")).toEqual({
+      outcome: "unchanged",
+      verdict: "yes",
+    });
+    expect(await issues()).toHaveLength(1);
+  });
+
+  it("removes only the voice answer's sighting when attached to an existing issue", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const fetchMock = vi.fn(async () =>
+      Response.json({
+        choices: [
+          { message: { content: JSON.stringify({ same_as: "I1" }) }, finish_reason: "stop" },
+        ],
+        usage: { prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 10, completion_tokens: 5 },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { answerVoiceQuestion } = await import("@/lib/ai.server");
+      const sql = await getSql();
+      const sessionId = await data.createSessionRecord(USER_A, {
+        title: "Voice attach revision",
+        brief: "",
+        language: "en",
+        surface: null,
+      });
+      const existing = await data.createIssueRecord(USER_A, {
+        sessionId,
+        title: "Broken button",
+        description: "details",
+        source: "picture",
+        severity: "high",
+        type: "functional",
+        atMs: 100,
+      });
+      await data.addSightingRecords(USER_A, [
+        {
+          sessionId,
+          issueId: existing.id,
+          source: "picture",
+          atMs: 50,
+          note: "kept sighting",
+        },
+      ]);
+      const candidate = {
+        title: "Broken button",
+        description: "details",
+        type: "functional",
+        severity: "high",
+        confidence: 0.5,
+        source: "picture",
+        quote: "q",
+      };
+      const rows = await sql<{ id: string }[]>`
+        INSERT INTO questions (session_id, question, candidate, at_ms)
+        VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100)
+        RETURNING id
+      `;
+      const questionId = rows[0]!.id;
+
+      expect(await answerVoiceQuestion(USER_A, questionId, "yes")).toEqual({
+        outcome: "answered",
+        verdict: "yes",
+      });
+      const questionAfterYes = await sql<
+        { issue_id: string | null; issue_created: boolean; answered_by: string }[]
+      >`SELECT issue_id, issue_created, answered_by FROM questions WHERE id = ${questionId}::uuid`;
+      expect(questionAfterYes[0]).toEqual({
+        issue_id: existing.id,
+        issue_created: false,
+        answered_by: "voice",
+      });
+      const questionSightings = async () =>
+        (
+          await sql<{ count: number }[]>`
+            SELECT count(*)::int AS count FROM issue_sightings
+            WHERE question_id = ${questionId}::uuid
+          `
+        )[0]!.count;
+      const issueSightings = async () =>
+        (
+          await sql<{ count: number }[]>`
+            SELECT count(*)::int AS count FROM issue_sightings
+            WHERE issue_id = ${existing.id}::uuid
+          `
+        )[0]!.count;
+      expect(await questionSightings()).toBe(1);
+      expect(await issueSightings()).toBe(2);
+
+      expect(await answerVoiceQuestion(USER_A, questionId, "no")).toEqual({
+        outcome: "revised",
+        verdict: "no",
+      });
+      expect(await questionSightings()).toBe(0);
+      expect(await issueSightings()).toBe(1);
+      const bundle = await data.getSessionBundle(USER_A, sessionId);
+      expect(bundle?.issues.find((issue) => issue.id === existing.id)?.status).toBe("open");
+      expect(bundle?.questions[0]).toMatchObject({
+        status: "no",
+        issue_id: null,
+        answered_by: "voice",
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("does not let voice revise button or AI answers and scopes revisions to the owner", async () => {
+    const { answerVoiceQuestion, settleQuestion } = await import("@/lib/ai.server");
+    const sql = await getSql();
+    const sessionId = await data.createSessionRecord(USER_A, {
+      title: "Protected answers",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const candidate = {
+      title: "Broken button",
+      description: "details",
+      type: "functional",
+      severity: "high",
+      confidence: 0.5,
+      source: "picture",
+      quote: "q",
+    };
+    const insertQuestion = async () => {
+      const rows = await sql<{ id: string }[]>`
+        INSERT INTO questions (session_id, question, candidate, at_ms)
+        VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100)
+        RETURNING id
+      `;
+      return rows[0]!.id;
+    };
+    const question = async (id: string) => {
+      const rows = await sql<
+        { status: string; answered_by: string; issue_id: string | null }[]
+      >`SELECT status, answered_by, issue_id FROM questions WHERE id = ${id}::uuid`;
+      return rows[0]!;
+    };
+
+    const buttonQuestion = await insertQuestion();
+    const buttonIssue = await settleQuestion(USER_A, buttonQuestion, "yes");
+    expect(buttonIssue).toBeTruthy();
+    expect(await answerVoiceQuestion(USER_A, buttonQuestion, "no")).toEqual({
+      outcome: "already-answered",
+      verdict: "yes",
+    });
+    expect(await question(buttonQuestion)).toEqual({
+      status: "yes",
+      answered_by: "user",
+      issue_id: buttonIssue,
+    });
+
+    const aiQuestion = await insertQuestion();
+    await settleQuestion(USER_A, aiQuestion, "no", { answeredBy: "ai" });
+    expect(await answerVoiceQuestion(USER_A, aiQuestion, "yes")).toEqual({
+      outcome: "already-answered",
+      verdict: "no",
+    });
+    expect(await question(aiQuestion)).toMatchObject({
+      status: "no",
+      answered_by: "ai",
+    });
+
+    const voiceQuestion = await insertQuestion();
+    await answerVoiceQuestion(USER_A, voiceQuestion, "no");
+    expect(await answerVoiceQuestion(USER_B, voiceQuestion, "yes")).toEqual({
+      outcome: "already-answered",
+      verdict: "yes",
+    });
+    expect(await data.revertVoiceAnswer(USER_B, voiceQuestion)).toBeNull();
+    expect(await question(voiceQuestion)).toMatchObject({
+      status: "no",
+      answered_by: "voice",
+    });
+  });
+
+  it("keeps a created issue as dismissed when a sent export blocks deleting it", async () => {
+    const { answerVoiceQuestion } = await import("@/lib/ai.server");
+    const sql = await getSql();
+    const sessionId = await data.createSessionRecord(USER_A, {
+      title: "Voice sent export",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const candidate = {
+      title: "Broken button",
+      description: "details",
+      type: "functional",
+      severity: "high",
+      confidence: 0.5,
+      source: "picture",
+      quote: "q",
+    };
+    const rows = await sql<{ id: string }[]>`
+      INSERT INTO questions (session_id, question, candidate, at_ms)
+      VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100)
+      RETURNING id
+    `;
+    const questionId = rows[0]!.id;
+    await answerVoiceQuestion(USER_A, questionId, "yes");
+    const bundle = await data.getSessionBundle(USER_A, sessionId);
+    const issueId = bundle!.questions[0]!.issue_id!;
+    const claim = await data.claimIssueExport(USER_A, issueId, "github", "me/app", "me/app");
+    await data.markIssueExportSent(USER_A, claim.row!.id, {
+      ref: "#1",
+      url: "https://example.com/1",
+    });
+
+    expect(await answerVoiceQuestion(USER_A, questionId, "no")).toEqual({
+      outcome: "revised",
+      verdict: "no",
+    });
+    const after = await data.getSessionBundle(USER_A, sessionId);
+    expect(after?.issues.find((issue) => issue.id === issueId)?.status).toBe("dismissed");
+    expect(after?.questions[0]).toMatchObject({
+      status: "no",
+      answered_by: "voice",
+      issue_id: null,
+    });
   });
 });

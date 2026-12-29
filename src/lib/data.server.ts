@@ -98,6 +98,8 @@ function mapQuestion(row: Raw): Question {
     status: str(row["status"], "open") as Question["status"],
     answer: str(row["answer"]),
     issue_id: nullableStr(row["issue_id"]),
+    answered_by: str(row["answered_by"], "user") as Question["answered_by"],
+    issue_created: Boolean(row["issue_created"]),
     created_at: str(row["created_at"]),
   };
 }
@@ -504,6 +506,7 @@ export async function addSightingRecords(
     note?: string;
     region?: Json | null;
     screenshotPath?: string | null;
+    questionId?: string | null;
   }[],
 ): Promise<void> {
   if (sightings.length === 0) return;
@@ -512,11 +515,11 @@ export async function addSightingRecords(
     for (const sighting of sightings) {
       const rows = await tx<{ id: string }[]>`
         INSERT INTO issue_sightings (
-          session_id, issue_id, source, at_ms, quote, note, region, screenshot_path
+          session_id, issue_id, source, at_ms, quote, note, region, screenshot_path, question_id
         )
         SELECT i.session_id, i.id, ${sighting.source}, ${sighting.atMs}, ${sighting.quote ?? ""},
           ${sighting.note ?? ""}, ${sighting.region != null ? tx.json(sighting.region) : null},
-          ${sighting.screenshotPath ?? null}
+          ${sighting.screenshotPath ?? null}, ${sighting.questionId ?? null}
         FROM issues i
         JOIN sessions s ON s.id = i.session_id
         WHERE i.id = ${sighting.issueId}::uuid
@@ -668,17 +671,103 @@ export async function getQuestionForUser(
   return row ? { question: str(row["question"]), session_id: str(row["session_id"]) } : null;
 }
 
+export interface QuestionAnswerState {
+  status: Question["status"];
+  answeredBy: Question["answered_by"];
+}
+
+export async function getQuestionAnswerState(
+  userId: string,
+  questionId: string,
+): Promise<QuestionAnswerState | null> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT q.status, q.answered_by FROM questions q
+    JOIN sessions s ON s.id = q.session_id
+    WHERE q.id = ${questionId}::uuid AND s.user_id = ${userId}
+    LIMIT 1
+  `;
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    status: str(row["status"], "open") as Question["status"],
+    answeredBy: str(row["answered_by"], "user") as Question["answered_by"],
+  };
+}
+
+/** Undoes a voice answer so it can be corrected; returns the old verdict or null. */
+export async function revertVoiceAnswer(
+  userId: string,
+  questionId: string,
+): Promise<Question["status"] | null> {
+  const sql = await getSql();
+  return sql.begin(async (tx) => {
+    const rows = await tx<Raw[]>`
+      SELECT q.* FROM questions q
+      JOIN sessions s ON s.id = q.session_id
+      WHERE q.id = ${questionId}::uuid AND s.user_id = ${userId}
+      FOR UPDATE OF q
+    `;
+    const row = rows[0];
+    if (!row) return null;
+    const question = mapQuestion(row);
+    if (question.answered_by !== "voice" || question.status === "open") return null;
+    const oldStatus = question.status;
+    if (oldStatus === "yes" && question.issue_id) {
+      if (question.issue_created) {
+        const sent = await tx<{ id: string }[]>`
+          SELECT id FROM issue_exports
+          WHERE issue_id = ${question.issue_id}::uuid AND status = 'sent'
+          LIMIT 1
+        `;
+        const linked = await tx<{ id: string }[]>`
+          SELECT id FROM questions
+          WHERE issue_id = ${question.issue_id}::uuid AND id <> ${questionId}::uuid
+          LIMIT 1
+        `;
+        if (sent[0] || linked[0]) {
+          await tx`
+            UPDATE issues SET status = 'dismissed' WHERE id = ${question.issue_id}::uuid
+          `;
+          await tx`
+            DELETE FROM issue_sightings
+            WHERE question_id = ${questionId}::uuid
+              AND issue_id = ${question.issue_id}::uuid
+          `;
+        } else {
+          await tx`DELETE FROM issues WHERE id = ${question.issue_id}::uuid`;
+        }
+      } else {
+        await tx`
+          DELETE FROM issue_sightings
+          WHERE question_id = ${questionId}::uuid
+            AND issue_id = ${question.issue_id}::uuid
+        `;
+      }
+    }
+    await tx`
+      UPDATE questions
+      SET status = 'open', answer = '', issue_id = NULL, issue_created = false,
+          answered_by = 'user'
+      WHERE id = ${questionId}::uuid
+    `;
+    return oldStatus;
+  });
+}
+
 /** Claims an open/skipped question for a verdict; returns the full question row or null. */
 export async function claimQuestion(
   userId: string,
   questionId: string,
   verdict: "yes" | "no" | "skipped",
   answer = "",
+  answeredBy: Question["answered_by"] = "user",
 ): Promise<Question | null> {
   const sql = await getSql();
   const rows = await sql<Raw[]>`
     UPDATE questions q
-    SET status = ${verdict}, answer = ${answer}
+    SET status = ${verdict}, answer = ${answer}, answered_by = ${answeredBy},
+        issue_created = false
     WHERE q.id = ${questionId}::uuid
       AND q.status IN ('open', 'skipped')
       AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id AND s.user_id = ${userId})
@@ -691,10 +780,11 @@ export async function linkQuestionToIssue(
   userId: string,
   questionId: string,
   issueId: string,
+  created = false,
 ): Promise<void> {
   const sql = await getSql();
   const rows = await sql<{ id: string }[]>`
-    UPDATE questions q SET issue_id = ${issueId}::uuid
+    UPDATE questions q SET issue_id = ${issueId}::uuid, issue_created = ${created}
     WHERE q.id = ${questionId}::uuid
       AND EXISTS (
         SELECT 1 FROM sessions s WHERE s.id = q.session_id AND s.user_id = ${userId}

@@ -24,9 +24,10 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 
 ## Schema and migrations
 
-- Schema lives in `src/lib/migrations.server.ts` (one initial migration, 9 app tables; no
-  `app_owners`, no RLS, no `auth`/`storage` schemas, no `add_session_usage` RPC). `user_id` is
-  `text`; the old `drizzle/` directory and Drizzle dependencies were removed.
+- Schema lives in `src/lib/migrations.server.ts` (`0001_initial_schema` with 9 app tables, plus
+  `0002_voice_answer_revisions` for reversible voice answers; no `app_owners`, no RLS, no
+  `auth`/`storage` schemas, no `add_session_usage` RPC). `user_id` is `text`; the old `drizzle/`
+  directory and Drizzle dependencies were removed.
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first
   request) and every query awaits the same idempotent promise, so a briefly unavailable DB at boot

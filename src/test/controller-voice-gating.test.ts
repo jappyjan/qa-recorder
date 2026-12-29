@@ -1,20 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+interface Hooks {
+  onVoiceUnclear?: (questionId: string) => void;
+  onVoiceAnswered?: (answer: {
+    questionId: string;
+    verdict: "yes" | "no" | "skipped";
+    revised: boolean;
+  }) => void;
+}
+
 const mocks = vi.hoisted(() => ({
   add: vi.fn(async (..._args: unknown[]) => undefined),
   onProblem: null as null | ((problem: unknown) => void),
-  hooks: null as null | { onVoiceUnclear?: (questionId: string) => void },
+  hooks: null as null | {
+    onVoiceUnclear?: (questionId: string) => void;
+    onVoiceAnswered?: (answer: {
+      questionId: string;
+      verdict: "yes" | "no" | "skipped";
+      revised: boolean;
+    }) => void;
+  },
 }));
 
 vi.mock("@/lib/recorder/ai-pipeline", () => ({
   AiPipeline: class {
     add = mocks.add;
     finish = vi.fn(async () => undefined);
-    constructor(
-      _onDone: () => void,
-      onProblem: (problem: unknown) => void,
-      hooks: { onVoiceUnclear?: (questionId: string) => void },
-    ) {
+    constructor(_onDone: () => void, onProblem: (problem: unknown) => void, hooks: Hooks) {
       mocks.onProblem = onProblem;
       mocks.hooks = hooks;
     }
@@ -23,7 +35,7 @@ vi.mock("@/lib/recorder/ai-pipeline", () => ({
 }));
 
 vi.mock("@/lib/ai.functions", () => ({
-  answerQuestion: vi.fn(),
+  answerQuestion: vi.fn(async () => undefined),
   speakQuestion: vi.fn(),
   summarise: vi.fn(),
 }));
@@ -31,7 +43,7 @@ vi.mock("@/lib/ai.functions", () => ({
 vi.mock("@/lib/session.functions", () => ({
   addMarker: vi.fn(),
   createSession: vi.fn(),
-  getLiveState: vi.fn(),
+  getLiveState: vi.fn(async () => ({ issues: [], questions: [] })),
   setSessionStatus: vi.fn(),
 }));
 
@@ -49,7 +61,11 @@ vi.mock("@/lib/recorder/finalise", () => ({
   finaliseRecording: vi.fn(),
 }));
 
-import { RecorderController, type RecorderState } from "@/lib/recorder/controller";
+import {
+  RecorderController,
+  VOICE_CORRECTION_WINDOW_MS,
+  type RecorderState,
+} from "@/lib/recorder/controller";
 import type { Question } from "@/lib/domain";
 
 interface Internals {
@@ -72,6 +88,8 @@ const question: Question = {
   status: "open",
   answer: "",
   issue_id: null,
+  answered_by: "user",
+  issue_created: false,
   created_at: "2026-01-01T00:00:00Z",
 };
 
@@ -91,11 +109,17 @@ function setup(language: string | null, voiceOn: boolean, detector: unknown = {}
   return { controller, internals };
 }
 
-async function heardJob(language: string | null, voiceOn: boolean, detector?: unknown) {
+async function heardJob(
+  language: string | null,
+  voiceOn: boolean,
+  detector?: unknown,
+  state: Partial<RecorderState> = {},
+) {
   const { controller, internals } = setup(language, voiceOn, detector);
+  internals.state = { ...internals.state, ...state };
   await internals.heard({ samples: new Float32Array(0), startedAgoMs: 100, endedAgoMs: 0 });
   const job = mocks.add.mock.calls.at(-1)?.[0] as
-    { answerQuestionId?: string; kind: string } | undefined;
+    { answerQuestionId?: string; reviseQuestionId?: string; kind: string } | undefined;
   return { controller, job };
 }
 
@@ -161,5 +185,75 @@ describe("voice answer gating in the recorder controller", () => {
       questionId: "question-1",
       status: "unclear",
     });
+  });
+
+  it("snapshots the recent voice answer for corrections within the window", async () => {
+    const { job } = await heardJob("en", true, undefined, {
+      lastVoiceAnswer: { questionId: "question-old", verdict: "yes", at: Date.now() - 1000 },
+    });
+
+    expect(job).toMatchObject({
+      answerQuestionId: "question-1",
+      reviseQuestionId: "question-old",
+    });
+  });
+
+  it("omits the recent voice answer after the correction window", async () => {
+    const { job } = await heardJob("en", true, undefined, {
+      lastVoiceAnswer: {
+        questionId: "question-old",
+        verdict: "yes",
+        at: Date.now() - VOICE_CORRECTION_WINDOW_MS - 1000,
+      },
+    });
+
+    expect(job?.reviseQuestionId).toBeUndefined();
+  });
+
+  it("does not target corrections when the recent answer is for the still-open question", async () => {
+    const { job } = await heardJob("en", true, undefined, {
+      lastVoiceAnswer: { questionId: "question-1", verdict: "yes", at: Date.now() },
+    });
+
+    expect(job?.reviseQuestionId).toBeUndefined();
+  });
+
+  it("does not target corrections without usable voice answers", async () => {
+    const lastVoiceAnswer = { questionId: "question-old", verdict: "yes" as const, at: Date.now() };
+    expect((await heardJob("fr", true, undefined, { lastVoiceAnswer })).job).not.toHaveProperty(
+      "reviseQuestionId",
+    );
+    expect((await heardJob("en", false, undefined, { lastVoiceAnswer })).job).not.toHaveProperty(
+      "reviseQuestionId",
+    );
+  });
+
+  it("updates lastVoiceAnswer from the pipeline answered hook", () => {
+    const { controller } = setup("en", true);
+
+    mocks.hooks?.onVoiceAnswered?.({
+      questionId: "question-old",
+      verdict: "no",
+      revised: true,
+    });
+
+    expect(controller.getState().lastVoiceAnswer).toEqual({
+      questionId: "question-old",
+      verdict: "no",
+      at: expect.any(Number),
+      revised: true,
+    });
+  });
+
+  it("clears lastVoiceAnswer when the user answers with a button", async () => {
+    const { controller, internals } = setup("en", true);
+    internals.state = {
+      ...internals.state,
+      lastVoiceAnswer: { questionId: "question-old", verdict: "yes", at: Date.now() },
+    };
+
+    await controller.answer("question-1", "no");
+
+    expect(controller.getState().lastVoiceAnswer).toBeNull();
   });
 });
