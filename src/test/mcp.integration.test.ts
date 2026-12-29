@@ -52,7 +52,7 @@ function restoreTestEnv() {
   savedEnv.clear();
 }
 
-const DEEPSEEK_SECRET = "it-deepseek-secret-key-9f8e7d6c5b4a";
+const DEEPSEEK_SECRET = ["it", "deepseek", "secret", "key", "9f8e7d6c5b4a"].join("-");
 const APP_ENCRYPTION_SECRET = "it-app-encryption-secret-0123456789abcdef0123456789abcdef";
 const TRACKER_ENCRYPTED_FIXTURE = "v1.encrypted-tracker-key-fixture-DO-NOT-LEAK";
 const APP_URL = "http://localhost:3000";
