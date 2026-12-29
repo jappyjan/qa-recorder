@@ -4,19 +4,35 @@ export interface AuthSearch {
   offline?: true;
 }
 
-/** One-time flag the auth callback redirects with after a confirmed sign-in. */
-export const SIGNED_IN_QUERY_FLAG = "signedIn";
-
 /**
- * Consumes the callback's one-time `signedIn=1` flag and returns the query string
- * without it. Absent or other values leave the search untouched.
+ * Short-lived, non-HttpOnly marker cookie set by the auth callback after a confirmed
+ * sign-in. Only the browser can see it, and only under `/sessions`.
  */
-export function claimSignedInFlag(search: string): { signedIn: boolean; cleanSearch: string } {
-  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
-  if (params.get(SIGNED_IN_QUERY_FLAG) !== "1") return { signedIn: false, cleanSearch: search };
-  params.delete(SIGNED_IN_QUERY_FLAG);
-  const rest = params.toString();
-  return { signedIn: true, cleanSearch: rest ? `?${rest}` : "" };
+export const SIGNED_IN_COOKIE = "snag_signed_in";
+export const SIGNED_IN_COOKIE_PATH = "/sessions";
+export const SIGNED_IN_MARKER_MAX_AGE = 60;
+
+/** True only when the server-set signed-in marker cookie is present with its expected value. */
+export function hasSignedInMarker(cookieHeader: string): boolean {
+  for (const part of cookieHeader.split(";")) {
+    const index = part.indexOf("=");
+    if (index === -1) continue;
+    if (part.slice(0, index).trim() !== SIGNED_IN_COOKIE) continue;
+    return part.slice(index + 1).trim() === "1";
+  }
+  return false;
+}
+
+/** Cookie string a page assigns to `document.cookie` to consume/expire the marker. */
+export function clearSignedInMarkerCookie(secure = false): string {
+  const parts = [
+    `${SIGNED_IN_COOKIE}=`,
+    `Path=${SIGNED_IN_COOKIE_PATH}`,
+    "Max-Age=0",
+    "SameSite=Lax",
+  ];
+  if (secure) parts.push("Secure");
+  return parts.join("; ");
 }
 
 function truthy(value: unknown): boolean {

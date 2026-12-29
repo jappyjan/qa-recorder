@@ -1,7 +1,14 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { decideAuthenticatedRoute, decideAuthRoute, decideIndexRoute } from "@/lib/auth-routing";
-import { claimSignedInFlag, normalizeAuthSearch, signInNotice } from "@/lib/auth-search";
+import {
+  SIGNED_IN_COOKIE,
+  SIGNED_IN_COOKIE_PATH,
+  clearSignedInMarkerCookie,
+  hasSignedInMarker,
+  normalizeAuthSearch,
+  signInNotice,
+} from "@/lib/auth-search";
 import type { ViewerResolution } from "@/lib/viewer-resolver";
 
 const VIEWER = { userId: "user-1", email: "qa@example.com" };
@@ -91,25 +98,19 @@ describe("auth route decisions", () => {
     expect(normalizeAuthSearch({ expired: "false", offline: "0" })).toEqual({});
   });
 
-  it("consumes only the one-time signedIn=1 callback flag and keeps other search params", () => {
-    expect(claimSignedInFlag("?signedIn=1")).toEqual({ signedIn: true, cleanSearch: "" });
-    expect(claimSignedInFlag("page=2&signedIn=1")).toEqual({
-      signedIn: true,
-      cleanSearch: "?page=2",
-    });
-    expect(claimSignedInFlag("?page=2&signedIn=1")).toEqual({
-      signedIn: true,
-      cleanSearch: "?page=2",
-    });
-    expect(claimSignedInFlag("?problem=true")).toEqual({
-      signedIn: false,
-      cleanSearch: "?problem=true",
-    });
-    expect(claimSignedInFlag("?signedIn=true")).toEqual({
-      signedIn: false,
-      cleanSearch: "?signedIn=true",
-    });
-    expect(claimSignedInFlag("")).toEqual({ signedIn: false, cleanSearch: "" });
+  it("detects only the server-set sign-in marker cookie and builds its expiry", () => {
+    expect(hasSignedInMarker(`${SIGNED_IN_COOKIE}=1`)).toBe(true);
+    expect(hasSignedInMarker(`theme=dark; ${SIGNED_IN_COOKIE}=1; other=x`)).toBe(true);
+    expect(hasSignedInMarker("")).toBe(false);
+    expect(hasSignedInMarker(`${SIGNED_IN_COOKIE}=0`)).toBe(false);
+    expect(hasSignedInMarker(`${SIGNED_IN_COOKIE}=true`)).toBe(false);
+    expect(hasSignedInMarker("signedIn=1")).toBe(false);
+    expect(clearSignedInMarkerCookie()).toBe(
+      `${SIGNED_IN_COOKIE}=; Path=${SIGNED_IN_COOKIE_PATH}; Max-Age=0; SameSite=Lax`,
+    );
+    expect(clearSignedInMarkerCookie(true)).toBe(
+      `${SIGNED_IN_COOKIE}=; Path=${SIGNED_IN_COOKIE_PATH}; Max-Age=0; SameSite=Lax; Secure`,
+    );
   });
 
   it("ignores the stale offline notice once the browser is back online", () => {

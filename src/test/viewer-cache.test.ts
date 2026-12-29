@@ -2,7 +2,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import { errorStatus, isUnauthorizedError } from "@/lib/auth-errors";
-import { claimSignedInFlag } from "@/lib/auth-search";
+import { SIGNED_IN_COOKIE, hasSignedInMarker } from "@/lib/auth-search";
 import { shouldRetryQuery } from "@/lib/query-retry";
 import { SIGN_OUT_STORAGE_KEY, announceSignOut, signOut, subscribeSignOut } from "@/lib/sign-out";
 import {
@@ -304,12 +304,14 @@ describe("resolveViewer", () => {
     expect(readCachedViewer(storage, NOW)).toBeNull();
   });
 
-  it("keeps the pending logout on a failed sign-in and clears it only after the signed-in flag", async () => {
+  it("keeps the pending logout on a failed sign-in and clears it only after the server marker cookie", async () => {
     const storage = freshWith({ ...VIEWER, cachedAt: NOW });
     setPendingLogout(storage, NOW);
-    // A cancelled/denied provider flow lands on /auth?problem=true without the flag.
-    const failed = claimSignedInFlag("?problem=true");
-    expect(failed.signedIn).toBe(false);
+    // A cancelled/denied provider flow lands on /auth?problem=true without the marker.
+    expect(hasSignedInMarker("")).toBe(false);
+    // A forged query flag or lookalike cookie cannot clear the pending logout.
+    expect(hasSignedInMarker("signedIn=1")).toBe(false);
+    expect(hasSignedInMarker(`${SIGNED_IN_COOKIE}=0`)).toBe(false);
     expect(isLogoutPending(storage)).toBe(true);
     const failedLogout = vi.fn(async () => new Response(null, { status: 500 }));
     const fetchViewer = vi.fn(async () => VIEWER);
@@ -319,10 +321,9 @@ describe("resolveViewer", () => {
     expect(fetchViewer).not.toHaveBeenCalled();
     expect(isLogoutPending(storage)).toBe(true);
 
-    // The callback's fresh sign-in flag clears the marker before resolving the new cookie.
-    const succeeded = claimSignedInFlag("?signedIn=1");
-    expect(succeeded).toEqual({ signedIn: true, cleanSearch: "" });
-    if (succeeded.signedIn) clearPendingLogout(storage);
+    // The server-set marker cookie clears the marker before resolving the new session cookie.
+    expect(hasSignedInMarker(`${SIGNED_IN_COOKIE}=1`)).toBe(true);
+    clearPendingLogout(storage);
     expect(isLogoutPending(storage)).toBe(false);
     await expect(resolveViewer({ storage, isOnline: online, fetchViewer })).resolves.toEqual({
       status: "authenticated",

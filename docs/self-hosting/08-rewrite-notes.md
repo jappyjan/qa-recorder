@@ -44,11 +44,13 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   `client_secret_post` is the default client auth method; set `OIDC_CLIENT_AUTH_METHOD=client_secret_basic`
   for providers that require HTTP Basic.
 - `GET <callback>` (default `/auth/callback`, path from `OIDC_REDIRECT_URI`) → checks state cookie,
-  exchanges code (PKCE + expected state/nonce, ID token required), sets session cookie, 302 to
-  `/sessions?signedIn=1`. The protected route consumes that one-time flag (removes it with
-  `history.replaceState` and clears any pending-logout marker before resolving the viewer). Any
+  exchanges code (PKCE + expected state/nonce, ID token required), sets session cookie and a
+  short-lived non-HttpOnly sign-in marker cookie (`snag_signed_in=1; Path=/sessions; Max-Age=60;
+SameSite=Lax`, plus `Secure` on https), 302 to `/sessions`. The protected route checks for that
+  marker cookie before resolving the viewer; when present it clears any pending-logout marker and
+  expires the cookie (a forged `?signedIn=1` query flag or lookalike cookie has no effect). Any
   failure (bad/missing state, IdP error) → 302 **`/auth?problem=true`** (the `/auth` page accepts
-  `problem=true`, `problem=1`, numeric 1) and keeps any pending-logout marker.
+  `problem=true`, `problem=1`, numeric 1), sets no marker and keeps any pending-logout marker.
 - `POST /auth/logout` only → same-origin check (`Origin`, else `Sec-Fetch-Site: same-origin`, else
   `Referer`; cross-site or header-less requests get 403), clears both `snag_session` and
   `snag_oidc` cookies, 303 to `/auth`. `GET /auth/logout` → 405. `src/lib/sign-out.ts` uses POST.
@@ -124,7 +126,8 @@ standalone`, 192/512 `any` icons and a 512 `maskable` icon) plus `public/icons/*
   and posting `/auth/logout` best-effort. A pending marker prevents other tabs from querying or
   caching the still-valid server viewer; in-flight `resolveViewer` results from before the epoch
   bump are discarded. The marker is cleared only after a successful logout response or a
-  server-confirmed fresh sign-in (`/sessions?signedIn=1` from the callback); clicking Sign in does
+  server-confirmed fresh sign-in (the callback's short-lived `snag_signed_in` marker cookie,
+  cleared on `/sessions` and on logout; also cleared on sign-out); clicking Sign in does
   not clear it, so a cancelled or failed provider sign-in keeps the marker and the old cookie cannot
   bounce back to `/sessions`. Offline or failed POSTs replay on the next online resolution
   (`flushPendingLogout`). Local data stays in the browser and syncs after signing back in as the same account: new local

@@ -46,10 +46,10 @@ export function waitingChecksMessage(input: {
   waiting: boolean;
   ownerBlocked: boolean;
 }): string {
+  if (input.ownerBlocked) return OWNER_MISMATCH_ERROR;
   if (!input.online) {
     return "Waiting for a connection. The checks resume automatically when you are back online.";
   }
-  if (input.ownerBlocked) return OWNER_MISMATCH_ERROR;
   if (input.problem)
     return `${PROBLEM_TEXT[input.problem]}${input.detail ? ` ${input.detail}` : ""}`;
   if (input.busy) {

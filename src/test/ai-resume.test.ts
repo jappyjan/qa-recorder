@@ -62,6 +62,8 @@ describe("AI resumer failure safety", () => {
 
     const first = await resumer.kick();
     expect(first.problem).toBe("failed");
+    expect(first.left).toBe(1);
+    expect(first.retryable).toBe(1);
     expect(first.nextRetryAt).not.toBeNull();
     expect(onFinished).not.toHaveBeenCalled();
 

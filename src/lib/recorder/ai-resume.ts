@@ -98,9 +98,9 @@ export function createAiJobResumer(
         threw = true;
         console.error("Waiting AI checks could not run", error);
         const counted = await countJobs(sessionId).catch(() => null);
-        // Unknown queue size stays non-zero so the UI keeps waiting/retrying instead of
-        // treating the failure as an empty queue.
-        const left = counted ?? 1;
+        // Unknown or zero queue size after a throw stays non-zero so the coordinator
+        // keeps the resumer alive and schedules the retry instead of treating it as empty.
+        const left = counted !== null && counted > 0 ? counted : 1;
         state = {
           left,
           problem: "failed",
@@ -110,7 +110,7 @@ export function createAiJobResumer(
           offline: false,
           owner: false,
           auth: false,
-          retryable: counted ?? 1,
+          retryable: left,
           permanent: 0,
         };
       }

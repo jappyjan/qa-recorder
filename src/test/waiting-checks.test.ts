@@ -38,6 +38,17 @@ describe("WaitingChecks state mapping", () => {
         ownerBlocked: view.ownerBlocked,
       }),
     ).toBe(OWNER_MISMATCH_ERROR);
+    expect(
+      waitingChecksMessage({
+        online: false,
+        problem: view.problem,
+        detail: view.detail,
+        busy: view.busy,
+        scheduled: view.scheduled,
+        waiting: true,
+        ownerBlocked: view.ownerBlocked,
+      }),
+    ).toBe(OWNER_MISMATCH_ERROR);
 
     const explicit = waitingChecksView({ ...base, problem: "owner" });
     expect(explicit.ownerBlocked).toBe(true);
