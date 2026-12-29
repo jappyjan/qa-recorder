@@ -1,4 +1,4 @@
-# Coolify-ready Docker Compose stack for Snag (qa-recorder) — final minimal shape:
+# Coolify-ready Docker Compose stack for Snag — final minimal shape:
 #
 #   app  — TanStack Start SSR server (Nitro node-server), built by Coolify from
 #          ./Dockerfile, published through Coolify's Traefik proxy.

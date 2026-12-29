@@ -1,7 +1,7 @@
 # 07 — Lakebed (lakebed.dev) evaluation
 
 Status: **evaluation — No** (web research + repo audit, 2026-12-29).
-Scope: should qa-recorder adopt Lakebed (lakebed.dev) as its database, auth, storage and/or runtime — self-hosted on the owner's Coolify host or as a hosted service — given the owner's constraint: *"don't overengineer… this tool will probably be just for me and a handful of recordings for a long time… so small db and persistent docker volume for files is good enough."*
+Scope: should Snag adopt Lakebed (lakebed.dev) as its database, auth, storage and/or runtime — self-hosted on the owner's Coolify host or as a hosted service — given the owner's constraint: *"don't overengineer… this tool will probably be just for me and a handful of recordings for a long time… so small db and persistent docker volume for files is good enough."*
 Read-only audit; no app code or other agents' docs were changed.
 
 **Source quality note (2026-12-29):** `lakebed.dev` and `docs.lakebed.dev` were **reachable** and extensively documented (224 KB of docs). Facts below come from those pages, the npm package metadata/tarball, and the GitHub org API. What is **undocumented / unverifiable**: the hosted server runtime's source and license (no public repo), hosting stack/region/encryption at rest/durability, any backup or recovery process, and whether self-hosting will ever be offered. No self-hosting documentation exists anywhere in the docs.
@@ -18,7 +18,7 @@ The baseline the owner described is: **one app container on Coolify + a small Po
 - **It is not a drop-in backend — it is a full rewrite.** You cannot adopt Lakebed's DB, storage or auth from the existing TanStack Start app; capsules are Preact UIs + `lakebed/server` handlers, with **no arbitrary npm packages and no Node built-ins** (no `pdf-lib`, `mediabunny`, `tus-js-client`, `zod`, Radix, recharts). All 21 Supabase-touching files, the routes, the AI server functions and the DB schema would be rewritten in a different framework — the opposite of "don't overengineer".
 - **For a single user on self-hosted infra the baseline is strictly simpler:** fewer components than the current Supabase stack (no GoTrue/PostgREST/Storage/Envoy), no third-party account, no platform limits, plain `pg_dump` + volume backup via Coolify, and the app keeps its React/TanStack code. Lakebed's one genuine advantage — zero-ops deploy of a tiny app from the CLI — does not apply to an existing app that must stay on the owner's host and keep a 2 GB video pipeline.
 
-**When Lakebed *would* be simpler:** a brand-new throwaway app by a coding agent, with no custom IdP, no existing code, < 5 MiB files, < 1 MiB DB, < 1,000 writes/day, and no requirement to self-host. qa-recorder is none of those.
+**When Lakebed *would* be simpler:** a brand-new throwaway app by a coding agent, with no custom IdP, no existing code, < 5 MiB files, < 1 MiB DB, < 1,000 writes/day, and no requirement to self-host. Snag is none of those.
 
 ---
 

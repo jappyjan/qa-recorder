@@ -1,6 +1,6 @@
 # Project rules
 
-Snag (qa-recorder) is a self-hosted QA recording tool: TanStack Start (SSR) + React + Postgres +
+Snag is a self-hosted QA recording tool: TanStack Start (SSR) + React + Postgres +
 local file storage + DeepSeek, deployed on the owner's own Coolify host with Docker Compose. The
 project is no longer connected to Lovable — no Lovable policies, connectors, gateway, Cloud or
 Lovable-managed secrets apply.

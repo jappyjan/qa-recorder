@@ -1,4 +1,4 @@
-# Production image for Snag (qa-recorder) — TanStack Start + Nitro.
+# Production image for Snag — TanStack Start + Nitro.
 #
 # Stage 1 builds the app with Bun. vite.config.ts configures Nitro for a Node
 # server (preset node-server by default; NITRO_PRESET overrides it), and this
