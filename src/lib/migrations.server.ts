@@ -166,7 +166,15 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
 `,
   },
   {
-    id: "0002_voice_answer_revisions",
+    id: "0002_linear_settings",
+    sql: `
+ALTER TABLE tracker_connections
+  ADD COLUMN IF NOT EXISTS linear_settings jsonb NOT NULL DEFAULT '{}'::jsonb;
+COMMENT ON COLUMN tracker_connections.linear_settings IS 'Per-user Linear AI toggle and per-team field defaults, normalized when read.';
+`,
+  },
+  {
+    id: "0003_voice_answer_revisions",
     sql: `
 ALTER TABLE questions
   ADD COLUMN answered_by text NOT NULL DEFAULT 'user'

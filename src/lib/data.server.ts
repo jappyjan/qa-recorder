@@ -1,5 +1,11 @@
 import { getSql, toNumber, toNumberOrNull, toText, jsonValue } from "./db.server";
 import {
+  defaultLinearSettings,
+  normalizeLinearSettings,
+  type LinearSettings,
+  type LinearTeamDefaults,
+} from "./linear-fields";
+import {
   SEVERITIES,
   type FullIssue,
   type Issue,
@@ -814,7 +820,7 @@ export async function reopenQuestion(userId: string, questionId: string): Promis
 export async function getTrackerConnections(userId: string): Promise<TrackerSummary[]> {
   const sql = await getSql();
   const rows = await sql<Raw[]>`
-    SELECT target, account, default_destination, default_destination_label
+    SELECT target, account, default_destination, default_destination_label, linear_settings
     FROM tracker_connections WHERE user_id = ${userId} ORDER BY target
   `;
   return rows.map((row) => ({
@@ -822,6 +828,7 @@ export async function getTrackerConnections(userId: string): Promise<TrackerSumm
     account: str(row["account"]),
     default_destination: nullableStr(row["default_destination"]),
     default_destination_label: nullableStr(row["default_destination_label"]),
+    linear_settings: normalizeLinearSettings(row["linear_settings"]),
   }));
 }
 
@@ -864,6 +871,54 @@ export async function setTrackerDefault(
     UPDATE tracker_connections
     SET default_destination = ${destinationId}, default_destination_label = ${destinationLabel}
     WHERE user_id = ${userId} AND target = ${target}
+    RETURNING target
+  `;
+  if (!rows[0]) throw new Error("Tracker is not connected");
+}
+
+export async function getLinearSettings(userId: string): Promise<LinearSettings> {
+  const sql = await getSql();
+  const rows = await sql<{ linear_settings: unknown }[]>`
+    SELECT linear_settings FROM tracker_connections
+    WHERE user_id = ${userId} AND target = 'linear' LIMIT 1
+  `;
+  return rows[0] ? normalizeLinearSettings(rows[0].linear_settings) : defaultLinearSettings();
+}
+
+export async function saveLinearTeamDefaults(
+  userId: string,
+  teamId: string,
+  defaults: LinearTeamDefaults,
+): Promise<void> {
+  const sql = await getSql();
+  // One atomic UPDATE: merge this team into linear_settings.teams without overwriting sibling keys.
+  const rows = await sql<{ target: string }[]>`
+    UPDATE tracker_connections
+    SET linear_settings = (
+      CASE WHEN jsonb_typeof(linear_settings) = 'object' THEN linear_settings ELSE '{}'::jsonb END
+    ) || jsonb_build_object(
+      'teams',
+      (
+        CASE
+          WHEN jsonb_typeof(linear_settings -> 'teams') = 'object' THEN linear_settings -> 'teams'
+          ELSE '{}'::jsonb
+        END
+      ) || jsonb_build_object(${teamId}::text, ${sql.json(defaults as unknown as Json)}::jsonb)
+    )
+    WHERE user_id = ${userId} AND target = 'linear'
+    RETURNING target
+  `;
+  if (!rows[0]) throw new Error("Tracker is not connected");
+}
+
+export async function setLinearAiSuggestions(userId: string, enabled: boolean): Promise<void> {
+  const sql = await getSql();
+  const rows = await sql<{ target: string }[]>`
+    UPDATE tracker_connections
+    SET linear_settings = (
+      CASE WHEN jsonb_typeof(linear_settings) = 'object' THEN linear_settings ELSE '{}'::jsonb END
+    ) || jsonb_build_object('aiSuggestions', ${enabled}::boolean)
+    WHERE user_id = ${userId} AND target = 'linear'
     RETURNING target
   `;
   if (!rows[0]) throw new Error("Tracker is not connected");
