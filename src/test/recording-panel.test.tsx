@@ -121,9 +121,78 @@ describe("QuestionCard voice hints", () => {
         })}
       />,
     );
+    expect(screen.getByText("Answer changed to no. Say “yes” to change it.")).toBeInTheDocument();
+  });
+
+  it("asks for an explicit correction when another question is open", () => {
+    const view = render(
+      <RecordingPanel
+        controller={controller()}
+        state={state({
+          lastVoiceAnswer: {
+            questionId: "question-old",
+            verdict: "yes",
+            at: Date.now(),
+          },
+        })}
+      />,
+    );
     expect(
-      screen.getByText("Answer changed to no. Say another answer to change it."),
+      screen.getByText("Answered yes by voice. Say “I meant no” to change it."),
     ).toBeInTheDocument();
+    view.rerender(
+      <RecordingPanel
+        controller={controller()}
+        state={state({
+          lastVoiceAnswer: {
+            questionId: "question-old",
+            verdict: "skipped",
+            at: Date.now(),
+          },
+        })}
+      />,
+    );
+    expect(
+      screen.getByText("Skipped by voice. Say “I meant yes” or “I meant no” to change it."),
+    ).toBeInTheDocument();
+    view.rerender(
+      <RecordingPanel
+        controller={controller()}
+        state={state({
+          lastVoiceAnswer: {
+            questionId: "question-old",
+            verdict: "no",
+            at: Date.now(),
+            revised: true,
+          },
+        })}
+      />,
+    );
+    expect(
+      screen.getByText("Answer changed to no. Say “I meant yes” to change it."),
+    ).toBeInTheDocument();
+  });
+
+  it("hides the voice answer note when paused or voice answers are unavailable", () => {
+    const lastVoiceAnswer = {
+      questionId: "question-1",
+      verdict: "yes" as const,
+      at: Date.now(),
+    };
+    const view = render(
+      <RecordingPanel
+        controller={controller()}
+        state={state({ lastVoiceAnswer, phase: "paused" })}
+      />,
+    );
+    expect(screen.queryByText(/Answered yes by voice/)).not.toBeInTheDocument();
+    view.rerender(
+      <RecordingPanel
+        controller={controller()}
+        state={state({ lastVoiceAnswer, voiceAnswers: false })}
+      />,
+    );
+    expect(screen.queryByText(/Answered yes by voice/)).not.toBeInTheDocument();
   });
 
   it("hides an expired voice answer note", () => {

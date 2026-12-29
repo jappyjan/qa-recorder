@@ -27,13 +27,12 @@ import {
   addUsageRecord,
   assertSessionOwned,
   claimQuestion,
+  claimVoiceAnswer,
   createIssueRecord,
-  getQuestionAnswerState,
   getSessionBundle,
   linkQuestionToIssue,
   mergeIssueRecords,
   reopenQuestion,
-  revertVoiceAnswer,
   updateIssueRecord,
 } from "./data.server";
 import { getSql, toNumber } from "./db.server";
@@ -120,23 +119,22 @@ function sameMoment(a: MomentPlace, b: MomentPlace): boolean {
   );
 }
 
-/** Closes a question and returns the issue it belongs to, if it turned out to be a defect. */
-export async function settleQuestion(
+/** Applies a claimed question's issue side effects; reopens it if they fail. */
+async function applySettledQuestion(
   userId: string,
-  questionId: string,
+  question: {
+    id: string;
+    candidate: Json;
+    at_ms: number;
+    session_id: string;
+    region: Json | null;
+    screenshot_path: string | null;
+  },
   verdict: "yes" | "no" | "skipped",
   options: SettleOptions = {},
 ): Promise<string | null> {
-  // Claiming the row first keeps a click and a spoken answer from both creating an issue.
-  const question = await claimQuestion(
-    userId,
-    questionId,
-    verdict,
-    options.answer ?? "",
-    options.answeredBy ?? "user",
-  );
-  if (!question || verdict !== "yes") return null;
-
+  if (verdict !== "yes") return null;
+  const questionId = question.id;
   try {
     const candidate = question.candidate as Candidate;
     const finding = findingSchema.parse(candidate);
@@ -231,6 +229,25 @@ export async function settleQuestion(
   }
 }
 
+/** Closes a question and returns the issue it belongs to, if it turned out to be a defect. */
+export async function settleQuestion(
+  userId: string,
+  questionId: string,
+  verdict: "yes" | "no" | "skipped",
+  options: SettleOptions = {},
+): Promise<string | null> {
+  // Claiming the row first keeps a click and a spoken answer from both creating an issue.
+  const question = await claimQuestion(
+    userId,
+    questionId,
+    verdict,
+    options.answer ?? "",
+    options.answeredBy ?? "user",
+  );
+  if (!question) return null;
+  return applySettledQuestion(userId, question, verdict, options);
+}
+
 export type VoiceAnswerOutcome = "answered" | "revised" | "unchanged" | "already-answered";
 
 export interface VoiceAnswerResult {
@@ -244,22 +261,14 @@ export async function answerVoiceQuestion(
   questionId: string,
   verdict: "yes" | "no" | "skipped",
 ): Promise<VoiceAnswerResult> {
-  const current = await getQuestionAnswerState(userId, questionId);
-  if (!current) return { outcome: "already-answered", verdict };
-  if (current.status === "open") {
-    await settleQuestion(userId, questionId, verdict, { answeredBy: "voice" });
-    return { outcome: "answered", verdict };
+  const claim = await claimVoiceAnswer(userId, questionId, verdict);
+  if (claim.outcome === "already-answered") {
+    const current = claim.status && claim.status !== "open" ? claim.status : verdict;
+    return { outcome: "already-answered", verdict: current };
   }
-  if (current.answeredBy !== "voice") {
-    return { outcome: "already-answered", verdict: current.status };
-  }
-  if (current.status === verdict) {
-    return { outcome: "unchanged", verdict };
-  }
-  const previous = await revertVoiceAnswer(userId, questionId);
-  if (!previous) return { outcome: "already-answered", verdict: current.status };
-  await settleQuestion(userId, questionId, verdict, { answeredBy: "voice" });
-  return { outcome: "revised", verdict };
+  if (claim.outcome === "unchanged") return { outcome: "unchanged", verdict };
+  await applySettledQuestion(userId, claim.question, verdict, { answeredBy: "voice" });
+  return { outcome: claim.outcome, verdict };
 }
 
 function issueFields(finding: Finding) {

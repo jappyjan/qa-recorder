@@ -26,12 +26,20 @@ function useRecordingTime(controller: RecorderController) {
   return time;
 }
 
-function lastVoiceAnswerText(answer: LastVoiceAnswer): string {
+function lastVoiceAnswerText(answer: LastVoiceAnswer, anotherOpen: boolean): string {
   const word = answer.verdict === "skipped" ? "skip" : answer.verdict;
-  if (answer.revised) return `Answer changed to ${word}. Say another answer to change it.`;
-  if (answer.verdict === "skipped") return "Skipped by voice. Say yes or no to change it.";
-  const other = answer.verdict === "yes" ? "no" : "yes";
-  return `Answered ${answer.verdict} by voice. Say “${other}” to change it.`;
+  const changeText = () => {
+    if (answer.verdict === "skipped") {
+      return anotherOpen
+        ? "Say “I meant yes” or “I meant no” to change it."
+        : "Say yes or no to change it.";
+    }
+    const other = answer.verdict === "yes" ? "no" : "yes";
+    return anotherOpen ? `Say “I meant ${other}” to change it.` : `Say “${other}” to change it.`;
+  };
+  if (answer.revised) return `Answer changed to ${word}. ${changeText()}`;
+  if (answer.verdict === "skipped") return `Skipped by voice. ${changeText()}`;
+  return `Answered ${answer.verdict} by voice. ${changeText()}`;
 }
 
 /** Everything needed while testing; shown in the floating window and on the recording page. */
@@ -47,9 +55,15 @@ export function RecordingPanel({
   const paused = state.phase === "paused";
   const question = state.questions[0];
   const lastAnswer = state.lastVoiceAnswer;
+  const anotherOpen = lastAnswer
+    ? state.questions.some((item) => item.id !== lastAnswer.questionId)
+    : false;
   const lastAnswerNote =
-    lastAnswer && Date.now() - lastAnswer.at <= VOICE_CORRECTION_WINDOW_MS
-      ? lastVoiceAnswerText(lastAnswer)
+    state.voiceAnswers &&
+    state.phase === "recording" &&
+    lastAnswer &&
+    Date.now() - lastAnswer.at <= VOICE_CORRECTION_WINDOW_MS
+      ? lastVoiceAnswerText(lastAnswer, anotherOpen)
       : null;
 
   async function mark() {

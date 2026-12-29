@@ -108,18 +108,23 @@ describe("voice answers in the AI pipeline", () => {
     expect(deleteJob).toHaveBeenCalledWith(7);
   });
 
-  it("does not hook or re-check when the question was answered elsewhere", async () => {
+  it("does not hook as answered or re-check when the question was answered elsewhere", async () => {
     vi.mocked(listJobs).mockResolvedValue([speechJob({ transcribed: true, text: "yes" })]);
     vi.mocked(voiceAnswerQuestion).mockResolvedValue({
       outcome: "already-answered",
       verdict: "yes",
     });
     const onVoiceAnswered = vi.fn();
+    const onVoiceAlreadyAnswered = vi.fn();
 
-    const result = await runWaitingJobs("session-1", undefined, { onVoiceAnswered });
+    const result = await runWaitingJobs("session-1", undefined, {
+      onVoiceAnswered,
+      onVoiceAlreadyAnswered,
+    });
 
     expect(result).toEqual({ left: 0, problem: null });
     expect(onVoiceAnswered).not.toHaveBeenCalled();
+    expect(onVoiceAlreadyAnswered).toHaveBeenCalledWith("question-1");
     expect(checkMoment).not.toHaveBeenCalled();
     expect(deleteJob).toHaveBeenCalledWith(7);
   });
@@ -277,6 +282,50 @@ describe("voice answers in the AI pipeline", () => {
     });
     expect(checkMoment).not.toHaveBeenCalled();
     expect(deleteJob).toHaveBeenCalledWith(7);
+  });
+
+  it("does not process a later correction until an earlier failed voice answer succeeds", async () => {
+    const first = speechJob({ id: 1 });
+    const second = speechJob({ id: 2, transcribed: true, text: "no, wait, no" });
+    vi.mocked(listJobs).mockResolvedValue([first, second]);
+    vi.mocked(countJobs).mockResolvedValue(2);
+    let savedFirst: AiJob | undefined;
+    vi.mocked(saveJob).mockImplementation(async (value) => {
+      if (value.id === 1) savedFirst = value;
+      return 1;
+    });
+    vi.mocked(voiceAnswerQuestion).mockRejectedValueOnce(new Error("offline"));
+
+    const blocked = await runWaitingJobs("session-1");
+
+    expect(blocked).toEqual({ left: 2, problem: "failed" });
+    expect(voiceAnswerQuestion).toHaveBeenCalledTimes(1);
+    expect(voiceAnswerQuestion).toHaveBeenLastCalledWith({
+      data: { questionId: "question-1", verdict: "yes" },
+    });
+    expect(savedFirst).toMatchObject({ id: 1, transcribed: true, text: "yes" });
+    expect(deleteJob).not.toHaveBeenCalled();
+
+    vi.mocked(listJobs).mockResolvedValue([savedFirst!, second]);
+    vi.mocked(countJobs).mockResolvedValue(0);
+    vi.mocked(voiceAnswerQuestion)
+      .mockResolvedValueOnce({ outcome: "answered", verdict: "yes" })
+      .mockResolvedValueOnce({ outcome: "revised", verdict: "no" });
+
+    const done = await runWaitingJobs("session-1");
+
+    expect(done).toEqual({ left: 0, problem: null });
+    expect(vi.mocked(voiceAnswerQuestion).mock.calls.map((call) => call[0]?.data)).toEqual([
+      { questionId: "question-1", verdict: "yes" },
+      { questionId: "question-1", verdict: "yes" },
+      { questionId: "question-1", verdict: "no" },
+    ]);
+    expect(voiceAnswerQuestion).toHaveBeenLastCalledWith({
+      data: { questionId: "question-1", verdict: "no" },
+    });
+    expect(deleteJob).toHaveBeenCalledWith(1);
+    expect(deleteJob).toHaveBeenCalledWith(2);
+    expect(checkMoment).not.toHaveBeenCalled();
   });
 
   it("does not transcribe again for an already transcribed voice answer", async () => {

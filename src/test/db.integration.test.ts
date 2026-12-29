@@ -686,6 +686,32 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       verdict: "yes",
     });
     expect(await issues()).toHaveLength(1);
+
+    expect(await answerVoiceQuestion(USER_A, questionId, "skipped")).toEqual({
+      outcome: "revised",
+      verdict: "skipped",
+    });
+    expect(await issues()).toHaveLength(0);
+    expect((await questions())[0]).toMatchObject({
+      status: "skipped",
+      answered_by: "voice",
+      issue_id: null,
+      issue_created: false,
+    });
+    expect(await answerVoiceQuestion(USER_A, questionId, "skipped")).toEqual({
+      outcome: "unchanged",
+      verdict: "skipped",
+    });
+
+    const skipQuestion = await insertQuestion();
+    expect(await answerVoiceQuestion(USER_A, skipQuestion, "skipped")).toEqual({
+      outcome: "answered",
+      verdict: "skipped",
+    });
+    expect((await questions()).find((item) => item.id === skipQuestion)).toMatchObject({
+      status: "skipped",
+      answered_by: "voice",
+    });
   });
 
   it("removes only the voice answer's sighting when attached to an existing issue", async () => {
@@ -860,11 +886,63 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     });
   });
 
-  it("keeps a created issue as dismissed when a sent export blocks deleting it", async () => {
+  it("keeps a created issue as dismissed when any export exists", async () => {
+    const { answerVoiceQuestion } = await import("@/lib/ai.server");
+    const sql = await getSql();
+    const candidate = {
+      title: "Broken button",
+      description: "details",
+      type: "functional",
+      severity: "high",
+      confidence: 0.5,
+      source: "picture",
+      quote: "q",
+    };
+    for (const status of ["sending", "sent", "failed"] as const) {
+      const sessionId = await data.createSessionRecord(USER_A, {
+        title: `Voice ${status} export`,
+        brief: "",
+        language: "en",
+        surface: null,
+      });
+      const rows = await sql<{ id: string }[]>`
+        INSERT INTO questions (session_id, question, candidate, at_ms)
+        VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100)
+        RETURNING id
+      `;
+      const questionId = rows[0]!.id;
+      await answerVoiceQuestion(USER_A, questionId, "yes");
+      const bundle = await data.getSessionBundle(USER_A, sessionId);
+      const issueId = bundle!.questions[0]!.issue_id!;
+      const claim = await data.claimIssueExport(USER_A, issueId, "github", "me/app", "me/app");
+      if (status === "sent") {
+        await data.markIssueExportSent(USER_A, claim.row!.id, {
+          ref: "#1",
+          url: "https://example.com/1",
+        });
+      } else if (status === "failed") {
+        await data.markIssueExportFailed(USER_A, claim.row!.id, "boom");
+      }
+
+      expect(await answerVoiceQuestion(USER_A, questionId, "no")).toEqual({
+        outcome: "revised",
+        verdict: "no",
+      });
+      const after = await data.getSessionBundle(USER_A, sessionId);
+      expect(after?.issues.find((issue) => issue.id === issueId)?.status).toBe("dismissed");
+      expect(after?.questions[0]).toMatchObject({
+        status: "no",
+        answered_by: "voice",
+        issue_id: null,
+      });
+    }
+  });
+
+  it("dismisses a created issue that another question also links to", async () => {
     const { answerVoiceQuestion } = await import("@/lib/ai.server");
     const sql = await getSql();
     const sessionId = await data.createSessionRecord(USER_A, {
-      title: "Voice sent export",
+      title: "Voice linked question",
       brief: "",
       language: "en",
       surface: null,
@@ -878,20 +956,20 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       source: "picture",
       quote: "q",
     };
-    const rows = await sql<{ id: string }[]>`
-      INSERT INTO questions (session_id, question, candidate, at_ms)
-      VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100)
-      RETURNING id
-    `;
-    const questionId = rows[0]!.id;
+    const insertQuestion = async () => {
+      const rows = await sql<{ id: string }[]>`
+        INSERT INTO questions (session_id, question, candidate, at_ms)
+        VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(candidate)}, 100)
+        RETURNING id
+      `;
+      return rows[0]!.id;
+    };
+    const questionId = await insertQuestion();
+    const otherQuestion = await insertQuestion();
     await answerVoiceQuestion(USER_A, questionId, "yes");
-    const bundle = await data.getSessionBundle(USER_A, sessionId);
-    const issueId = bundle!.questions[0]!.issue_id!;
-    const claim = await data.claimIssueExport(USER_A, issueId, "github", "me/app", "me/app");
-    await data.markIssueExportSent(USER_A, claim.row!.id, {
-      ref: "#1",
-      url: "https://example.com/1",
-    });
+    const created = await data.getSessionBundle(USER_A, sessionId);
+    const issueId = created!.questions.find((q) => q.id === questionId)!.issue_id!;
+    await data.linkQuestionToIssue(USER_A, otherQuestion, issueId);
 
     expect(await answerVoiceQuestion(USER_A, questionId, "no")).toEqual({
       outcome: "revised",
@@ -899,10 +977,11 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     });
     const after = await data.getSessionBundle(USER_A, sessionId);
     expect(after?.issues.find((issue) => issue.id === issueId)?.status).toBe("dismissed");
-    expect(after?.questions[0]).toMatchObject({
+    expect(after?.questions.find((q) => q.id === questionId)).toMatchObject({
       status: "no",
       answered_by: "voice",
       issue_id: null,
     });
+    expect(after?.questions.find((q) => q.id === otherQuestion)?.issue_id).toBe(issueId);
   });
 });

@@ -92,6 +92,12 @@ const CORRECTION_CUE =
   /\b(?:let me correct that|scratch that|make that|correction|i meant|i mean|actually|sorry|wait)\b/;
 const CORRECTION_ALL = new RegExp(CORRECTION_CUE.source, "g");
 
+const EXPLICIT_CORRECTION =
+  /\b(?:i meant|i mean|scratch that|correction|change that|change my last answer|change my answer|let me correct that|make that)\b/;
+const WEAK_CORRECTION_MARKER = /\b(?:wait|actually|sorry)\b/g;
+const ANSWER_START =
+  /^(?:yes|yeah|yep|yup|yah|correct|affirmative|definitely|absolutely|certainly|sure|of course|no|nope|nah|nay|negative|skip|never mind|nevermind)\b/;
+
 function afterLastCorrectionCue(phrase: string): string | null {
   let end = -1;
   for (const match of phrase.matchAll(CORRECTION_ALL)) {
@@ -100,9 +106,18 @@ function afterLastCorrectionCue(phrase: string): string | null {
   return end < 0 ? null : phrase.slice(end).trim();
 }
 
-/** Explicit correction language, used to aim a correction at a recent voice answer. */
+/** Explicit correction intent, used to aim a correction at a recent voice answer. */
 export function isVoiceCorrection(text: string): boolean {
-  return CORRECTION_CUE.test(normalize(text));
+  const phrase = normalize(text);
+  if (!phrase) return false;
+  if (EXPLICIT_CORRECTION.test(phrase)) return true;
+  for (const match of phrase.matchAll(WEAK_CORRECTION_MARKER)) {
+    const before = phrase.slice(0, match.index).trim();
+    const after = phrase.slice(match.index + match[0].length).trim();
+    if (!before || !after) continue;
+    if (ANSWER_START.test(before) && parseStrict(after) !== null) return true;
+  }
+  return false;
 }
 
 function parseStrict(phrase: string): VoiceVerdict | null {

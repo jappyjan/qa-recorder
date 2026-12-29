@@ -114,20 +114,33 @@ describe("parseVoiceAnswer", () => {
 describe("isVoiceCorrection", () => {
   it.each([
     "yes, actually no",
-    "wait, no",
+    "no wait, no",
     "yes, sorry, I meant no",
     "no, I mean yes",
+    "no, I meant yes",
     "scratch that, yes",
     "correction: no",
     "no, make that yes",
+    "change that, no",
+    "change my last answer to yes",
   ])("detects correction language in %j", (text) => {
     expect(isVoiceCorrection(text)).toBe(true);
   });
 
-  it.each(["yes", "no", "no, it's not working", "I clicked yes and nothing happened", "yes no"])(
-    "does not treat %j as a correction",
-    (text) => {
-      expect(isVoiceCorrection(text)).toBe(false);
-    },
-  );
+  it.each([
+    "yes",
+    "no",
+    "no, it's not working",
+    "I clicked yes and nothing happened",
+    "yes no",
+    "sorry, yes",
+    "wait, yes",
+    "actually, yes",
+    "actually, no",
+    "wait, no",
+    "sorry, no",
+    "yes, sorry",
+  ])("does not treat %j as an explicit correction", (text) => {
+    expect(isVoiceCorrection(text)).toBe(false);
+  });
 });

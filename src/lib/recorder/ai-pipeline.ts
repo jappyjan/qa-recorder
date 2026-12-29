@@ -16,6 +16,8 @@ export interface AiPipelineHooks {
     verdict: VoiceVerdict;
     revised: boolean;
   }) => void;
+  /** Called when a clip's target question was already answered elsewhere or is gone. */
+  onVoiceAlreadyAnswered?: (questionId: string) => void;
 }
 
 /** Runs one check and returns what went wrong, or null when it is done. */
@@ -57,6 +59,8 @@ async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<AiProble
                 verdict,
                 revised: outcome === "revised",
               });
+            } else {
+              hooks.onVoiceAlreadyAnswered?.(target);
             }
             // The utterance settled or revised the question; do not analyse the moment again.
             return null;
@@ -182,8 +186,11 @@ export async function runWaitingJobs(
     // The transcript part may have succeeded; remembering that avoids doing it twice.
     await saveJob(job);
     lastProblem = problem;
+    // A pending voice answer must be retried before later corrections can run, or a retry
+    // of an earlier answer could flip the verdict the tester already corrected.
+    const voiceAnswer = job.kind === "speech" && !!(job.answerQuestionId || job.reviseQuestionId);
     // One unusable answer must not hold up the checks behind it; an outage stops them all.
-    if (problem !== "failed") break;
+    if (voiceAnswer || problem !== "failed") break;
   }
   return { left: await countJobs(sessionId), problem: lastProblem };
 }

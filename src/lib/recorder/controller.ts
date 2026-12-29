@@ -1,7 +1,7 @@
 import { answerQuestion, speakQuestion, summarise, type AiProblem } from "../ai.functions";
 import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
 import { addMarker, createSession, getLiveState, setSessionStatus } from "../session.functions";
-import { AiPipeline, finishWaitingJobs } from "./ai-pipeline";
+import { AiPipeline, finishWaitingJobs, type AiPipelineHooks } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
@@ -117,23 +117,33 @@ export class RecorderController {
   private readonly asked = new Set<string>();
   private wakeLock: WakeLockSentinel | null = null;
   private pipeline: AiPipeline;
+  private readonly hooks: AiPipelineHooks;
 
   constructor(private readonly onWriteProblem: (message: string) => void) {
+    this.hooks = {
+      onVoiceUnclear: (questionId) => this.setAnswerCheck(questionId, "unclear"),
+      onVoiceAnswered: ({ questionId, verdict, revised }) => {
+        if (!this.isActive()) return;
+        this.set({
+          answerCheck: null,
+          lastVoiceAnswer: { questionId, verdict, at: Date.now(), revised },
+        });
+      },
+      onVoiceAlreadyAnswered: (questionId) => {
+        if (!this.isActive()) return;
+        const change: Partial<RecorderState> = {};
+        if (this.state.lastVoiceAnswer?.questionId === questionId) change.lastVoiceAnswer = null;
+        if (this.state.answerCheck?.questionId === questionId) change.answerCheck = null;
+        if (Object.keys(change).length > 0) this.set(change);
+      },
+    };
     this.pipeline = new AiPipeline(
       () => {
         if (this.state.answerCheck?.status === "checking") this.set({ answerCheck: null });
         void this.refresh();
       },
       (problem) => this.set({ problem, ...(problem ? { answerCheck: null } : {}) }),
-      {
-        onVoiceUnclear: (questionId) => this.setAnswerCheck(questionId, "unclear"),
-        onVoiceAnswered: ({ questionId, verdict, revised }) => {
-          this.set({
-            answerCheck: null,
-            lastVoiceAnswer: { questionId, verdict, at: Date.now(), revised },
-          });
-        },
-      },
+      this.hooks,
     );
   }
 
@@ -323,9 +333,8 @@ export class RecorderController {
   async answer(questionId: string, verdict: "yes" | "no" | "skipped"): Promise<void> {
     await answerQuestion({ data: { questionId, verdict } });
     this.set({
-      answerCheck:
-        this.state.answerCheck?.questionId === questionId ? null : this.state.answerCheck,
-      lastVoiceAnswer: null,
+      ...(this.state.answerCheck?.questionId === questionId ? { answerCheck: null } : {}),
+      ...(this.state.lastVoiceAnswer?.questionId === questionId ? { lastVoiceAnswer: null } : {}),
     });
     await this.refresh();
   }
@@ -384,7 +393,7 @@ export class RecorderController {
   private async finishChecks(sessionId: string) {
     this.set({ progress: { label: "Finishing the AI checks", fraction: 1 } });
     await this.pipeline.finish();
-    const { left } = await finishWaitingJobs(sessionId);
+    const { left } = await finishWaitingJobs(sessionId, undefined, this.hooks);
     if (left > 0) return;
     this.set({ progress: { label: "Writing the summary", fraction: 1 } });
     await summarise({ data: { sessionId } });
@@ -605,7 +614,12 @@ export class RecorderController {
       const { issues, questions } = await getLiveState({ data: { sessionId } });
       const current = this.state.answerCheck;
       const answerCheck = current && current.questionId === questions[0]?.id ? current : null;
-      this.set({ issues, questions, answerCheck });
+      const lastAnswer = this.state.lastVoiceAnswer;
+      const lastVoiceAnswer =
+        lastAnswer && questions.some((question) => question.id === lastAnswer.questionId)
+          ? null
+          : lastAnswer;
+      this.set({ issues, questions, answerCheck, lastVoiceAnswer });
       void this.askAloud();
     } catch (error) {
       console.error("Could not refresh the live issues", error);

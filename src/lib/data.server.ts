@@ -1,3 +1,4 @@
+import type postgres from "postgres";
 import { getSql, toNumber, toNumberOrNull, toText, jsonValue } from "./db.server";
 import {
   defaultLinearSettings,
@@ -701,6 +702,52 @@ export async function getQuestionAnswerState(
   };
 }
 
+export type VoiceAnswerClaim =
+  | { outcome: "answered" | "revised"; question: Question }
+  | { outcome: "unchanged"; status: Question["status"] }
+  | { outcome: "already-answered"; status: Question["status"] | null };
+
+/** Removes the effects of a voice "yes" answer before the question is re-answered. */
+async function reverseVoiceAnswerInTx(
+  tx: postgres.TransactionSql,
+  question: Question,
+): Promise<void> {
+  if (question.status !== "yes" || !question.issue_id) return;
+  if (question.issue_created) {
+    // Any export attempt (sending/sent/failed) means the issue may already be external.
+    const exported = await tx<{ id: string }[]>`
+      SELECT id FROM issue_exports
+      WHERE issue_id = ${question.issue_id}::uuid
+      LIMIT 1
+    `;
+    const linked = await tx<{ id: string }[]>`
+      SELECT id FROM questions
+      WHERE issue_id = ${question.issue_id}::uuid AND id <> ${question.id}::uuid
+      LIMIT 1
+    `;
+    if (exported[0] || linked[0]) {
+      await tx`
+        UPDATE issues
+        SET status = CASE WHEN status = 'merged' THEN status ELSE 'dismissed' END
+        WHERE id = ${question.issue_id}::uuid
+      `;
+      await tx`
+        DELETE FROM issue_sightings
+        WHERE question_id = ${question.id}::uuid
+          AND issue_id = ${question.issue_id}::uuid
+      `;
+    } else {
+      await tx`DELETE FROM issues WHERE id = ${question.issue_id}::uuid`;
+    }
+  } else {
+    await tx`
+      DELETE FROM issue_sightings
+      WHERE question_id = ${question.id}::uuid
+        AND issue_id = ${question.issue_id}::uuid
+    `;
+  }
+}
+
 /** Undoes a voice answer so it can be corrected; returns the old verdict or null. */
 export async function revertVoiceAnswer(
   userId: string,
@@ -719,38 +766,7 @@ export async function revertVoiceAnswer(
     const question = mapQuestion(row);
     if (question.answered_by !== "voice" || question.status === "open") return null;
     const oldStatus = question.status;
-    if (oldStatus === "yes" && question.issue_id) {
-      if (question.issue_created) {
-        const sent = await tx<{ id: string }[]>`
-          SELECT id FROM issue_exports
-          WHERE issue_id = ${question.issue_id}::uuid AND status = 'sent'
-          LIMIT 1
-        `;
-        const linked = await tx<{ id: string }[]>`
-          SELECT id FROM questions
-          WHERE issue_id = ${question.issue_id}::uuid AND id <> ${questionId}::uuid
-          LIMIT 1
-        `;
-        if (sent[0] || linked[0]) {
-          await tx`
-            UPDATE issues SET status = 'dismissed' WHERE id = ${question.issue_id}::uuid
-          `;
-          await tx`
-            DELETE FROM issue_sightings
-            WHERE question_id = ${questionId}::uuid
-              AND issue_id = ${question.issue_id}::uuid
-          `;
-        } else {
-          await tx`DELETE FROM issues WHERE id = ${question.issue_id}::uuid`;
-        }
-      } else {
-        await tx`
-          DELETE FROM issue_sightings
-          WHERE question_id = ${questionId}::uuid
-            AND issue_id = ${question.issue_id}::uuid
-        `;
-      }
-    }
+    await reverseVoiceAnswerInTx(tx, question);
     await tx`
       UPDATE questions
       SET status = 'open', answer = '', issue_id = NULL, issue_created = false,
@@ -758,6 +774,56 @@ export async function revertVoiceAnswer(
       WHERE id = ${questionId}::uuid
     `;
     return oldStatus;
+  });
+}
+
+/**
+ * Atomically claims a voice verdict: settles an open question or revises an existing voice
+ * answer (reversing its old issue effects in the same transaction). Side effects run afterwards.
+ */
+export async function claimVoiceAnswer(
+  userId: string,
+  questionId: string,
+  verdict: "yes" | "no" | "skipped",
+): Promise<VoiceAnswerClaim> {
+  const sql = await getSql();
+  return sql.begin(async (tx): Promise<VoiceAnswerClaim> => {
+    const rows = await tx<Raw[]>`
+      SELECT q.* FROM questions q
+      JOIN sessions s ON s.id = q.session_id
+      WHERE q.id = ${questionId}::uuid AND s.user_id = ${userId}
+      FOR UPDATE OF q
+    `;
+    const row = rows[0];
+    if (!row) return { outcome: "already-answered", status: null };
+    const question = mapQuestion(row);
+    if (question.status === "open") {
+      const claimed = await tx<Raw[]>`
+        UPDATE questions
+        SET status = ${verdict}, answer = '', answered_by = 'voice',
+            issue_id = NULL, issue_created = false
+        WHERE id = ${questionId}::uuid
+        RETURNING *
+      `;
+      if (!claimed[0]) return { outcome: "already-answered", status: question.status };
+      return { outcome: "answered", question: mapQuestion(claimed[0]) };
+    }
+    if (question.answered_by !== "voice") {
+      return { outcome: "already-answered", status: question.status };
+    }
+    if (question.status === verdict) {
+      return { outcome: "unchanged", status: question.status };
+    }
+    await reverseVoiceAnswerInTx(tx, question);
+    const revised = await tx<Raw[]>`
+      UPDATE questions
+      SET status = ${verdict}, answer = '', answered_by = 'voice',
+          issue_id = NULL, issue_created = false
+      WHERE id = ${questionId}::uuid
+      RETURNING *
+    `;
+    if (!revised[0]) return { outcome: "already-answered", status: question.status };
+    return { outcome: "revised", question: mapQuestion(revised[0]) };
   });
 }
 

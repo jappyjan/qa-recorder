@@ -7,6 +7,7 @@ interface Hooks {
     verdict: "yes" | "no" | "skipped";
     revised: boolean;
   }) => void;
+  onVoiceAlreadyAnswered?: (questionId: string) => void;
 }
 
 const mocks = vi.hoisted(() => ({
@@ -19,6 +20,7 @@ const mocks = vi.hoisted(() => ({
       verdict: "yes" | "no" | "skipped";
       revised: boolean;
     }) => void;
+    onVoiceAlreadyAnswered?: (questionId: string) => void;
   },
 }));
 
@@ -67,6 +69,7 @@ import {
   type RecorderState,
 } from "@/lib/recorder/controller";
 import type { Question } from "@/lib/domain";
+import { getLiveState } from "@/lib/session.functions";
 
 interface Internals {
   state: RecorderState;
@@ -75,6 +78,7 @@ interface Internals {
   sources: Map<string, { info: { on: boolean } }>;
   voiceReady(): boolean;
   heard(clip: { samples: Float32Array; startedAgoMs: number; endedAgoMs: number }): Promise<void>;
+  refresh(): Promise<void>;
 }
 
 const question: Question = {
@@ -245,14 +249,65 @@ describe("voice answer gating in the recorder controller", () => {
     });
   });
 
-  it("clears lastVoiceAnswer when the user answers with a button", async () => {
+  it("clears lastVoiceAnswer when the user answers that same question with a button", async () => {
+    const { controller, internals } = setup("en", true);
+    internals.state = {
+      ...internals.state,
+      lastVoiceAnswer: { questionId: "question-1", verdict: "yes", at: Date.now() },
+    };
+
+    await controller.answer("question-1", "no");
+
+    expect(controller.getState().lastVoiceAnswer).toBeNull();
+  });
+
+  it("keeps the last voice answer when a button answers a different question", async () => {
+    const { controller, internals } = setup("en", true);
+    const lastVoiceAnswer = { questionId: "question-old", verdict: "yes" as const, at: Date.now() };
+    internals.state = { ...internals.state, lastVoiceAnswer };
+
+    await controller.answer("question-1", "no");
+
+    expect(controller.getState().lastVoiceAnswer).toEqual(lastVoiceAnswer);
+  });
+
+  it("clears stale lastVoiceAnswer when refresh shows that question open again", async () => {
+    const { controller, internals } = setup("en", true);
+    internals.state = {
+      ...internals.state,
+      lastVoiceAnswer: { questionId: "question-1", verdict: "yes", at: Date.now() },
+    };
+    vi.mocked(getLiveState).mockResolvedValueOnce({ issues: [], questions: [question] });
+
+    await internals.refresh();
+
+    expect(controller.getState().lastVoiceAnswer).toBeNull();
+  });
+
+  it("clears lastVoiceAnswer and checking state when the pipeline says already answered", () => {
     const { controller, internals } = setup("en", true);
     internals.state = {
       ...internals.state,
       lastVoiceAnswer: { questionId: "question-old", verdict: "yes", at: Date.now() },
+      answerCheck: { questionId: "question-old", status: "checking" },
     };
 
-    await controller.answer("question-1", "no");
+    mocks.hooks?.onVoiceAlreadyAnswered?.("question-old");
+
+    expect(controller.getState().lastVoiceAnswer).toBeNull();
+    expect(controller.getState().answerCheck).toBeNull();
+  });
+
+  it("ignores pipeline voice hooks after release or while saving", () => {
+    const { controller, internals } = setup("en", true);
+    internals.state = { ...internals.state, phase: "saving" };
+
+    mocks.hooks?.onVoiceAnswered?.({
+      questionId: "question-old",
+      verdict: "no",
+      revised: true,
+    });
+    mocks.hooks?.onVoiceAlreadyAnswered?.("question-1");
 
     expect(controller.getState().lastVoiceAnswer).toBeNull();
   });
