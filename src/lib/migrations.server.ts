@@ -166,6 +166,64 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
 `,
   },
   {
+    id: "0002_mcp_oauth",
+    sql: `
+CREATE TABLE oauth_clients (
+  client_id text PRIMARY KEY,
+  client_name text NOT NULL,
+  redirect_uris jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE oauth_authorization_codes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  code_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  redirect_uri text NOT NULL,
+  code_challenge text NOT NULL,
+  scope text NOT NULL,
+  resource text,
+  expires_at timestamptz NOT NULL,
+  used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_authorization_codes_expires_idx ON oauth_authorization_codes (expires_at);
+
+CREATE TABLE oauth_access_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  scope text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  last_used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_access_tokens_user_client_idx ON oauth_access_tokens (user_id, client_id);
+
+CREATE TABLE oauth_refresh_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  scope text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  authorized_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_refresh_tokens_user_client_idx ON oauth_refresh_tokens (user_id, client_id);
+`,
+  },
+  {
+    id: "0003_drop_mcp_tokens",
+    sql: `
+DROP TABLE IF EXISTS mcp_tokens;
+`,
+  },
+  {
     id: "0002_linear_settings",
     sql: `
 ALTER TABLE tracker_connections
@@ -174,7 +232,7 @@ COMMENT ON COLUMN tracker_connections.linear_settings IS 'Per-user Linear AI tog
 `,
   },
   {
-    id: "0002_session_logs",
+    id: "0004_session_logs",
     sql: `
 CREATE TABLE ingest_tokens (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -217,7 +275,7 @@ COMMENT ON COLUMN session_clock.pauses IS 'Array of {"pausedAt": ISO-8601 wall t
 `,
   },
   {
-    id: "0003_log_issue_links",
+    id: "0005_log_issue_links",
     sql: `
 CREATE TABLE log_issue_links (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -236,13 +294,13 @@ CREATE INDEX log_issue_links_issue_idx ON log_issue_links (issue_id, created_at,
 `,
   },
   {
-    id: "0004_session_logs_ai_opt_in",
+    id: "0006_session_logs_ai_opt_in",
     sql: `
 ALTER TABLE sessions ADD COLUMN logs_ai_enabled boolean NOT NULL DEFAULT false;
 `,
   },
   {
-    id: "0005_session_clock_revision",
+    id: "0007_session_clock_revision",
     sql: `
 ALTER TABLE session_clock ADD COLUMN revision integer NOT NULL DEFAULT 0;
 `,

@@ -5,18 +5,18 @@ records what the app actually reads and serves so deployment and backup docs can
 
 ## Runtime environment actually read
 
-| Variable                                                                              | Where / behaviour                                                                                                                                                                                                                                                                                                                                                                               |
-| ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `APP_URL`                                                                             | Public origin (no trailing slash recommended), e.g. `https://snag.example.com`. Used for `redirect_uri` derivation, same-origin checks and to decide `Secure` on cookies (`https://` ⇒ Secure). Required for sign-in.                                                                                                                                                                           |
-| `OIDC_REDIRECT_URI`                                                                   | Optional override for the callback URL; otherwise `${APP_URL}/auth/callback`. Any pathname is supported: `src/server.ts` routes that pathname (with or without trailing slash) to the auth handler, and the callback URL/query is built from the override. Must not collide with `/auth/login` or `/auth/logout` (fails with 503 config error).                                                 |
-| `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`                             | OIDC discovery + authorization code flow with PKCE (S256), `state` and `nonce` (`openid-client`). Missing values make `/auth/login` answer 503.                                                                                                                                                                                                                                                 |
-| `OIDC_CLIENT_AUTH_METHOD`                                                             | Optional: `client_secret_post` (default) or `client_secret_basic`. Anything else fails `/auth/login` with a clear 503 config error.                                                                                                                                                                                                                                                             |
-| `SESSION_SECRET`                                                                      | HS256 key for the signed session cookie (`jose`) and the OIDC state cookie. Must be at least **32 UTF-8 bytes**; shorter values fail sign-in with a 503 config error. No session table.                                                                                                                                                                                                         |
-| `DATABASE_URL`                                                                        | Postgres connection string (`postgres` driver, pool max 5). Required for any data access and for `/healthz`.                                                                                                                                                                                                                                                                                    |
-| `APP_ENCRYPTION_KEY`                                                                  | Unchanged `secret-box.server.ts` (AES-256-GCM `v1.<iv>.<ciphertext>`, AAD `tracker:<userId>:<target>`).                                                                                                                                                                                                                                                                                         |
-| `RECORDINGS_DIR`                                                                      | Code default `./data/recordings` (local-friendly; gitignored via `data/`); Docker/compose sets `/data/recordings`. Files live at `<RECORDINGS_DIR>/<sessionId>/{parts,media,shots,logs}/<name>`; in-flight TUS uploads at `<RECORDINGS_DIR>/.tus/`. Session logs (Phase 1) are `logs/<source>-<chunkId>.ndjson` and are deleted with the session directory; no new env vars or retention sweep. |
-| `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL_FLASH`, `DEEPSEEK_MODEL_PRO` | Direct DeepSeek client (`src/lib/deepseek.server.ts`). **Only** `DEEPSEEK_API_KEY` is read (the old `UDC_DEEPSEEK_API_KEY` fallback was removed).                                                                                                                                                                                                                                               |
-| `PORT`, `HOST`, `NODE_ENV`                                                            | Read by Nitro `node-server` (image defaults: 3000 / 0.0.0.0 / production).                                                                                                                                                                                                                                                                                                                      |
+| Variable                                                                              | Where / behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `APP_URL`                                                                             | Public origin (no trailing slash recommended), e.g. `https://snag.example.com`. Used for `redirect_uri` derivation, same-origin checks and to decide `Secure` on cookies (`https://` ⇒ Secure). Required for sign-in. Also used as the OAuth issuer/resource base for metadata endpoints and `/mcp` Origin checks, and for short-lived signed file URLs returned by the MCP `get_media` and `get_screenshot` tools (falls back to the request origin if unset). |
+| `OIDC_REDIRECT_URI`                                                                   | Optional override for the callback URL; otherwise `${APP_URL}/auth/callback`. Any pathname is supported: `src/server.ts` routes that pathname (with or without trailing slash) to the auth handler, and the callback URL/query is built from the override. Must not collide with `/auth/login` or `/auth/logout` (fails with 503 config error).                                                                                                                 |
+| `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`                             | OIDC discovery + authorization code flow with PKCE (S256), `state` and `nonce` (`openid-client`). Missing values make `/auth/login` answer 503.                                                                                                                                                                                                                                                                                                                 |
+| `OIDC_CLIENT_AUTH_METHOD`                                                             | Optional: `client_secret_post` (default) or `client_secret_basic`. Anything else fails `/auth/login` with a clear 503 config error.                                                                                                                                                                                                                                                                                                                             |
+| `SESSION_SECRET`                                                                      | HS256 key for the signed session cookie (`jose`), the OIDC state cookie and OAuth consent JWTs, and the HMAC-SHA256 key for short-lived signed file URLs. Must be at least **32 UTF-8 bytes**; shorter values fail sign-in with a 503 config error. No session table.                                                                                                                                                                                           |
+| `DATABASE_URL`                                                                        | Postgres connection string (`postgres` driver, pool max 5). Required for any data access and for `/healthz`.                                                                                                                                                                                                                                                                                                                                                    |
+| `APP_ENCRYPTION_KEY`                                                                  | Unchanged `secret-box.server.ts` (AES-256-GCM `v1.<iv>.<ciphertext>`, AAD `tracker:<userId>:<target>`).                                                                                                                                                                                                                                                                                                                                                         |
+| `RECORDINGS_DIR`                                                                      | Code default `./data/recordings` (local-friendly; gitignored via `data/`); Docker/compose sets `/data/recordings`. Files live at `<RECORDINGS_DIR>/<sessionId>/{parts,media,shots,logs}/<name>`; in-flight TUS uploads at `<RECORDINGS_DIR>/.tus/`. Session logs are `logs/<source>-<chunkId>.ndjson` and are deleted with the session directory; no new env vars or retention sweep.                                                                           |
+| `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL_FLASH`, `DEEPSEEK_MODEL_PRO` | Direct DeepSeek client (`src/lib/deepseek.server.ts`). **Only** `DEEPSEEK_API_KEY` is read (the old `UDC_DEEPSEEK_API_KEY` fallback was removed).                                                                                                                                                                                                                                                                                                               |
+| `PORT`, `HOST`, `NODE_ENV`                                                            | Read by Nitro `node-server` (image defaults: 3000 / 0.0.0.0 / production).                                                                                                                                                                                                                                                                                                                                                                                      |
 
 Nothing is read at build time (no `VITE_*`, no Supabase or Lovable env). There is **no allowlist**:
 any account the OIDC provider authenticates gets a session, and all sessions, child rows and files
@@ -24,19 +24,30 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 
 ## Schema and migrations
 
-- Schema lives in `src/lib/migrations.server.ts` (`0001_initial_schema`,
-  `0002_linear_settings`, `0002_session_logs`, `0003_log_issue_links`,
-  `0004_session_logs_ai_opt_in` and `0005_session_clock_revision`, 13 app tables plus
-  `schema_migrations`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
-  `add_session_usage` RPC). `0002_linear_settings` adds `tracker_connections.linear_settings`
-  (JSONB, default `{}`): the per-user Linear AI-suggestion toggle and per-team Linear field
-  defaults (project/labels/assignee/state/priority policy), normalized when read and preserved
-  when a key is replaced. `0002_session_logs` adds `ingest_tokens`, `log_chunks` and
-  `session_clock`; `0003` adds `log_issue_links` (cascades from `sessions` and `issues`); `0004`
-  adds `sessions.logs_ai_enabled boolean NOT NULL DEFAULT false` (per-session AI log opt-in, off
-  by default); `0005` adds `session_clock.revision integer NOT NULL DEFAULT 0` for monotonic
-  clock writes. `user_id` is `text`; the old `drizzle/` directory and Drizzle dependencies were
-  removed.
+- Schema lives in `src/lib/migrations.server.ts` (17 app tables plus `schema_migrations`: the
+  initial 9, four OAuth tables in `0002_mcp_oauth`, and four log tables in
+  `0004_session_logs`/`0005_log_issue_links`; no `app_owners`, no RLS, no `auth`/`storage`
+  schemas, no `add_session_usage` RPC). `user_id` is `text`; the old `drizzle/` directory and
+  Drizzle dependencies were removed.
+- `0002_linear_settings` adds `tracker_connections.linear_settings` (JSONB, default `{}`): the
+  per-user Linear AI-suggestion toggle and per-team Linear field defaults
+  (project/labels/assignee/state/priority policy), normalized when read and preserved when a key is
+  replaced.
+- `0002_mcp_oauth`: `oauth_clients` (public dynamic clients: `client_id` `snag_oauth_…`,
+  `client_name`, `redirect_uris` jsonb), `oauth_authorization_codes` (SHA-256 `code_hash`, client,
+  user, redirect URI, PKCE challenge, scope, resource, `expires_at`, `used_at`),
+  `oauth_access_tokens` (`token_hash`, client, user, scope, `expires_at`, `revoked_at`,
+  `last_used_at`) and `oauth_refresh_tokens` (`token_hash`, client, user, scope, `expires_at`,
+  `revoked_at`, `authorized_at` preserved across refresh rotations). All codes/tokens are stored
+  only as SHA-256 hex hashes; no FK to a users table (OIDC `sub`). `0003_drop_mcp_tokens` runs
+  `DROP TABLE IF EXISTS mcp_tokens` so dev DBs that applied the earlier unmerged migration clean up
+  (fresh DBs no-op).
+- `0004_session_logs` (renumbered after the MCP/Linear migrations) adds `ingest_tokens`,
+  `log_chunks` and `session_clock`; `0005_log_issue_links` adds `log_issue_links` (cascades from
+  `sessions` and `issues`); `0006_session_logs_ai_opt_in` adds
+  `sessions.logs_ai_enabled boolean NOT NULL DEFAULT false` (per-session AI log opt-in, off by
+  default); `0007_session_clock_revision` adds `session_clock.revision integer NOT NULL DEFAULT 0`
+  for monotonic clock writes.
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first
   request) and every query awaits the same idempotent promise, so a briefly unavailable DB at boot
@@ -48,12 +59,14 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 ## Auth routes and cookie
 
 - `GET /auth/login` → discovery, sets `snag_oidc` state cookie (10 min, Path `/auth`), 302 to IdP.
-  `client_secret_post` is the default client auth method; set `OIDC_CLIENT_AUTH_METHOD=client_secret_basic`
-  for providers that require HTTP Basic.
+  Accepts optional `next` only when it is a safe same-origin relative path to `/oauth/authorize`
+  (`safeAuthNext`; no `//`, backslash/control chars, length cap), stored in the signed OIDC state
+  JWT; anything else is ignored. `client_secret_post` is the default client auth method; set
+  `OIDC_CLIENT_AUTH_METHOD=client_secret_basic` for providers that require HTTP Basic.
 - `GET <callback>` (default `/auth/callback`, path from `OIDC_REDIRECT_URI`) → checks state cookie,
-  exchanges code (PKCE + expected state/nonce, ID token required), sets session cookie, 302 to
-  `/sessions`. Any failure (bad/missing state, IdP error) → 302 **`/auth?problem=true`**
-  (the `/auth` page accepts `problem=true`, `problem=1`, numeric 1).
+  exchanges code (PKCE + expected state/nonce, ID token required), sets session cookie, 302 to the
+  safe `next` target when present or `/sessions`. Any failure (bad/missing state, IdP error) → 302
+  **`/auth?problem=true`** (the `/auth` page accepts `problem=true`, `problem=1`, numeric 1).
 - `POST /auth/logout` only → same-origin check (`Origin`, else `Sec-Fetch-Site: same-origin`, else
   `Referer`; cross-site or header-less requests get 403), clears both `snag_session` and
   `snag_oidc` cookies, 303 to `/auth`. `GET /auth/logout` → 405. `src/lib/sign-out.ts` uses POST.
@@ -61,6 +74,29 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with `https://`.
 - Server functions use the `requireUser` function middleware (`src/lib/auth-middleware.ts`) and
   take the user id from the verified cookie only. `getViewer` is the route guard helper.
+- MCP access uses interactive OAuth 2.1-style authorization (`src/lib/oauth.server.ts`,
+  `src/lib/oauth-http.server.ts`): Snag is the authorization server for its own `/mcp` resource and
+  uses the Snag session cookie (OIDC sign-in) for the interactive step. Metadata endpoints
+  (`/.well-known/oauth-protected-resource[/mcp]`, `/.well-known/oauth-authorization-server[/mcp]`),
+  dynamic public client registration (`POST /oauth/register`, no client secrets), consent page
+  (`GET`/`POST /oauth/authorize`, signed HS256 consent JWT using `SESSION_SECRET`),
+  authorization-code + S256 PKCE token exchange and refresh rotation (`POST /oauth/token`) and
+  revocation (`POST /oauth/revoke`). Access tokens last 1 h, refresh tokens 30 d, codes 5 min; all
+  raw values (`snag_oa_at_…` / `snag_oa_rt_…` / `snag_oa_code_…`) are returned once and stored only
+  as SHA-256 hashes. Unauthenticated `/oauth/authorize` redirects to `/auth/login?next=…`; consent
+  never redirects to unvalidated client/redirect URIs. The `resource` parameter (authorize and
+  token endpoints, both grants) must equal `<base>/mcp` (`invalid_target`). Token state mutations
+  and revocations serialize per `(user_id, client_id)` with a transaction advisory lock; refresh
+  rotation preserves `authorized_at`; replaying a revoked refresh token revokes the whole active
+  token family; revoking a refresh token revokes its access+refresh pair, while revoking an access
+  token only revokes that token. Dynamic clients are capped at 200 with unused-client pruning
+  (>1 h at registration, >1 day in the hourly `pruneOAuthData()` sweep, which also removes codes
+  expired >1 day and tokens expired/revoked >30 days; referenced tokens are never cascade-deleted)
+  and return `429 temporarily_unavailable` + `Retry-After` at the cap. Settings → MCP access lists
+  app connections with any active refresh or access token (idempotent owner revoke via
+  `src/lib/mcp-oauth.functions.ts`). There are no static personal tokens and no built-in stdio
+  bridge; stdio-only clients use an external OAuth bridge such as
+  `npx mcp-remote https://<domain>/mcp`. See `09-mcp.md`.
 - Server-function error boundary (`src/lib/server-fn-errors.ts`, registered globally in
   `src/start.ts`): unexpected errors (DB/network/config/bugs) are logged server-side and replaced
   by a generic `500` error, so raw messages never reach the client. Deliberate errors with a numeric
@@ -118,14 +154,25 @@ Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with
   - `GET`/`HEAD`: cookie-auth + ownership, `Range`/`206`/`416` support (empty files answer 416 to
     any Range), `Accept-Ranges: bytes`, `Cache-Control: private, max-age=3600`.
     `?download=<filename>` adds `Content-Disposition: attachment`. Used for video playback,
-    screenshots, PDF shot loading and downloads.
-  - `PUT` (shots and parts only): streams the body to disk atomically, 256 MiB cap. Used for live
-    piece backups and issue screenshots.
-  - `DELETE`: removes one owned file.
+    screenshots, PDF shot loading and downloads. When there is no valid cookie, `GET`/`HEAD` also
+    accept an OAuth access token (`Authorization: Bearer <access token>`), scoped to that token's
+    user (non-owned files still 404; invalid/revoked/expired tokens 401 with
+    `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource"`), or
+    a short-lived signed URL (`?expires=<epoch>&sig=<hmac>`, HMAC-SHA256 with `SESSION_SECRET` over
+    `${path}\n${expires}`, 1 hour, issued by MCP `get_media` / `get_screenshot`; tampered/expired →
+    401). Signed URLs never need a header.
+  - `PUT` (shots and parts only): cookie-auth only; streams the body to disk atomically, 256 MiB
+    cap. Used for live piece backups and issue screenshots. An OAuth bearer token or signed URL gets 403.
+  - `DELETE`: cookie-auth only; removes one owned file. An OAuth bearer token or signed URL gets 403.
+  - TUS `/files` uploads remain cookie-only (never accept OAuth tokens or signed URLs).
+  - The `logs` folder is validated internally (`parseRecordingPath` allows it and `parseLogPath`
+    enforces `<source>-<32-hex-chunkId>.ndjson`) but `/api/files/...` rejects it (400) for all auth
+    types, so logs are only readable through ownership-checked server functions (review, exports,
+    links, preview and AI context).
 - Paths are strictly lowercase `<uuid>/(parts|media|shots|logs)/[A-Za-z0-9][A-Za-z0-9._-]*` and
   resolved under `RECORDINGS_DIR`; traversal/encoded separators/uppercase session ids are rejected
-  before any DB lookup. Log chunk names additionally must match
-  `<source>-<32-hex-chunkId>.ndjson` (`parseLogPath`). Existing symlinks in the path below `RECORDINGS_DIR` are rejected (`lstat`) for reads,
+  before any DB lookup. Existing symlinks in the path below `RECORDINGS_DIR` are rejected (`lstat`)
+  for reads,
   writes and listings; temp files are created with `wx`.
 - Audio input track ids are derived from a hash (`input-<8 hex>`) and legacy ids are sanitised
   before becoming media file names, so arbitrary browser `deviceId` strings cannot break storage.
@@ -147,14 +194,24 @@ Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with
 - `GET /healthz` is the readiness route: requires `DATABASE_URL`, awaits `ensureSchema()` and runs
   `SELECT 1`; returns `200 {"ok":true}` when ready and `503 {"ok":false}` when the DB/migrations are
   unavailable or not configured. No OIDC/DeepSeek dependency.
+- `src/lib/mcp.server.ts` implements the raw `/mcp` Streamable HTTP MCP endpoint (POST only,
+  stateless JSON responses, `@modelcontextprotocol/sdk` `McpServer` + web-standard transport,
+  OAuth access-token bearer auth with `WWW-Authenticate: Bearer resource_metadata=…` on 401, Origin
+  check, 1 MiB body cap, read-only tools scoped to the token's user via SQL joins on
+  `sessions.user_id`). `src/lib/mcp-data.server.ts` holds the read queries and signs 1-hour media/
+  screenshot URLs with `buildSignedFileUrl`. Tool errors are safe fixed messages; internal errors
+  are logged server-side and never returned with stack/DB detail. MCP tools never expose tracker
+  connections, encrypted keys, env vars, raw filesystem paths or token hashes.
 - `src/server.ts` handles `/healthz`, auth routes (including an `OIDC_REDIRECT_URI` override path),
-  `/files*`, `/api/files/*` and `/api/ingest*` before SSR. TanStack Start SSR/server functions
-  handle everything else.
+  the OAuth metadata and `/oauth/*` routes, `/files*`, `/api/files/*`, `/api/ingest*` and `/mcp`
+  before SSR. TanStack Start SSR/server functions handle everything else.
 - `vite.config.ts` uses TanStack Start + React + Tailwind + `vite-tsconfig-paths` + Nitro directly
   (`preset: node-server` by default; `NITRO_PRESET` can override). No Lovable wrapper.
 - Tests: `bun run test` (unit: auth/OIDC mock IdP flows for post+basic and callback override,
   cookie/logout/secret checks, storage/Range/symlink/TUS expiry, server-fn error boundary, upload
   retry pre-check, issue validation, track ids, tracker encryption, DeepSeek, rules, routing, log
-  redaction/clock/payload/ingest helpers). It prints a visible warning when integration tests are
-  skipped. DB/TUS/file-scoping + log ingest/token/clock integration tests:
-  `TEST_DATABASE_URL=postgresql://... bun run test:integration` (fresh/disposable Postgres).
+  redaction/clock/payload/ingest helpers/collector/UI, and OAuth helper/PKCE/DCR/consent-JWT/
+  signed-URL/tool-schema and database-free OAuth/MCP HTTP checks). It prints a visible warning when
+  integration tests are skipped. DB/TUS/file-scoping, log ingest/token/clock/AI-token and OAuth MCP
+  server integration tests: `TEST_DATABASE_URL=postgresql://... bun run test:integration`
+  (fresh/disposable Postgres; runs `db.integration.test.ts` and `mcp.integration.test.ts`).

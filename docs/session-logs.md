@@ -443,7 +443,7 @@ It is saved in the browser's IndexedDB with the recording (clock updates use one
 transaction) and persisted to the server on start, pause, resume and stop, and again by
 finalise/crash recovery. Persistence is serialized in call order in the controller and the stop
 clock is awaited immediately after `clock.stop()` before slow recorder/finalise/status work.
-Migration `0005_session_clock_revision` adds a monotonic `session_clock.revision`; each client
+Migration `0007_session_clock_revision` adds a monotonic `session_clock.revision`; each client
 write carries its revision and the server rejects stale revisions (`WHERE revision < incoming`),
 so an older pause/resume snapshot cannot overwrite a newer stop clock.
 
@@ -526,7 +526,7 @@ both the issue and the session. The generic `/api/files` route still refuses the
 
 ## AI log context (Phase 3, opt-in, default off)
 
-Migration `0004_session_logs_ai_opt_in` adds `sessions.logs_ai_enabled boolean NOT NULL DEFAULT
+Migration `0006_session_logs_ai_opt_in` adds `sessions.logs_ai_enabled boolean NOT NULL DEFAULT
 false`. Nothing from logs is sent to DeepSeek unless the owner turns it on for that session:
 
 - Server functions in `src/lib/log.functions.ts`:

@@ -13,7 +13,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "start": "node .output/server/index.mjs",
-    "test:integration": "vitest run src/test/db.integration.test.ts"
+    "test:integration": "vitest run src/test/db.integration.test.ts src/test/mcp.integration.test.ts"
   },
   "overrides": {
     "rolldown": "1.2.1",
@@ -22,6 +22,7 @@
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@pdf-lib/fontkit": "^1.1.1",
     "@radix-ui/react-accordion": "^1.2.12",
     "@radix-ui/react-alert-dialog": "^1.1.15",

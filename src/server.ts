@@ -50,7 +50,9 @@ function boot(): Promise<void> {
   if (!booted) {
     booted = (async () => {
       const { startTusMaintenance } = await import("./lib/files.server");
+      const { startOAuthMaintenance } = await import("./lib/oauth.server");
       startTusMaintenance();
+      startOAuthMaintenance();
       if (!process.env["DATABASE_URL"]?.trim()) {
         console.warn("[db] DATABASE_URL is not set; database routes will fail");
         return;
@@ -79,7 +81,7 @@ async function health(): Promise<Response> {
   }
 }
 
-/** Auth routes, TUS uploads, private file serving and health never go through SSR. */
+/** Auth/OAuth routes, TUS uploads, private file serving, MCP and health never go through SSR. */
 async function handleRaw(request: Request): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -88,6 +90,11 @@ async function handleRaw(request: Request): Promise<Response | null> {
   }
   if (isAuthRoute(path)) {
     return handleAuthRequest(request, url);
+  }
+  if (path.startsWith("/.well-known/oauth-") || path === "/oauth" || path.startsWith("/oauth/")) {
+    const { handleOAuthRequest } = await import("./lib/oauth-http.server");
+    const response = await handleOAuthRequest(request, url);
+    if (response) return response;
   }
   if (path === "/files" || path.startsWith("/files/")) {
     const { handleTusRequest } = await import("./lib/files.server");
@@ -100,6 +107,10 @@ async function handleRaw(request: Request): Promise<Response | null> {
   if (path === "/api/ingest" || path.startsWith("/api/ingest/")) {
     const { handleIngestRequest } = await import("./lib/ingest.server");
     return handleIngestRequest(request, url);
+  }
+  if (path === "/mcp" || path === "/mcp/") {
+    const { handleMcpRequest } = await import("./lib/mcp.server");
+    return handleMcpRequest(request, url);
   }
   return null;
 }
