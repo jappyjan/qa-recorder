@@ -1,11 +1,19 @@
-import { answerQuestion, speakQuestion, summarise, type AiProblem } from "../ai.functions";
+import { speakQuestion, summarise, type AiProblem } from "../ai.functions";
 import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
-import { addMarker, createSession, getLiveState, setSessionStatus } from "../session.functions";
+import { getLiveState, setSessionStatus } from "../session.functions";
 import { AiPipeline, runWaitingJobs } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
+import { newId } from "./id";
 import {
+  clearOutbox,
+  clearRecording,
+  enqueueOutbox,
+  getOrCreateSummaryKey,
+  clearSummaryKey,
+  getRecording,
+  pendingAnsweredQuestionIds,
   savePiece,
   saveRecording,
   updateRecording,
@@ -14,7 +22,8 @@ import {
   type TrackInfo,
 } from "./local-store";
 import { notifyTabs, takeSessionOwnership, type SessionOwnership } from "./locks";
-import { scanPending } from "./recovery";
+import { ensureSessionCreated } from "./outbox";
+import { requestOutboxFlush, scanPending } from "./recovery";
 import { SpeechDetector, toWav, type SpeechClip } from "./speech";
 import { TAB_ID } from "./tab-id";
 import { deviceTrackId } from "./track-id";
@@ -135,6 +144,7 @@ export class RecorderController {
   private playingQuestion = false;
   private asking = false;
   private readonly asked = new Set<string>();
+  private readonly answeredLocally = new Set<string>();
   private wakeLock: WakeLockSentinel | null = null;
   private pipeline: AiPipeline;
 
@@ -244,14 +254,8 @@ export class RecorderController {
     const picture = screen?.stream.getVideoTracks()[0];
     if (!screen || !picture) throw new Error("Choose what to record first");
     const audio = await this.context();
-    const session = await createSession({
-      data: {
-        title: details.title,
-        brief: details.brief,
-        language: details.language,
-        surface: screen.surface,
-      },
-    });
+    // The session id is generated here so recording can start without a connection.
+    const sessionId = newId();
 
     const tracks: { info: TrackInfo; stream: MediaStream }[] = [
       {
@@ -264,13 +268,14 @@ export class RecorderController {
       })),
     ];
 
-    const ownership = await takeSessionOwnership(session.id);
+    const ownership = await takeSessionOwnership(sessionId);
     if (!ownership) throw new Error("This recording is already being handled in another tab");
     this.ownership = ownership;
     this.disposed = false;
+    this.answeredLocally.clear();
     try {
       await saveRecording({
-        sessionId: session.id,
+        sessionId,
         title: details.title,
         startedAt: Date.now(),
         tracks: tracks.map((track) => track.info),
@@ -290,19 +295,35 @@ export class RecorderController {
         lastError: null,
         progress: null,
         backupFailures: 0,
+        sessionCreated: false,
       } satisfies LocalRecording);
+      // Durable before capture starts; session sync is attempted in the background.
+      await enqueueOutbox({
+        sessionId,
+        kind: "session.create",
+        idempotencyKey: sessionId,
+        payload: {
+          title: details.title,
+          brief: details.brief,
+          language: details.language,
+          surface: screen.surface,
+        },
+      });
     } catch (error) {
+      await clearOutbox(sessionId).catch(() => undefined);
+      await clearRecording(sessionId).catch(() => undefined);
       await ownership.release().catch(() => undefined);
       this.ownership = null;
       throw error;
     }
-    notifyTabs({ type: "changed", sessionId: session.id });
+    notifyTabs({ type: "changed", sessionId });
+    void requestOutboxFlush();
 
     try {
       if (details.language === OTHER_LANGUAGE) this.detector = null;
       else this.detector = new SpeechDetector(audio.sampleRate);
       this.startWatching(picture);
-      this.recorders = tracks.map((track) => this.record(session.id, track.info, track.stream));
+      this.recorders = tracks.map((track) => this.record(sessionId, track.info, track.stream));
       this.clock.start(performance.now());
       this.recorders.forEach((recorder) => recorder.start(PIECE_MS));
     } catch (error) {
@@ -316,17 +337,17 @@ export class RecorderController {
       this.recorders = [];
       this.release();
       await this.releaseOwnership();
-      await updateRecording(session.id, (current) => ({
+      await updateRecording(sessionId, (current) => ({
         ...current,
         state: "failed",
         lastError: messageOf(error),
       })).catch(() => undefined);
-      notifyTabs({ type: "changed", sessionId: session.id });
+      notifyTabs({ type: "changed", sessionId });
       throw error;
     }
     this.set({
       phase: "recording",
-      sessionId: session.id,
+      sessionId,
       spokenQuestions: details.spokenQuestions,
       storageError: null,
       backupWarning: null,
@@ -357,18 +378,49 @@ export class RecorderController {
   async mark(): Promise<void> {
     const { sessionId } = this.state;
     if (!sessionId || !this.isActive()) return;
+    const atMs = Math.round(this.position());
     this.set({ marks: this.state.marks + 1 });
     try {
-      await addMarker({ data: { sessionId, atMs: Math.round(this.position()) } });
+      await enqueueOutbox({
+        sessionId,
+        kind: "marker.add",
+        idempotencyKey: newId(),
+        payload: { atMs },
+      });
     } catch (error) {
       this.set({ marks: this.state.marks - 1 });
       throw error;
     }
+    notifyTabs({ type: "changed", sessionId });
+    void requestOutboxFlush();
   }
 
   async answer(questionId: string, verdict: "yes" | "no" | "skipped"): Promise<void> {
-    await answerQuestion({ data: { questionId, verdict } });
-    await this.refresh();
+    const current = this.state.questions;
+    const index = current.findIndex((question) => question.id === questionId);
+    const questionSessionId =
+      this.state.sessionId ?? (index >= 0 ? current[index]?.session_id : undefined);
+    if (!questionSessionId) throw new Error("No recording is active");
+    this.answeredLocally.add(questionId);
+    this.set({ questions: current.filter((question) => question.id !== questionId) });
+    try {
+      await enqueueOutbox({
+        sessionId: questionSessionId,
+        kind: "question.answer",
+        idempotencyKey: newId(),
+        payload: { questionId, verdict },
+      });
+    } catch (error) {
+      this.answeredLocally.delete(questionId);
+      if (index >= 0) {
+        const restored = [...this.state.questions];
+        restored.splice(Math.min(index, restored.length), 0, current[index]!);
+        this.set({ questions: restored });
+      }
+      throw error;
+    }
+    notifyTabs({ type: "changed", sessionId: questionSessionId });
+    void requestOutboxFlush();
   }
 
   async stop(reason?: "user" | "quota" | "storage"): Promise<void> {
@@ -405,12 +457,15 @@ export class RecorderController {
       Math.round(duration),
       failedStorage ? this.state.storageError : null,
     );
-    try {
-      await setSessionStatus({
-        data: { sessionId, status: "processing", durationMs: Math.round(duration) },
-      });
-    } catch (error) {
-      console.error("Could not update the session", error);
+    const local = await getRecording(sessionId).catch(() => undefined);
+    if (local?.sessionCreated !== false) {
+      try {
+        await setSessionStatus({
+          data: { sessionId, status: "processing", durationMs: Math.round(duration) },
+        });
+      } catch (error) {
+        console.error("Could not update the session", error);
+      }
     }
     if (failedStorage) {
       this.set({
@@ -436,6 +491,11 @@ export class RecorderController {
     notifyTabs({ type: "changed", sessionId });
     try {
       await this.backups;
+      // Ordering: session.create must be acknowledged before finalise/TUS upload.
+      const created = await ensureSessionCreated(sessionId, { force: true });
+      if (created.status !== "created") {
+        throw new Error(created.error ?? "The session could not be created yet");
+      }
       await finaliseRecording(sessionId, (progress) => this.set({ progress }));
     } catch (error) {
       console.error("Saving the recording failed", error);
@@ -462,7 +522,9 @@ export class RecorderController {
     const { left } = await runWaitingJobs(sessionId);
     if (left > 0) return;
     this.set({ progress: { label: "Writing the summary", fraction: 1 } });
-    await summarise({ data: { sessionId } });
+    const clientKey = await getOrCreateSummaryKey(sessionId);
+    const result = await summarise({ data: { sessionId, clientKey } });
+    if (result.ok) await clearSummaryKey(sessionId).catch(() => undefined);
   }
 
   isActive(): boolean {
@@ -612,7 +674,7 @@ export class RecorderController {
         void this.stop();
       }
       const path = `${sessionId}/parts/${String(piece.seq).padStart(6, "0")}.webm`;
-      this.backups = this.backups.then(() => this.backupPart(path, data));
+      this.backups = this.backups.then(() => this.backupPart(sessionId, path, data));
     });
     return recorder;
   }
@@ -644,7 +706,10 @@ export class RecorderController {
     this.set({ backupWarning: warning });
   }
 
-  private async backupPart(path: string, data: Blob): Promise<void> {
+  private async backupPart(sessionId: string, path: string, data: Blob): Promise<void> {
+    // Quietly wait for session.create: the local pieces stay the source of truth.
+    const local = await getRecording(sessionId).catch(() => undefined);
+    if (local?.sessionCreated === false) return;
     const attempts = this.backupUnavailable ? 1 : BACKUP_RETRY_DELAYS.length + 1;
     for (let attempt = 0; attempt < attempts; attempt++) {
       try {
@@ -761,9 +826,16 @@ export class RecorderController {
   private async refresh() {
     const { sessionId } = this.state;
     if (!sessionId) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     try {
       const { issues, questions } = await getLiveState({ data: { sessionId } });
-      this.set({ issues, questions });
+      const pending = await pendingAnsweredQuestionIds(sessionId).catch(() => new Set<string>());
+      this.set({
+        issues,
+        questions: questions.filter(
+          (question) => !pending.has(question.id) && !this.answeredLocally.has(question.id),
+        ),
+      });
       void this.askAloud();
     } catch (error) {
       console.error("Could not refresh the live issues", error);

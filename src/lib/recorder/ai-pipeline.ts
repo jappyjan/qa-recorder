@@ -1,16 +1,43 @@
 import { checkMoment, transcribeSpeech, type AiProblem } from "../ai.functions";
-import { countJobs, deleteJob, listJobs, saveJob, type AiJob } from "./local-store";
+import {
+  countJobs,
+  deleteJob,
+  getRecording,
+  hasPendingSessionCreate,
+  listJobs,
+  saveJob,
+  type AiJob,
+} from "./local-store";
 import { aiLockName, withExclusiveLock } from "./locks";
+
+/**
+ * AI work waits until the session exists on the server and, for a stopped
+ * recording, until finalise has uploaded the media first.
+ */
+export async function aiJobsBlocked(sessionId: string): Promise<boolean> {
+  try {
+    const recording = await getRecording(sessionId);
+    if (recording) {
+      if (recording.sessionCreated === false) return true;
+      if (recording.state !== "recording" && recording.state !== "paused") return true;
+    }
+    return await hasPendingSessionCreate(sessionId);
+  } catch {
+    return false;
+  }
+}
 
 /** Runs one check and returns what went wrong, or null when it is done. */
 async function runJob(job: AiJob): Promise<AiProblem | null> {
   try {
+    if (await aiJobsBlocked(job.sessionId)) return "failed";
     if (job.kind === "speech" && !job.transcribed) {
       const form = new FormData();
       form.set("sessionId", job.sessionId);
       form.set("startMs", String(job.startMs));
       form.set("endMs", String(job.endMs));
       form.set("audio", job.audio, "speech.wav");
+      if (job.jobId) form.set("clientKey", job.jobId);
       const result = await transcribeSpeech({ data: form });
       if (!result.ok) return result.problem;
       job.transcribed = true;
@@ -27,6 +54,7 @@ async function runJob(job: AiJob): Promise<AiProblem | null> {
       form.set("crop", job.crop, "detail.jpg");
       form.set("cropRegion", job.cropRegion ?? "");
     }
+    if (job.jobId) form.set("clientKey", job.jobId);
     const result = await checkMoment({ data: form });
     return result.ok ? null : result.problem;
   } catch (error) {
@@ -119,6 +147,11 @@ export class AiPipeline {
 
   private async process(job: AiJob): Promise<void> {
     if (Date.now() < this.restUntil) return; // Already persisted; catchUp will pick it up.
+    if (await aiJobsBlocked(job.sessionId)) {
+      this.rest(job.sessionId, null);
+      this.onDone();
+      return;
+    }
     const outcome = await withExclusiveLock(aiLockName(job.sessionId), async () => {
       const problem = await runJob(job);
       if (problem) {
@@ -160,10 +193,10 @@ export class AiPipeline {
   private async catchUp(sessionId: string) {
     if (this.stopped) return;
     this.restUntil = 0;
-    const { left, problem, busy } = await runWaitingJobs(sessionId, this.onDone);
+    const { left, problem, busy, waiting } = await runWaitingJobs(sessionId, this.onDone);
     if (left === 0) this.recovered();
     else if (problem) this.rest(sessionId, problem);
-    else if (busy) this.rest(sessionId, null);
+    else if (busy || waiting) this.rest(sessionId, null);
     else this.recovered();
     this.onDone();
   }
@@ -185,7 +218,15 @@ const reportQueueError = (error: unknown) => console.error("An AI check could no
 export async function runWaitingJobs(
   sessionId: string,
   onProgress: (left: number) => void = () => undefined,
-): Promise<{ left: number; problem: AiProblem | null; busy?: boolean }> {
+): Promise<{ left: number; problem: AiProblem | null; busy?: boolean; waiting?: boolean }> {
+  if (await aiJobsBlocked(sessionId)) {
+    return {
+      left: await countJobs(sessionId).catch(() => 0),
+      problem: null,
+      busy: false,
+      waiting: true,
+    };
+  }
   const locked = await withExclusiveLock(aiLockName(sessionId), async () => {
     const jobs = await listJobs(sessionId);
     let lastProblem: AiProblem | null = null;

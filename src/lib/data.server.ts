@@ -1,3 +1,4 @@
+import type { ISql } from "postgres";
 import { getSql, toNumber, toNumberOrNull, toText, jsonValue } from "./db.server";
 import {
   SEVERITIES,
@@ -17,6 +18,24 @@ import {
 } from "./domain";
 
 type Raw = Record<string, unknown>;
+export type DbExecutor = ISql;
+
+async function dbOr(exec?: DbExecutor) {
+  return exec ?? (await getSql());
+}
+
+async function within<T>(
+  exec: DbExecutor | undefined,
+  work: (db: DbExecutor) => Promise<T>,
+): Promise<T> {
+  if (exec) return work(exec);
+  const sql = await getSql();
+  return (await sql.begin(async (tx) => work(tx))) as T;
+}
+
+function notFound(message = "Session not found"): Error {
+  return Object.assign(new Error(message), { statusCode: 404 });
+}
 
 const str = (value: unknown, fallback = ""): string =>
   value === null || value === undefined ? fallback : toText(value);
@@ -260,9 +279,29 @@ export async function getSessionBundle(
 
 export async function createSessionRecord(
   userId: string,
-  input: { title: string; brief: string; language: string; surface: string | null },
+  input: {
+    id?: string | null;
+    title: string;
+    brief: string;
+    language: string;
+    surface: string | null;
+  },
 ): Promise<string> {
   const sql = await getSql();
+  if (input.id) {
+    const rows = await sql<{ id: string }[]>`
+      INSERT INTO sessions (id, user_id, title, brief, language, surface)
+      VALUES (${input.id}::uuid, ${userId}, ${input.title}, ${input.brief}, ${input.language}, ${input.surface})
+      ON CONFLICT (id) DO NOTHING
+      RETURNING id
+    `;
+    if (rows[0]?.id) return rows[0].id;
+    const existing = await sql<{ id: string }[]>`
+      SELECT id FROM sessions WHERE id = ${input.id}::uuid AND user_id = ${userId} LIMIT 1
+    `;
+    if (existing[0]?.id) return existing[0].id;
+    throw notFound();
+  }
   const rows = await sql<{ id: string }[]>`
     INSERT INTO sessions (user_id, title, brief, language, surface)
     VALUES (${userId}, ${input.title}, ${input.brief}, ${input.language}, ${input.surface})
@@ -309,15 +348,34 @@ export async function addMarkerRecord(
   userId: string,
   sessionId: string,
   atMs: number,
+  clientKey?: string | null,
 ): Promise<string> {
   const sql = await getSql();
+  if (clientKey) {
+    const rows = await sql<{ id: string }[]>`
+      INSERT INTO markers (session_id, at_ms, client_key)
+      SELECT s.id, ${atMs}, ${clientKey}::uuid
+      FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+      ON CONFLICT (session_id, client_key) WHERE client_key IS NOT NULL DO NOTHING
+      RETURNING id
+    `;
+    if (rows[0]?.id) return rows[0].id;
+    const existing = await sql<{ id: string }[]>`
+      SELECT m.id FROM markers m JOIN sessions s ON s.id = m.session_id
+      WHERE m.session_id = ${sessionId}::uuid AND m.client_key = ${clientKey}::uuid
+        AND s.user_id = ${userId}
+      LIMIT 1
+    `;
+    if (existing[0]?.id) return existing[0].id;
+    throw notFound();
+  }
   const rows = await sql<{ id: string }[]>`
     INSERT INTO markers (session_id, at_ms)
     SELECT s.id, ${atMs} FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
     RETURNING id
   `;
   const id = rows[0]?.id;
-  if (!id) throw new Error("Session not found");
+  if (!id) throw notFound();
   return id;
 }
 
@@ -409,10 +467,41 @@ export interface IssueInput {
   quote?: string;
   region?: Json | null;
   screenshotPath?: string | null;
+  clientKey?: string | null;
 }
 
-export async function createIssueRecord(userId: string, input: IssueInput): Promise<Issue> {
-  const sql = await getSql();
+export async function createIssueRecord(
+  userId: string,
+  input: IssueInput,
+  exec?: DbExecutor,
+): Promise<Issue> {
+  const sql = await dbOr(exec);
+  if (input.clientKey) {
+    const rows = await sql<Raw[]>`
+      INSERT INTO issues (
+        session_id, title, description, steps, expected, actual, notes, type, severity,
+        source, status, confidence, at_ms, quote, region, screenshot_path, client_key
+      )
+      SELECT s.id, ${input.title}, ${input.description ?? ""}, ${input.steps ?? ""},
+        ${input.expected ?? ""}, ${input.actual ?? ""}, ${input.notes ?? ""},
+        ${input.type ?? "other"}, ${input.severity ?? "medium"}, ${input.source ?? "user"},
+        ${input.status ?? "open"}, ${input.confidence ?? null}, ${input.atMs ?? 0},
+        ${input.quote ?? ""}, ${input.region != null ? sql.json(input.region) : null},
+        ${input.screenshotPath ?? null}, ${input.clientKey}::uuid
+      FROM sessions s WHERE s.id = ${input.sessionId}::uuid AND s.user_id = ${userId}
+      ON CONFLICT (session_id, client_key) WHERE client_key IS NOT NULL DO NOTHING
+      RETURNING *
+    `;
+    if (rows[0]) return mapIssue(rows[0]);
+    const existing = await sql<Raw[]>`
+      SELECT i.* FROM issues i JOIN sessions s ON s.id = i.session_id
+      WHERE i.session_id = ${input.sessionId}::uuid AND i.client_key = ${input.clientKey}::uuid
+        AND s.user_id = ${userId}
+      LIMIT 1
+    `;
+    if (existing[0]) return mapIssue(existing[0]);
+    throw notFound();
+  }
   const rows = await sql<Raw[]>`
     INSERT INTO issues (
       session_id, title, description, steps, expected, actual, notes, type, severity,
@@ -427,7 +516,7 @@ export async function createIssueRecord(userId: string, input: IssueInput): Prom
     FROM sessions s WHERE s.id = ${input.sessionId}::uuid AND s.user_id = ${userId}
     RETURNING *
   `;
-  if (!rows[0]) throw new Error("Session not found");
+  if (!rows[0]) throw notFound();
   return mapIssue(rows[0]);
 }
 
@@ -447,8 +536,9 @@ export async function updateIssueRecord(
   userId: string,
   issueId: string,
   fields: IssueFieldsInput,
+  exec?: DbExecutor,
 ): Promise<void> {
-  const sql = await getSql();
+  const sql = await dbOr(exec);
   const rows = await sql<{ id: string }[]>`
     UPDATE issues i SET
       title = COALESCE(${fields.title ?? null}, i.title),
@@ -493,54 +583,62 @@ export function highestSeverity(severities: string[]): string {
   return SEVERITIES.find((severity) => severities.includes(severity)) ?? "medium";
 }
 
+export interface SightingInput {
+  sessionId: string;
+  issueId: string;
+  source: Sighting["source"];
+  atMs: number;
+  quote?: string;
+  note?: string;
+  region?: Json | null;
+  screenshotPath?: string | null;
+}
+
+async function insertSightings(
+  sql: DbExecutor,
+  userId: string,
+  sightings: SightingInput[],
+): Promise<void> {
+  for (const sighting of sightings) {
+    const rows = await sql<{ id: string }[]>`
+      INSERT INTO issue_sightings (
+        session_id, issue_id, source, at_ms, quote, note, region, screenshot_path
+      )
+      SELECT i.session_id, i.id, ${sighting.source}, ${sighting.atMs}, ${sighting.quote ?? ""},
+        ${sighting.note ?? ""}, ${sighting.region != null ? sql.json(sighting.region) : null},
+        ${sighting.screenshotPath ?? null}
+      FROM issues i
+      JOIN sessions s ON s.id = i.session_id
+      WHERE i.id = ${sighting.issueId}::uuid
+        AND i.session_id = ${sighting.sessionId}::uuid
+        AND s.user_id = ${userId}
+      RETURNING id
+    `;
+    if (!rows[0]) throw new Error("Issue not found");
+  }
+}
+
 export async function addSightingRecords(
   userId: string,
-  sightings: {
-    sessionId: string;
-    issueId: string;
-    source: Sighting["source"];
-    atMs: number;
-    quote?: string;
-    note?: string;
-    region?: Json | null;
-    screenshotPath?: string | null;
-  }[],
+  sightings: SightingInput[],
+  exec?: DbExecutor,
 ): Promise<void> {
   if (sightings.length === 0) return;
-  const sql = await getSql();
-  await sql.begin(async (tx) => {
-    for (const sighting of sightings) {
-      const rows = await tx<{ id: string }[]>`
-        INSERT INTO issue_sightings (
-          session_id, issue_id, source, at_ms, quote, note, region, screenshot_path
-        )
-        SELECT i.session_id, i.id, ${sighting.source}, ${sighting.atMs}, ${sighting.quote ?? ""},
-          ${sighting.note ?? ""}, ${sighting.region != null ? tx.json(sighting.region) : null},
-          ${sighting.screenshotPath ?? null}
-        FROM issues i
-        JOIN sessions s ON s.id = i.session_id
-        WHERE i.id = ${sighting.issueId}::uuid
-          AND i.session_id = ${sighting.sessionId}::uuid
-          AND s.user_id = ${userId}
-        RETURNING id
-      `;
-      if (!rows[0]) throw new Error("Issue not found");
-    }
-  });
+  await within(exec, (db) => insertSightings(db, userId, sightings));
 }
 
 export async function mergeIssueRecords(
   userId: string,
   keepId: string,
   dropIds: string[],
+  exec?: DbExecutor,
 ): Promise<void> {
   const ids = [...new Set(dropIds)].filter((id) => id !== keepId);
   if (ids.length === 0) return;
-  const sql = await getSql();
-  await sql.begin(async (tx) => {
-    const owned = await tx<Raw[]>`
+  await within(exec, async (sql) => {
+    const owned = await sql<Raw[]>`
       SELECT i.* FROM issues i JOIN sessions s ON s.id = i.session_id
-      WHERE i.id IN ${tx([keepId, ...ids])} AND s.user_id = ${userId}
+      WHERE i.id IN ${sql([keepId, ...ids])} AND s.user_id = ${userId}
     `;
     const keepRow = owned.find((row) => str(row["id"]) === keepId);
     if (!keepRow || owned.length !== ids.length + 1) throw new Error("Issue not found");
@@ -550,28 +648,28 @@ export async function mergeIssueRecords(
       throw new Error("Issues belong to different sessions");
     }
     for (const issue of dropped) {
-      await tx`
+      await sql`
         INSERT INTO issue_sightings (session_id, issue_id, source, at_ms, quote, note, region, screenshot_path)
         VALUES (${issue.session_id}::uuid, ${keep.id}::uuid, ${issue.source}, ${issue.at_ms},
           ${issue.quote}, ${[issue.title, issue.description].filter(Boolean).join("\n")},
-          ${issue.region != null ? tx.json(issue.region) : null}, ${issue.screenshot_path})
+          ${issue.region != null ? sql.json(issue.region) : null}, ${issue.screenshot_path})
       `;
     }
-    await tx`
-      UPDATE issue_sightings SET issue_id = ${keep.id}::uuid WHERE issue_id IN ${tx(ids)}
+    await sql`
+      UPDATE issue_sightings SET issue_id = ${keep.id}::uuid WHERE issue_id IN ${sql(ids)}
     `;
     const notes = [keep, ...dropped]
       .map((issue) => issue.notes)
       .filter(Boolean)
       .join("\n\n");
     const severity = highestSeverity([keep, ...dropped].map((issue) => issue.severity));
-    await tx`
+    await sql`
       UPDATE issues SET severity = ${severity}, notes = ${notes}
       WHERE id = ${keep.id}::uuid
     `;
-    await tx`
+    await sql`
       UPDATE issues SET status = 'merged', merged_into = ${keep.id}::uuid
-      WHERE id IN ${tx(ids)}
+      WHERE id IN ${sql(ids)}
     `;
   });
 }
@@ -641,23 +739,43 @@ export async function addUsageRecord(
 export async function insertTranscriptSegment(
   userId: string,
   sessionId: string,
-  input: { startMs: number; endMs: number; text: string },
+  input: { startMs: number; endMs: number; text: string; clientKey?: string | null },
+  exec?: DbExecutor,
 ): Promise<void> {
-  const sql = await getSql();
+  const sql = await dbOr(exec);
+  if (input.clientKey) {
+    const rows = await sql<{ id: string }[]>`
+      INSERT INTO transcript_segments (session_id, start_ms, end_ms, text, client_key)
+      SELECT s.id, ${input.startMs}, ${input.endMs}, ${input.text}, ${input.clientKey}::uuid
+      FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+      ON CONFLICT (session_id, client_key) WHERE client_key IS NOT NULL DO NOTHING
+      RETURNING id
+    `;
+    if (rows[0]) return;
+    const existing = await sql<{ id: string }[]>`
+      SELECT t.id FROM transcript_segments t JOIN sessions s ON s.id = t.session_id
+      WHERE t.session_id = ${sessionId}::uuid AND t.client_key = ${input.clientKey}::uuid
+        AND s.user_id = ${userId}
+      LIMIT 1
+    `;
+    if (existing[0]) return;
+    throw notFound();
+  }
   const rows = await sql<{ id: string }[]>`
     INSERT INTO transcript_segments (session_id, start_ms, end_ms, text)
     SELECT s.id, ${input.startMs}, ${input.endMs}, ${input.text}
     FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
     RETURNING id
   `;
-  if (!rows[0]) throw new Error("Session not found");
+  if (!rows[0]) throw notFound();
 }
 
 export async function getQuestionForUser(
   userId: string,
   questionId: string,
+  exec?: DbExecutor,
 ): Promise<{ question: string; session_id: string } | null> {
-  const sql = await getSql();
+  const sql = await dbOr(exec);
   const rows = await sql<Raw[]>`
     SELECT q.question, q.session_id FROM questions q
     JOIN sessions s ON s.id = q.session_id
@@ -668,14 +786,30 @@ export async function getQuestionForUser(
   return row ? { question: str(row["question"]), session_id: str(row["session_id"]) } : null;
 }
 
+export async function getQuestionRecordForUser(
+  userId: string,
+  questionId: string,
+  exec?: DbExecutor,
+): Promise<Question | null> {
+  const sql = await dbOr(exec);
+  const rows = await sql<Raw[]>`
+    SELECT q.* FROM questions q
+    JOIN sessions s ON s.id = q.session_id
+    WHERE q.id = ${questionId}::uuid AND s.user_id = ${userId}
+    LIMIT 1
+  `;
+  return rows[0] ? mapQuestion(rows[0]) : null;
+}
+
 /** Claims an open/skipped question for a verdict; returns the full question row or null. */
 export async function claimQuestion(
   userId: string,
   questionId: string,
   verdict: "yes" | "no" | "skipped",
   answer = "",
+  exec?: DbExecutor,
 ): Promise<Question | null> {
-  const sql = await getSql();
+  const sql = await dbOr(exec);
   const rows = await sql<Raw[]>`
     UPDATE questions q
     SET status = ${verdict}, answer = ${answer}
@@ -691,8 +825,9 @@ export async function linkQuestionToIssue(
   userId: string,
   questionId: string,
   issueId: string,
+  exec?: DbExecutor,
 ): Promise<void> {
-  const sql = await getSql();
+  const sql = await dbOr(exec);
   const rows = await sql<{ id: string }[]>`
     UPDATE questions q SET issue_id = ${issueId}::uuid
     WHERE q.id = ${questionId}::uuid
@@ -707,15 +842,115 @@ export async function linkQuestionToIssue(
       )
     RETURNING q.id
   `;
-  if (!rows[0]) throw Object.assign(new Error("Issue not found"), { statusCode: 404 });
+  if (!rows[0]) throw notFound("Issue not found");
 }
 
-export async function reopenQuestion(userId: string, questionId: string): Promise<void> {
-  const sql = await getSql();
+export async function reopenQuestion(
+  userId: string,
+  questionId: string,
+  exec?: DbExecutor,
+): Promise<void> {
+  const sql = await dbOr(exec);
   await sql`
     UPDATE questions q SET status = 'open'
     WHERE q.id = ${questionId}::uuid
       AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id AND s.user_id = ${userId})
+  `;
+}
+
+/* ---------- idempotent AI requests ---------- */
+
+export type AiRequestKind = "transcribe" | "check" | "summary";
+const STALE_AI_REQUEST_MS = 15 * 60 * 1000;
+
+export type ClaimAiRequestResult =
+  { state: "claimed"; id: string } | { state: "done"; result: Json | null } | { state: "busy" };
+
+/**
+ * Claims a client-keyed AI request before any DeepSeek call, usage or domain writes.
+ * A completed request returns its stored result; a fresh running one is busy; a
+ * stale claim (over 15 minutes) can be taken over. Missing/not owned sessions are 404.
+ */
+export async function claimAiRequest(
+  userId: string,
+  sessionId: string,
+  kind: AiRequestKind,
+  clientKey: string,
+): Promise<ClaimAiRequestResult> {
+  const sql = await getSql();
+  const staleBefore = new Date(Date.now() - STALE_AI_REQUEST_MS).toISOString();
+  const claimed = await sql<{ id: string }[]>`
+    INSERT INTO ai_requests (session_id, client_key, kind, status, started_at)
+    SELECT s.id, ${clientKey}::uuid, ${kind}, 'running', now()
+    FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
+    ON CONFLICT (session_id, kind, client_key) DO UPDATE SET
+      status = 'running',
+      result = NULL,
+      completed_at = NULL,
+      started_at = now()
+    WHERE ai_requests.status = 'running'
+      AND ai_requests.started_at < ${staleBefore}::timestamptz
+    RETURNING id
+  `;
+  if (claimed[0]?.id) return { state: "claimed", id: claimed[0].id };
+  const existing = await sql<Raw[]>`
+    SELECT r.id, r.status, r.result FROM ai_requests r
+    JOIN sessions s ON s.id = r.session_id
+    WHERE r.session_id = ${sessionId}::uuid
+      AND r.kind = ${kind}
+      AND r.client_key = ${clientKey}::uuid
+      AND s.user_id = ${userId}
+    LIMIT 1
+  `;
+  const row = existing[0];
+  if (!row) throw notFound();
+  if (str(row["status"]) === "done") return { state: "done", result: json(row["result"]) };
+  return { state: "busy" };
+}
+
+export async function completeAiRequest(
+  userId: string,
+  sessionId: string,
+  kind: AiRequestKind,
+  clientKey: string,
+  result: Json,
+  exec?: DbExecutor,
+): Promise<void> {
+  const sql = await dbOr(exec);
+  const rows = await sql<{ id: string }[]>`
+    UPDATE ai_requests SET
+      status = 'done',
+      result = ${sql.json(result)},
+      completed_at = now()
+    WHERE session_id = ${sessionId}::uuid
+      AND kind = ${kind}
+      AND client_key = ${clientKey}::uuid
+      AND status = 'running'
+      AND EXISTS (
+        SELECT 1 FROM sessions s WHERE s.id = ai_requests.session_id AND s.user_id = ${userId}
+      )
+    RETURNING id
+  `;
+  if (!rows[0]) throw new Error("The AI request is no longer running");
+}
+
+export async function releaseAiRequest(
+  userId: string,
+  sessionId: string,
+  kind: AiRequestKind,
+  clientKey: string,
+  exec?: DbExecutor,
+): Promise<void> {
+  const sql = await dbOr(exec);
+  await sql`
+    DELETE FROM ai_requests r
+    WHERE r.session_id = ${sessionId}::uuid
+      AND r.kind = ${kind}
+      AND r.client_key = ${clientKey}::uuid
+      AND r.status = 'running'
+      AND EXISTS (
+        SELECT 1 FROM sessions s WHERE s.id = r.session_id AND s.user_id = ${userId}
+      )
   `;
 }
 

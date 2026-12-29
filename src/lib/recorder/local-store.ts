@@ -36,6 +36,36 @@ export interface LocalRecording {
   lastError: string | null;
   progress: { label: string; fraction: number } | null;
   backupFailures: number;
+  /**
+   * Whether the server knows this session yet. Omitted/true for recordings made
+   * before offline start existed; false until the `session.create` outbox item syncs.
+   */
+  sessionCreated?: boolean;
+}
+
+export type OutboxKind = "session.create" | "marker.add" | "question.answer";
+export type OutboxItemState = "pending" | "failed";
+export type OutboxErrorKind = "retryable" | "permanent" | "auth" | "blocked";
+
+export interface OutboxItem {
+  seq?: number;
+  sessionId: string;
+  kind: OutboxKind;
+  payload: Record<string, unknown>;
+  idempotencyKey: string;
+  createdAt: number;
+  attempts: number;
+  nextAttemptAt: number;
+  state: OutboxItemState;
+  lastError: string | null;
+  errorKind: OutboxErrorKind | null;
+}
+
+export interface OutboxInput {
+  sessionId: string;
+  kind: OutboxKind;
+  payload: Record<string, unknown>;
+  idempotencyKey?: string;
 }
 
 interface Piece {
@@ -86,13 +116,13 @@ export interface LockLease {
 
 interface MetaRow {
   key: string;
-  value: number;
+  value: number | string;
 }
 
 export const LEASE_TTL_MS = 15_000;
 export const LEASE_HEARTBEAT_MS = 5_000;
 
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 3;
 
 let opened: Promise<IDBDatabase> | undefined;
 
@@ -126,6 +156,7 @@ export function normalizeRecording(
     lastError: input.lastError ?? null,
     progress: input.progress ?? null,
     backupFailures: input.backupFailures ?? 0,
+    sessionCreated: input.sessionCreated ?? true,
   };
 }
 
@@ -156,6 +187,11 @@ function open(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains("leases")) {
         db.createObjectStore("leases", { keyPath: "key" });
+      }
+      if (!db.objectStoreNames.contains("outbox")) {
+        const outbox = db.createObjectStore("outbox", { keyPath: "seq", autoIncrement: true });
+        outbox.createIndex("idempotencyKey", "idempotencyKey", { unique: true });
+        outbox.createIndex("sessionId", "sessionId");
       }
 
       if (oldVersion > 0 && oldVersion < 2) {
@@ -217,7 +253,7 @@ export async function closeLocalStore(): Promise<void> {
 }
 
 async function run<T>(
-  store: "recordings" | "pieces" | "jobs" | "meta" | "leases",
+  store: "recordings" | "pieces" | "jobs" | "meta" | "leases" | "outbox",
   mode: IDBTransactionMode,
   action: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
@@ -401,7 +437,8 @@ export async function saveJob(job: AiJob): Promise<AiJob> {
     let saved: AiJob | undefined;
     const seqRequest = meta.get("jobSeq");
     seqRequest.onsuccess = () => {
-      const current = (seqRequest.result as MetaRow | undefined)?.value ?? 0;
+      const raw = (seqRequest.result as MetaRow | undefined)?.value;
+      const current = typeof raw === "number" ? raw : 0;
       const seq = job.seq ?? current + 1;
       if (job.seq === undefined) {
         meta.put({ key: "jobSeq", value: seq } satisfies MetaRow);
@@ -446,4 +483,166 @@ export async function listJobSessions(): Promise<string[]> {
 
 export async function clearJobs(sessionId: string): Promise<void> {
   for (const job of await listJobs(sessionId)) if (job.id !== undefined) await deleteJob(job.id);
+}
+
+/* ---------- offline outbox ---------- */
+
+function containsBinary(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  if (
+    (typeof Blob !== "undefined" && value instanceof Blob) ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value)
+  ) {
+    return true;
+  }
+  if (Array.isArray(value)) return value.some(containsBinary);
+  return Object.values(value as Record<string, unknown>).some(containsBinary);
+}
+
+/** Stores a queued change. Re-enqueuing the same idempotency key returns the existing item. */
+export async function enqueueOutbox(input: OutboxInput): Promise<OutboxItem> {
+  if (containsBinary(input.payload)) throw new Error("Queued changes cannot contain files");
+  const idempotencyKey =
+    input.idempotencyKey ?? (input.kind === "session.create" ? input.sessionId : newId());
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction("outbox", "readwrite");
+    const store = transaction.objectStore("outbox");
+    let result: OutboxItem | undefined;
+    const existing = store.index("idempotencyKey").get(idempotencyKey);
+    existing.onsuccess = () => {
+      if (existing.result) {
+        result = existing.result as OutboxItem;
+        return;
+      }
+      const now = Date.now();
+      const record: OutboxItem = {
+        sessionId: input.sessionId,
+        kind: input.kind,
+        payload: input.payload,
+        idempotencyKey,
+        createdAt: now,
+        attempts: 0,
+        nextAttemptAt: now,
+        state: "pending",
+        lastError: null,
+        errorKind: null,
+      };
+      const added = store.add(record);
+      added.onsuccess = () => {
+        result = { ...record, seq: added.result as number };
+      };
+    };
+    transaction.oncomplete = () => {
+      if (result) resolve(result);
+      else reject(new Error("The change could not be queued"));
+    };
+    transaction.onerror = transaction.onabort = () =>
+      reject(transaction.error ?? new Error("Browser storage failed"));
+  });
+}
+
+export const getOutboxItem = (seq: number): Promise<OutboxItem | undefined> =>
+  run<OutboxItem | undefined>("outbox", "readonly", (store) => store.get(seq));
+
+export async function listOutbox(sessionId?: string): Promise<OutboxItem[]> {
+  const items = await run<OutboxItem[]>("outbox", "readonly", (store) =>
+    sessionId === undefined ? store.getAll() : store.index("sessionId").getAll(sessionId),
+  );
+  return items.sort((left, right) => (left.seq ?? 0) - (right.seq ?? 0));
+}
+
+export async function updateOutboxItem(
+  seq: number,
+  update: Partial<OutboxItem> | ((current: OutboxItem) => OutboxItem),
+): Promise<OutboxItem | undefined> {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction("outbox", "readwrite");
+    const store = transaction.objectStore("outbox");
+    let result: OutboxItem | undefined;
+    const request = store.get(seq);
+    request.onsuccess = () => {
+      const current = request.result as OutboxItem | undefined;
+      if (!current) return;
+      const next = typeof update === "function" ? update(current) : { ...current, ...update };
+      result = { ...next, seq };
+      store.put(result);
+    };
+    transaction.oncomplete = () => resolve(result);
+    transaction.onerror = transaction.onabort = () =>
+      reject(transaction.error ?? new Error("Browser storage failed"));
+  });
+}
+
+export const deleteOutboxItem = (seq: number): Promise<void> =>
+  run("outbox", "readwrite", (store) => store.delete(seq)).then(() => undefined);
+
+export async function clearOutbox(sessionId: string): Promise<void> {
+  const db = await open();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction("outbox", "readwrite");
+    const store = transaction.objectStore("outbox");
+    const request = store.index("sessionId").getAllKeys(sessionId);
+    request.onsuccess = () => {
+      for (const key of request.result) store.delete(key);
+    };
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = transaction.onabort = () =>
+      reject(transaction.error ?? new Error("Browser storage failed"));
+  });
+}
+
+export async function findOutboxItem(idempotencyKey: string): Promise<OutboxItem | undefined> {
+  return run<OutboxItem | undefined>("outbox", "readonly", (store) =>
+    store.index("idempotencyKey").get(idempotencyKey),
+  );
+}
+
+/** A session whose create request is still queued (or failed) has no server rows yet. */
+export async function hasPendingSessionCreate(sessionId: string): Promise<boolean> {
+  const items = await listOutbox(sessionId);
+  return items.some((item) => item.kind === "session.create");
+}
+
+export async function pendingAnsweredQuestionIds(sessionId: string): Promise<Set<string>> {
+  const items = await listOutbox(sessionId);
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (item.kind !== "question.answer") continue;
+    const questionId = item.payload["questionId"];
+    if (typeof questionId === "string") ids.add(questionId);
+  }
+  return ids;
+}
+
+/* ---------- persisted summary request key ---------- */
+
+const summaryKey = (sessionId: string) => `summaryKey:${sessionId}`;
+
+export async function getOrCreateSummaryKey(sessionId: string): Promise<string> {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction("meta", "readwrite");
+    const store = transaction.objectStore("meta");
+    let result = "";
+    const request = store.get(summaryKey(sessionId));
+    request.onsuccess = () => {
+      const row = request.result as MetaRow | undefined;
+      if (typeof row?.value === "string" && row.value) {
+        result = row.value;
+        return;
+      }
+      result = newId();
+      store.put({ key: summaryKey(sessionId), value: result } satisfies MetaRow);
+    };
+    transaction.oncomplete = () => resolve(result);
+    transaction.onerror = transaction.onabort = () =>
+      reject(transaction.error ?? new Error("Browser storage failed"));
+  });
+}
+
+export async function clearSummaryKey(sessionId: string): Promise<void> {
+  await run("meta", "readwrite", (store) => store.delete(summaryKey(sessionId)));
 }

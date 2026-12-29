@@ -165,4 +165,33 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
   FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
 `,
   },
+  {
+    id: "0002_offline_idempotency",
+    sql: `
+ALTER TABLE markers ADD COLUMN client_key uuid;
+CREATE UNIQUE INDEX markers_session_client_key_idx ON markers (session_id, client_key)
+  WHERE client_key IS NOT NULL;
+
+ALTER TABLE issues ADD COLUMN client_key uuid;
+CREATE UNIQUE INDEX issues_session_client_key_idx ON issues (session_id, client_key)
+  WHERE client_key IS NOT NULL;
+
+ALTER TABLE transcript_segments ADD COLUMN client_key uuid;
+CREATE UNIQUE INDEX transcript_segments_session_client_key_idx ON transcript_segments (session_id, client_key)
+  WHERE client_key IS NOT NULL;
+
+CREATE TABLE ai_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  client_key uuid NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('transcribe','check','summary')),
+  status text NOT NULL DEFAULT 'running' CHECK (status IN ('running','done')),
+  result jsonb,
+  started_at timestamptz NOT NULL DEFAULT now(),
+  completed_at timestamptz,
+  UNIQUE (session_id, kind, client_key)
+);
+CREATE INDEX ai_requests_session_idx ON ai_requests (session_id);
+`,
+  },
 ];

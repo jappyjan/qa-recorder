@@ -19,10 +19,11 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { useRecovery } from "@/lib/recorder/use-recovery";
 import { formatTime, type SessionSummary } from "@/lib/domain";
-import { clearJobs, clearRecording } from "@/lib/recorder/local-store";
+import { clearJobs, clearOutbox, clearRecording } from "@/lib/recorder/local-store";
 import {
   recoverSession,
   recoveryTitle,
+  requestOutboxFlush,
   retryAiJobs,
   retryRecording,
 } from "@/lib/recorder/recovery";
@@ -43,7 +44,8 @@ type SessionRow = SessionSummary;
 
 async function deleteSession(sessionId: string) {
   await deleteSessionFn({ data: { sessionId } });
-  await Promise.all([clearRecording(sessionId), clearJobs(sessionId)]);
+  await Promise.all([clearRecording(sessionId), clearJobs(sessionId), clearOutbox(sessionId)]);
+  await requestOutboxFlush().catch(() => undefined);
 }
 
 function Sessions() {

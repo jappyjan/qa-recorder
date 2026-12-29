@@ -15,6 +15,7 @@ import {
   type RecorderState,
   type SessionDetails,
 } from "@/lib/recorder/controller";
+import { useRecovery } from "@/lib/recorder/use-recovery";
 
 export const Route = createFileRoute("/_authenticated/record")({
   head: () => ({ meta: [{ title: "New recording — Snag" }] }),
@@ -26,6 +27,7 @@ function RecordPage() {
     () => new RecorderController((message) => toast.error(message, { duration: Infinity })),
   );
   const state = useSyncExternalStore(controller.subscribe, controller.getState);
+  const { online } = useRecovery();
   const floating = useFloatingWindow();
   const navigate = useNavigate();
   const active = state.phase === "recording" || state.phase === "paused";
@@ -74,7 +76,9 @@ function RecordPage() {
     <>
       <AppHeader />
       <main className="mx-auto max-w-5xl px-4 py-10 sm:px-6">
-        {state.phase === "setup" && <Setup controller={controller} state={state} onStart={start} />}
+        {state.phase === "setup" && (
+          <Setup controller={controller} state={state} onStart={start} online={online} />
+        )}
         {active && (
           <div className="grid gap-8 lg:grid-cols-[1fr_22rem]">
             <div className="space-y-4">
@@ -116,7 +120,7 @@ function RecordPage() {
             <h1 className="text-2xl font-semibold tracking-tight">The recording isn't saved yet</h1>
             <p className="text-muted-foreground">
               {state.storageError ??
-                "It is still safe in this browser. Check your connection and try again, or finish saving later from your sessions."}
+                "It is still safe in this browser. It finishes automatically when the connection returns, or try again now."}
             </p>
             <div className="flex flex-wrap gap-2">
               <Button onClick={() => void controller.save()}>Try again</Button>
@@ -177,10 +181,12 @@ function Setup({
   controller,
   state,
   onStart,
+  online,
 }: {
   controller: RecorderController;
   state: RecorderState;
   onStart: (details: SessionDetails) => Promise<void>;
+  online: boolean;
 }) {
   const embedded = window.self !== window.top;
   const { data: ai } = useQuery({ queryKey: ["ai-status"], queryFn: () => getAiStatus() });
@@ -212,7 +218,11 @@ function Setup({
       controller={controller}
       state={state}
       onStart={onStart}
-      aiNotice={aiNotice(ai)}
+      aiNotice={
+        !online
+          ? "You are offline. You can still start recording; everything syncs when the connection returns."
+          : aiNotice(ai)
+      }
       picture={<LivePicture stream={state.screen?.stream ?? null} />}
     />
   );

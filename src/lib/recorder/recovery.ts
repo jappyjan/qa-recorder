@@ -6,11 +6,21 @@ import {
   getRecording,
   isRecordingLeaseLive,
   listJobSessions,
+  listOutbox,
   listRecordings,
   updateRecording,
   type LocalRecording,
   type LocalRecordingState,
+  type OutboxItem,
 } from "./local-store";
+import {
+  discardOutboxEntry,
+  ensureSessionCreated,
+  flushOutbox,
+  markOutboxDue,
+  markOutboxForRetry,
+  resumeAuthPausedOutbox,
+} from "./outbox";
 import {
   hasWebLocks,
   isLockHeld,
@@ -44,6 +54,7 @@ export interface RecoveryState {
   online: boolean;
   started: boolean;
   items: RecoveryItem[];
+  outbox: OutboxItem[];
 }
 
 export function recoveryTitle(item: RecoveryItem): string {
@@ -108,6 +119,7 @@ let state: RecoveryState = {
   online: isOnline(),
   started: false,
   items: [],
+  outbox: [],
 };
 const listeners = new Set<() => void>();
 const items = new Map<string, RecoveryItem>();
@@ -118,6 +130,46 @@ const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const resumers = new Map<string, AiJobResumer>();
 let started = false;
 let messageScanTimer: ReturnType<typeof setTimeout> | undefined;
+let outboxTimer: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleOutboxTimer(outbox: OutboxItem[]) {
+  if (outboxTimer !== undefined) clearTimeout(outboxTimer);
+  outboxTimer = undefined;
+  if (!isOnline()) return;
+  let due: number | null = null;
+  for (const item of outbox) {
+    if (item.state !== "pending" || item.errorKind === "auth") continue;
+    const time = Number.isFinite(item.nextAttemptAt) ? item.nextAttemptAt : null;
+    if (time === null) continue;
+    due = due === null ? time : Math.min(due, time);
+  }
+  if (due === null) return;
+  const delay = Math.max(1000, Math.min(60_000, due - Date.now()));
+  outboxTimer = setTimeout(() => {
+    outboxTimer = undefined;
+    if (!isOnline()) return;
+    void scanPending("visible");
+  }, delay);
+}
+
+async function syncOutbox(): Promise<OutboxItem[]> {
+  if (isOnline()) {
+    try {
+      await flushOutbox();
+    } catch (error) {
+      console.error("Queued changes could not be synced", error);
+    }
+  }
+  let outbox: OutboxItem[] = [];
+  try {
+    outbox = await listOutbox();
+  } catch (error) {
+    console.error("Queued changes could not be listed", error);
+  }
+  publish({ outbox });
+  scheduleOutboxTimer(outbox);
+  return outbox;
+}
 
 function publish(change: Partial<RecoveryState> = {}) {
   state = {
@@ -228,6 +280,7 @@ export async function runRecovery(
     if (recording) {
       const owner = await recordingOwnership(recording);
       if (owner === "other-tab") {
+        await syncOutbox();
         if (items.has(sessionId)) {
           patchItem(sessionId, {
             phase: "owned",
@@ -329,6 +382,45 @@ export async function runRecovery(
       };
 
       try {
+        // Strict sync order: the server session must exist before finalise/TUS upload.
+        const created = await ensureSessionCreated(sessionId);
+        if (created.status !== "created") {
+          const offline = created.status === "waiting";
+          const failure = created.error ?? "Waiting to create the session.";
+          const message = offline
+            ? "Saved on this device. It will upload automatically when the connection returns."
+            : failure;
+          if (latest) {
+            await updateRecording(sessionId, (current) => ({
+              ...current,
+              state: offline ? "stopped" : "failed",
+              lastError: failure,
+              progress: null,
+            })).catch(() => undefined);
+          }
+          await syncOutbox();
+          if (offline) {
+            failedSessions.delete(sessionId);
+            patchItem(sessionId, {
+              phase: "local",
+              owner: null,
+              progress: null,
+              message,
+              quotaError: false,
+            });
+          } else {
+            failedSessions.add(sessionId);
+            patchItem(sessionId, {
+              phase: "failed",
+              owner: null,
+              progress: null,
+              message,
+              quotaError: false,
+            });
+          }
+          notifyTabs({ type: "changed", sessionId });
+          return { status: offline ? "offline" : "failed", error: failure };
+        }
         await finaliseRecording(sessionId, onProgress);
       } catch (error) {
         console.error("Saving the recording failed", error);
@@ -344,6 +436,7 @@ export async function runRecovery(
             progress: null,
           })).catch(() => undefined);
         }
+        await syncOutbox();
         if (offline) {
           failedSessions.delete(sessionId);
           patchItem(sessionId, {
@@ -371,6 +464,7 @@ export async function runRecovery(
       failedSessions.delete(sessionId);
       failures.delete(sessionId);
       cancelRetry(sessionId);
+      await syncOutbox();
       const lingering = await getRecording(sessionId).catch(() => undefined);
       const leftJobs = await countJobs(sessionId).catch(() => 0);
       if (leftJobs > 0) {
@@ -452,11 +546,13 @@ function applyAiState(sessionId: string, next: AiResumeState) {
       pendingJobs: next.left,
       problem: next.problem,
       owner: null,
-      message: next.busy
-        ? "AI checks are running in another tab."
-        : next.problem
-          ? "Waiting for the AI checks to finish; they retry on their own."
-          : "AI checks are waiting.",
+      message: next.waiting
+        ? "AI checks wait until the recording has finished saving."
+        : next.busy
+          ? "AI checks are running in another tab."
+          : next.problem
+            ? "Waiting for the AI checks to finish; they retry on their own."
+            : "AI checks are waiting.",
       quotaError: false,
     });
     return;
@@ -469,11 +565,13 @@ function applyAiState(sessionId: string, next: AiResumeState) {
         ? {}
         : {
             phase: "waiting-ai" as const,
-            message: next.busy
-              ? "AI checks are running in another tab."
-              : next.problem
-                ? "Waiting for the AI checks to finish; they retry on their own."
-                : "AI checks are running…",
+            message: next.waiting
+              ? "AI checks wait until the recording has finished saving."
+              : next.busy
+                ? "AI checks are running in another tab."
+                : next.problem
+                  ? "Waiting for the AI checks to finish; they retry on their own."
+                  : "AI checks are running…",
           }),
     });
   } else {
@@ -508,6 +606,13 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
     failures.clear();
     failedSessions.clear();
   }
+  if (reason === "start") {
+    await resumeAuthPausedOutbox().catch((error: unknown) =>
+      console.error("Auth-paused changes could not be resumed", error),
+    );
+  }
+
+  await syncOutbox();
 
   let recordings: LocalRecording[] = [];
   try {
@@ -651,6 +756,7 @@ export async function retryRecording(sessionId: string): Promise<RecoveryOutcome
   cancelRetry(sessionId);
   failedSessions.delete(sessionId);
   failures.delete(sessionId);
+  await markOutboxDue(sessionId).catch(() => undefined);
   const outcome = await runRecovery(sessionId, { manual: true });
   if (outcome.status !== "busy") notifyTabs({ type: "changed", sessionId });
   return outcome;
@@ -664,7 +770,37 @@ export async function retryAiJobs(sessionId: string): Promise<void> {
     });
     return;
   }
+  const created = await ensureSessionCreated(sessionId, { force: true });
+  if (created.status !== "created") {
+    patchItem(sessionId, {
+      message: created.error ?? "The session is not ready for the AI checks yet.",
+    });
+    await syncOutbox();
+    return;
+  }
   await ensureResumer(sessionId).kick();
+}
+
+/** Triggered after enqueuing a change (app open, online, visibility and timers also flush). */
+export async function requestOutboxFlush(): Promise<void> {
+  publish({ online: isOnline() });
+  await syncOutbox();
+}
+
+/** Manual retry of one queued change from the recovery band. Same idempotency key. */
+export async function retryOutboxItem(seq: number): Promise<void> {
+  await markOutboxForRetry(seq);
+  await requestOutboxFlush();
+  await scanPending("message");
+  notifyTabs({ type: "changed" });
+}
+
+/** Manual discard of one queued change; discarding session creation drops its local recording. */
+export async function discardOutboxItem(seq: number): Promise<void> {
+  const item = await discardOutboxEntry(seq);
+  if (!item) return;
+  await requestOutboxFlush();
+  await scanPending("message");
 }
 
 /** Manual fallback used by the Finish saving button on /sessions. */
@@ -690,6 +826,12 @@ function start() {
       failedSessions.clear();
       void scanPending("online");
     });
+    // Keep queued changes moving even when nothing else wakes the coordinator.
+    setInterval(() => {
+      if (isOnline() && state.outbox.some((item) => item.state === "pending")) {
+        void scanPending("visible");
+      }
+    }, 30_000);
     window.addEventListener("offline", () => {
       publish({ online: false });
     });

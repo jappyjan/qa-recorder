@@ -33,7 +33,7 @@ import {
 } from "@/lib/domain";
 import { PROBLEM_TEXT } from "@/lib/recorder/ai-pipeline";
 import { createAiJobResumer, type AiJobResumer } from "@/lib/recorder/ai-resume";
-import { countJobs } from "@/lib/recorder/local-store";
+import { clearSummaryKey, countJobs, getOrCreateSummaryKey } from "@/lib/recorder/local-store";
 import { useRecovery } from "@/lib/recorder/use-recovery";
 import { downloadBlob } from "@/lib/report/download";
 import { markdownReport } from "@/lib/report/issue-text";
@@ -220,10 +220,9 @@ function Review({ data }: { data: SessionBundle }) {
     }, "The issues could not be merged. Please try again.");
 
   const answer = (question: Question, verdict: "yes" | "no") =>
-    attempt(
-      () => answerQuestion({ data: { questionId: question.id, verdict } }),
-      "Your answer could not be saved. Please try again.",
-    );
+    attempt(async () => {
+      await answerQuestion({ data: { questionId: question.id, verdict } });
+    }, "Your answer could not be saved. Please try again.");
 
   return (
     <>
@@ -443,7 +442,9 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
         if (!summarised.current) {
           summarised.current = true;
           try {
-            await summarise({ data: { sessionId } });
+            const clientKey = await getOrCreateSummaryKey(sessionId);
+            const result = await summarise({ data: { sessionId, clientKey } });
+            if (result.ok) await clearSummaryKey(sessionId).catch(() => undefined);
           } catch (error) {
             console.error(error);
           }
@@ -507,8 +508,15 @@ function Summary({
   const [busy, setBusy] = useState(false);
   async function write() {
     setBusy(true);
-    const result = await summarise({ data: { sessionId: session.id } }).catch(() => null);
-    if (!result?.ok) toast.error("DeepSeek could not write the summary. Please try again later.");
+    const clientKey = await getOrCreateSummaryKey(session.id).catch(() => undefined);
+    const result = await summarise({
+      data: { sessionId: session.id, ...(clientKey ? { clientKey } : {}) },
+    }).catch(() => null);
+    if (result?.ok) {
+      if (clientKey) await clearSummaryKey(session.id).catch(() => undefined);
+    } else {
+      toast.error("DeepSeek could not write the summary. Please try again later.");
+    }
     await onDone();
     setBusy(false);
   }

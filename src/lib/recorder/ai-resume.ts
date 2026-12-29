@@ -6,6 +6,7 @@ export interface AiResumeState {
   left: number;
   problem: AiProblem | null;
   busy: boolean;
+  waiting?: boolean;
   nextRetryAt: number | null;
 }
 
@@ -66,7 +67,12 @@ export function createAiJobResumer(
       let state: Omit<AiResumeState, "nextRetryAt">;
       try {
         const result = await runWaitingJobs(sessionId, handlers.onProgress);
-        state = { left: result.left, problem: result.problem, busy: result.busy ?? false };
+        state = {
+          left: result.left,
+          problem: result.problem,
+          busy: result.busy ?? false,
+          waiting: result.waiting ?? false,
+        };
       } catch (error) {
         console.error("Waiting AI checks could not run", error);
         state = {
@@ -82,9 +88,10 @@ export function createAiJobResumer(
         await handlers.onFinished?.();
         return { ...state, nextRetryAt: null };
       }
-      const delay = state.busy
-        ? retryDelay("failed", 1)
-        : retryDelay(state.problem ?? "failed", ++failures);
+      const delay =
+        state.busy || state.waiting
+          ? retryDelay("failed", 1)
+          : retryDelay(state.problem ?? "failed", ++failures);
       schedule(delay, state);
       return { ...state, nextRetryAt: Date.now() + delay };
     })().finally(() => {

@@ -4,13 +4,20 @@ import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   claimLockLease,
+  clearOutbox,
   clearRecording,
   closeLocalStore,
   countJobs,
+  enqueueOutbox,
+  findOutboxItem,
+  getOrCreateSummaryKey,
+  clearSummaryKey,
   getRecording,
   isRecordingLeaseLive,
   listJobs,
+  listOutbox,
   listRecordings,
+  pendingAnsweredQuestionIds,
   readPieces,
   refreshRecordingLease,
   releaseLockLease,
@@ -19,6 +26,7 @@ import {
   savePiece,
   saveRecording,
   takeRecordingLease,
+  updateOutboxItem,
   updateRecording,
 } from "@/lib/recorder/local-store";
 
@@ -142,7 +150,66 @@ describe("IndexedDB v2", () => {
       };
       request.onerror = () => reject(request.error);
     });
-    expect(version).toBe(2);
+    expect(version).toBe(3);
+  });
+
+  it("upgrades a v2 database to v3 and keeps recordings, pieces and jobs", async () => {
+    await closeLocalStore();
+    const v2 = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("snag", 2);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        db.createObjectStore("recordings", { keyPath: "sessionId" }).put({
+          sessionId: SESSION,
+          title: "Version two",
+          startedAt: 10,
+          tracks: [{ id: "video", kind: "video", label: "Screen recording" }],
+          state: "stopped",
+          details: {
+            title: "Version two",
+            brief: "",
+            language: "en",
+            surface: null,
+            spokenQuestions: false,
+          },
+        });
+        db.createObjectStore("pieces", { keyPath: ["sessionId", "track", "seq"] }).put({
+          sessionId: SESSION,
+          track: "video",
+          seq: 0,
+          data: new Blob(["piece"]),
+        });
+        const jobs = db.createObjectStore("jobs", { keyPath: "id", autoIncrement: true });
+        jobs.createIndex("sessionId", "sessionId");
+        jobs.put({
+          sessionId: SESSION,
+          kind: "picture",
+          atMs: 10,
+          full: new Blob(["shot"]),
+          crop: null,
+          cropRegion: null,
+          jobId: "job-1",
+          seq: 1,
+        });
+        db.createObjectStore("meta", { keyPath: "key" });
+        db.createObjectStore("leases", { keyPath: "key" });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    v2.close();
+
+    expect((await getRecording(SESSION))?.sessionCreated).toBe(true);
+    expect(await readPieces(SESSION, "video")).toHaveLength(1);
+    expect(await listJobs(SESSION)).toHaveLength(1);
+
+    const queued = await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "session.create",
+      payload: { title: "Version two" },
+    });
+    expect(queued.seq).toBe(1);
+    expect(await listOutbox(SESSION)).toHaveLength(1);
   });
 
   it("persists recording details, state transitions and per-track last seq", async () => {
@@ -235,5 +302,71 @@ describe("IndexedDB v2", () => {
     expect(await claimLockLease("lock-a", "tab-b")).toBe(false);
     await releaseLockLease("lock-a", "tab-a");
     expect(await claimLockLease("lock-a", "tab-b")).toBe(true);
+  });
+
+  it("stores an ordered outbox with unique idempotency keys and per-session cleanup", async () => {
+    const marker = await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "marker.add",
+      idempotencyKey: "22222222-2222-4222-8222-222222222222",
+      payload: { atMs: 1500 },
+    });
+    const answer = await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "question.answer",
+      idempotencyKey: "33333333-3333-4333-8333-333333333333",
+      payload: { questionId: "44444444-4444-4444-8444-444444444444", verdict: "yes" },
+    });
+    // Re-enqueuing the same key returns the existing item instead of duplicating it.
+    const again = await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "marker.add",
+      idempotencyKey: marker.idempotencyKey,
+      payload: { atMs: 9999 },
+    });
+    expect(again.seq).toBe(marker.seq);
+    expect(marker.seq).toBeLessThan(answer.seq!);
+    expect(await findOutboxItem(marker.idempotencyKey)).toMatchObject({
+      sessionId: SESSION,
+      state: "pending",
+      attempts: 0,
+    });
+    await expect(
+      enqueueOutbox({
+        sessionId: SESSION,
+        kind: "marker.add",
+        payload: { atMs: 1, file: new Blob(["no"]) },
+      }),
+    ).rejects.toThrow(/files/i);
+
+    const OTHER = "99999999-2222-4333-8444-555555555555";
+    await enqueueOutbox({ sessionId: OTHER, kind: "marker.add", payload: { atMs: 10 } });
+    expect(
+      (await pendingAnsweredQuestionIds(SESSION)).has("44444444-4444-4444-8444-444444444444"),
+    ).toBe(true);
+
+    await updateOutboxItem(marker.seq!, {
+      state: "failed",
+      errorKind: "permanent",
+      lastError: "bad",
+    });
+    expect((await listOutbox(SESSION))[0]).toMatchObject({
+      state: "failed",
+      errorKind: "permanent",
+      lastError: "bad",
+    });
+
+    await clearOutbox(SESSION);
+    expect(await listOutbox(SESSION)).toEqual([]);
+    expect(await listOutbox(OTHER)).toHaveLength(1);
+  });
+
+  it("keeps one summary request key per session until cleared", async () => {
+    const first = await getOrCreateSummaryKey(SESSION);
+    expect(first).toBeTruthy();
+    expect(await getOrCreateSummaryKey(SESSION)).toBe(first);
+    await clearSummaryKey(SESSION);
+    const next = await getOrCreateSummaryKey(SESSION);
+    expect(next).not.toBe(first);
   });
 });

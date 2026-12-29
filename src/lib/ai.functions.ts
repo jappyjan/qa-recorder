@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { SPEECH_TO_TEXT_USD_PER_HOUR, TEXT_TO_SPEECH_USD_PER_CHARACTER } from "./ai-rules";
+import { TEXT_TO_SPEECH_USD_PER_CHARACTER } from "./ai-rules";
 import { requireUser } from "./auth-middleware";
 
 export type AiProblem = "key" | "balance" | "busy" | "failed";
@@ -12,6 +12,10 @@ function readForm(input: unknown): Record<string, FormDataEntryValue> {
 }
 
 const image = z.instanceof(Blob).refine((blob) => blob.size < 8_000_000);
+const clientKey = z
+  .uuid()
+  .transform((value) => value.toLowerCase())
+  .optional();
 
 async function guarded<T extends object>(work: () => Promise<T>): Promise<AiResult<T>> {
   try {
@@ -42,32 +46,20 @@ export const transcribeSpeech = createServerFn({ method: "POST" })
         startMs: z.coerce.number().int().min(0),
         endMs: z.coerce.number().int().min(0),
         audio: z.instanceof(Blob).refine((blob) => blob.size <= 8 * 1024 * 1024),
+        clientKey,
       })
       .parse(readForm(input)),
   )
-  .handler(async ({ data, context }) =>
-    guarded(async () => {
-      const { transcribe } = await import("./deepseek.server");
-      const { addUsage } = await import("./ai.server");
-      const { insertTranscriptSegment } = await import("./data.server");
-      const { assertSessionOwned } = await import("./data.server");
-      const userId = context.user.id;
-      await assertSessionOwned(userId, data.sessionId);
-      const { text, durationMs } = await transcribe(data.audio);
-      await addUsage(userId, data.sessionId, {
-        speechMs: durationMs,
-        cost: (durationMs / 3_600_000) * SPEECH_TO_TEXT_USD_PER_HOUR,
-      });
-      if (text) {
-        await insertTranscriptSegment(userId, data.sessionId, {
-          startMs: data.startMs,
-          endMs: data.endMs,
-          text,
-        });
-      }
-      return { text };
-    }),
-  );
+  .handler(async ({ data, context }) => {
+    const { transcribeSpeechForUser } = await import("./ai.server");
+    return transcribeSpeechForUser(context.user.id, {
+      sessionId: data.sessionId,
+      startMs: data.startMs,
+      endMs: data.endMs,
+      audio: data.audio,
+      ...(data.clientKey ? { clientKey: data.clientKey } : {}),
+    });
+  });
 
 export const checkMoment = createServerFn({ method: "POST" })
   .middleware([requireUser])
@@ -80,32 +72,37 @@ export const checkMoment = createServerFn({ method: "POST" })
         full: image.optional(),
         crop: image.optional(),
         cropRegion: z.string().max(100).optional(),
+        clientKey,
       })
       .parse(readForm(input)),
   )
-  .handler(async ({ data, context }) =>
-    guarded(async () => {
-      const { analyseMoment } = await import("./ai.server");
-      await analyseMoment(context.user.id, {
-        sessionId: data.sessionId,
-        trigger: data.trigger,
-        atMs: data.atMs,
-        full: data.full ?? null,
-        crop: data.crop ?? null,
-        cropRegion: data.cropRegion ?? null,
-      });
-      return {};
-    }),
-  );
+  .handler(async ({ data, context }) => {
+    const { checkMomentForUser } = await import("./ai.server");
+    return checkMomentForUser(context.user.id, {
+      sessionId: data.sessionId,
+      trigger: data.trigger,
+      atMs: data.atMs,
+      full: data.full ?? null,
+      crop: data.crop ?? null,
+      cropRegion: data.cropRegion ?? null,
+      ...(data.clientKey ? { clientKey: data.clientKey } : {}),
+    });
+  });
 
 export const answerQuestion = createServerFn({ method: "POST" })
   .middleware([requireUser])
   .inputValidator((input) =>
-    z.object({ questionId: z.uuid(), verdict: z.enum(["yes", "no", "skipped"]) }).parse(input),
+    z
+      .object({
+        questionId: z.uuid(),
+        verdict: z.enum(["yes", "no", "skipped"]),
+        clientKey,
+      })
+      .parse(input),
   )
   .handler(async ({ data, context }) => {
-    const { settleQuestion } = await import("./ai.server");
-    await settleQuestion(context.user.id, data.questionId, data.verdict);
+    const { answerQuestionForUser } = await import("./ai.server");
+    return answerQuestionForUser(context.user.id, data.questionId, data.verdict, data.clientKey);
   });
 
 export const speakQuestion = createServerFn({ method: "POST" })
@@ -128,11 +125,8 @@ export const speakQuestion = createServerFn({ method: "POST" })
 
 export const summarise = createServerFn({ method: "POST" })
   .middleware([requireUser])
-  .inputValidator((input) => z.object({ sessionId: z.uuid() }).parse(input))
-  .handler(async ({ data, context }) =>
-    guarded(async () => {
-      const { summariseSession } = await import("./ai.server");
-      await summariseSession(context.user.id, data.sessionId);
-      return {};
-    }),
-  );
+  .inputValidator((input) => z.object({ sessionId: z.uuid(), clientKey }).parse(input))
+  .handler(async ({ data, context }) => {
+    const { summariseForUser } = await import("./ai.server");
+    return summariseForUser(context.user.id, data.sessionId, data.clientKey);
+  });
