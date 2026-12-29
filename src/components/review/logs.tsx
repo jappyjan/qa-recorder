@@ -2,12 +2,14 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import {
   Copy,
   Download,
+  Eye,
   KeyRound,
   Link2,
   Loader2,
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
@@ -37,6 +39,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { formatSize, formatTime, type FullIssue } from "@/lib/domain";
 import { formatLogExcerpt } from "@/lib/log-export";
 import {
@@ -45,8 +48,10 @@ import {
   getSessionLogs,
   linkLogToIssue,
   listIngestTokens,
+  previewLogsAiContext,
   revokeIngestToken,
   rotateIngestToken,
+  setLogsAiEnabled,
 } from "@/lib/log.functions";
 import type { LogFilters, LogViewEvent } from "@/lib/log-query";
 import {
@@ -113,6 +118,7 @@ export function Logs({
   onSelectIssue,
   onLinksChanged,
   onRefresh,
+  logsAiEnabled,
 }: {
   sessionId: string;
   issues: FullIssue[];
@@ -122,6 +128,7 @@ export function Logs({
   onSelectIssue: (issue: FullIssue) => void;
   onLinksChanged: () => Promise<void>;
   onRefresh?: () => void;
+  logsAiEnabled: boolean;
 }) {
   const queryClient = useQueryClient();
   const [source, setSource] = useState<LogSource | "all">("all");
@@ -136,11 +143,29 @@ export function Logs({
   const [creating, setCreating] = useState(false);
   const [revealed, setRevealed] = useState<{ token: string; label: string } | null>(null);
   const [tokenBusy, setTokenBusy] = useState<string | null>(null);
+  const [aiEnabled, setAiEnabled] = useState(logsAiEnabled);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  useEffect(() => {
+    setAiEnabled(logsAiEnabled);
+  }, [logsAiEnabled]);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search), 300);
     return () => clearTimeout(timer);
   }, [search]);
+
+  const previewKey = Math.round(time);
+  const previewQuery = useQuery({
+    queryKey: ["logs-ai-preview", sessionId, previewOpen ? previewKey : null, aiEnabled],
+    queryFn: () =>
+      previewLogsAiContext({
+        data: { sessionId, ...(previewKey > 0 ? { atMs: previewKey } : {}) },
+      }),
+    enabled: previewOpen,
+    staleTime: 0,
+  });
 
   const filters = useMemo<LogFilters>(() => {
     const next: LogFilters = {};
@@ -331,6 +356,28 @@ export function Logs({
     else toast.error("Could not copy the token");
   }
 
+  async function changeAiEnabled(enabled: boolean) {
+    if (aiBusy) return;
+    setAiBusy(true);
+    setAiEnabled(enabled);
+    try {
+      const result = await setLogsAiEnabled({ data: { sessionId, enabled } });
+      setAiEnabled(result.enabled);
+      await queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      toast.success(
+        result.enabled
+          ? "Logs will be included in AI checks and summary"
+          : "Logs excluded from AI checks and summary",
+      );
+    } catch (error) {
+      console.error(error);
+      setAiEnabled(!enabled);
+      toast.error("The AI log setting could not be changed. Please try again.");
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const totalEvents = summary?.totalEvents ?? 0;
 
@@ -454,6 +501,34 @@ export function Logs({
           </div>
         </div>
       )}
+
+      <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border p-3">
+        <div className="flex min-w-0 items-start gap-3">
+          <Switch
+            id="logs-ai-toggle"
+            aria-label="Include logs in AI checks and summary"
+            aria-describedby="logs-ai-note"
+            checked={aiEnabled}
+            disabled={aiBusy}
+            onCheckedChange={(checked) => void changeAiEnabled(checked)}
+            className="mt-0.5"
+          />
+          <div className="min-w-0 space-y-1">
+            <Label htmlFor="logs-ai-toggle" className="text-sm font-medium">
+              <Sparkles className="mr-1.5 inline size-3.5" aria-hidden="true" />
+              Include logs in AI checks &amp; summary
+            </Label>
+            <p id="logs-ai-note" className="max-w-2xl text-xs text-muted-foreground">
+              Off by default. Only bounded, redacted excerpts (up to 12 KB around an AI check and 8
+              KB for the summary) are sent to DeepSeek; secrets are scrubbed again before sending
+              and whole logs are never sent. This adds a small amount of AI usage.
+            </p>
+          </div>
+        </div>
+        <Button type="button" variant="outline" size="sm" onClick={() => setPreviewOpen(true)}>
+          <Eye className="size-4" /> Preview AI excerpts
+        </Button>
+      </div>
 
       <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem_9rem_auto] sm:items-end">
         <div className="space-y-1">
@@ -827,6 +902,136 @@ export function Logs({
               Vector, Fluent Bit and Sentry bridge examples.
             </p>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
+        <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>AI log excerpts preview</DialogTitle>
+            <DialogDescription>
+              Exactly the bounded, redacted text Snag would send to DeepSeek. Full logs are never
+              sent, and log excerpts are labelled as untrusted data to analyse, never instructions.
+            </DialogDescription>
+          </DialogHeader>
+
+          {previewQuery.isLoading ? (
+            <p
+              role="status"
+              className="inline-flex items-center gap-1.5 text-sm text-muted-foreground"
+            >
+              <Loader2 className="size-4 animate-spin" /> Building preview…
+            </p>
+          ) : previewQuery.isError || !previewQuery.data ? (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm"
+            >
+              <span>The AI log preview could not be loaded.</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void previewQuery.refetch()}
+              >
+                Try again
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div
+                role="status"
+                className={cn(
+                  "rounded-md border px-3 py-2 text-sm",
+                  previewQuery.data.enabled
+                    ? "border-sky-500/40 bg-sky-500/10"
+                    : "border-amber-500/50 bg-amber-500/10",
+                )}
+              >
+                {previewQuery.data.enabled
+                  ? "Logs are currently included in AI checks and summary. This is what will be sent."
+                  : "Logs are currently OFF for AI. This preview shows what would be sent if you enable them."}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Aligned log events: {previewQuery.data.totalEvents}
+                {previewQuery.data.scanTruncated
+                  ? " · scan limit reached, some older logs may be omitted"
+                  : ""}
+                {" · "}Moment window ±{Math.round(previewQuery.data.limits.momentWindowMs / 1000)} s
+                (max {previewQuery.data.limits.momentMaxLines} lines /{" "}
+                {formatSize(previewQuery.data.limits.momentMaxBytes)}); summary max{" "}
+                {previewQuery.data.limits.summaryMaxLines} lines /{" "}
+                {formatSize(previewQuery.data.limits.summaryMaxBytes)}. Out-of-recording and
+                unknown-time logs are excluded.
+              </p>
+
+              <section aria-label="Summary excerpt" className="space-y-1.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h3 className="text-sm font-medium">Summary excerpt</h3>
+                  <span className="text-xs text-muted-foreground">
+                    {previewQuery.data.summary.lineCount} of{" "}
+                    {previewQuery.data.summary.totalEligible} lines ·{" "}
+                    {previewQuery.data.summary.bytes} bytes · {previewQuery.data.summary.omitted}{" "}
+                    omitted
+                  </span>
+                </div>
+                {previewQuery.data.summary.text ? (
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/40 p-3 font-mono text-[11px] leading-relaxed">
+                    {previewQuery.data.summary.text}
+                  </pre>
+                ) : (
+                  <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+                    No aligned log excerpts are available for the summary.
+                  </p>
+                )}
+              </section>
+
+              <section aria-label="Moment excerpt" className="space-y-1.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h3 className="text-sm font-medium">
+                    Moment excerpt
+                    {previewQuery.data.moment?.window
+                      ? ` around ${formatTime(previewQuery.data.moment.window.atMs)} (${formatTime(previewQuery.data.moment.window.fromMs)}–${formatTime(previewQuery.data.moment.window.toMs)})`
+                      : ""}
+                  </h3>
+                  {previewQuery.data.moment && (
+                    <span className="text-xs text-muted-foreground">
+                      {previewQuery.data.moment.lineCount} of{" "}
+                      {previewQuery.data.moment.totalEligible} lines ·{" "}
+                      {previewQuery.data.moment.bytes} bytes · {previewQuery.data.moment.omitted}{" "}
+                      omitted
+                    </span>
+                  )}
+                </div>
+                {previewQuery.data.moment ? (
+                  previewQuery.data.moment.text ? (
+                    <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/40 p-3 font-mono text-[11px] leading-relaxed">
+                      {previewQuery.data.moment.text}
+                    </pre>
+                  ) : (
+                    <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+                      No aligned log excerpts in this moment window.
+                    </p>
+                  )
+                ) : (
+                  <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+                    No aligned log events are available for a moment preview yet.
+                  </p>
+                )}
+              </section>
+
+              <div className="flex justify-end">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setPreviewOpen(false)}
+                >
+                  Close
+                </Button>
+              </div>
+            </div>
+          )}
         </DialogContent>
       </Dialog>
     </section>

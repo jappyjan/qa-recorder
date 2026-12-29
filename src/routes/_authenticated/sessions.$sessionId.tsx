@@ -339,6 +339,7 @@ function Review({ data }: { data: SessionBundle }) {
                 onSelectIssue={(issue) => select(issue)}
                 onLinksChanged={refreshLinks}
                 onRefresh={refreshLogTicks}
+                logsAiEnabled={session.logs_ai_enabled}
               />
             </TabsContent>
           </Tabs>

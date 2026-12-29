@@ -206,3 +206,29 @@ export const unlinkLogFromIssue = createServerFn({ method: "POST" })
     const { unlinkLogIssueRecord } = await import("./logs.server");
     await unlinkLogIssueRecord(context.user.id, data.sessionId, data.linkId);
   });
+
+/** Per-session opt-in (default off): allow bounded, redacted log excerpts in AI checks/summary. */
+export const setLogsAiEnabled = createServerFn({ method: "POST" })
+  .middleware([requireUser])
+  .inputValidator((input) => z.object({ sessionId, enabled: z.boolean() }).parse(input))
+  .handler(async ({ data, context }) => {
+    const { setLogsAiEnabledRecord } = await import("./data.server");
+    const enabled = await setLogsAiEnabledRecord(context.user.id, data.sessionId, data.enabled);
+    return { enabled };
+  });
+
+/** Preview of the exact bounded/redacted log context that AI checks and the summary would receive. */
+export const previewLogsAiContext = createServerFn({ method: "GET" })
+  .middleware([requireUser])
+  .inputValidator((input) =>
+    z
+      .object({
+        sessionId,
+        atMs: z.number().int().min(0).max(86_400_000).optional(),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data, context }) => {
+    const { previewLogsAiContextRecord } = await import("./logs.server");
+    return previewLogsAiContextRecord(context.user.id, data.sessionId, data.atMs);
+  });

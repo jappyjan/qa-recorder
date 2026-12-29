@@ -41,6 +41,7 @@ function mapSession(row: Raw): Session {
     ai_output_tokens: toNumber(row["ai_output_tokens"]),
     ai_speech_ms: toNumber(row["ai_speech_ms"]),
     ai_cost_usd: toNumber(row["ai_cost_usd"]),
+    logs_ai_enabled: row["logs_ai_enabled"] === true,
     created_at: str(row["created_at"]),
     updated_at: str(row["updated_at"]),
   };
@@ -298,6 +299,23 @@ export async function markSessionReady(
     UPDATE sessions SET status = 'ready', duration_ms = ${durationMs}
     WHERE id = ${sessionId}::uuid AND user_id = ${userId}
   `;
+}
+
+/** Opt-in flag for sending bounded redacted log excerpts to DeepSeek (default false). */
+export async function setLogsAiEnabledRecord(
+  userId: string,
+  sessionId: string,
+  enabled: boolean,
+): Promise<boolean> {
+  await assertSessionOwned(userId, sessionId);
+  const sql = await getSql();
+  const rows = await sql<{ logs_ai_enabled: boolean }[]>`
+    UPDATE sessions SET logs_ai_enabled = ${enabled}
+    WHERE id = ${sessionId}::uuid AND user_id = ${userId}
+    RETURNING logs_ai_enabled
+  `;
+  if (!rows[0]) throw Object.assign(new Error("Session not found"), { statusCode: 404 });
+  return rows[0].logs_ai_enabled === true;
 }
 
 export async function deleteSessionRecord(userId: string, sessionId: string): Promise<void> {

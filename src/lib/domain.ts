@@ -17,6 +17,8 @@ export interface Session {
   ai_output_tokens: number;
   ai_speech_ms: number;
   ai_cost_usd: number;
+  /** Opt-in (default off): allow bounded, redacted log excerpts in AI checks and summaries. */
+  logs_ai_enabled: boolean;
   created_at: string;
   updated_at: string;
 }

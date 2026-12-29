@@ -1,6 +1,20 @@
 import { createHash, randomBytes } from "node:crypto";
 import { getSql, jsonValue, toNumber, toText } from "./db.server";
-import { assertSessionOwned } from "./data.server";
+import { assertSessionOwned, getSession } from "./data.server";
+import {
+  buildMomentLogContext,
+  buildSummaryLogContext,
+  compareLogAiMomentRank,
+  compareLogAiSummaryRank,
+  emptyLogAiContext,
+  LOG_AI_MOMENT_MAX_BYTES,
+  LOG_AI_MOMENT_MAX_LINES,
+  LOG_AI_MOMENT_WINDOW_MS,
+  LOG_AI_SUMMARY_MAX_BYTES,
+  LOG_AI_SUMMARY_MAX_LINES,
+  type LogAiContext,
+  type LogsAiPreview,
+} from "./log-ai-context";
 import { isValidSessionClock, parseClockPauses, type SessionClockData } from "./log-clock";
 import { exportFilename, formatLogExcerpt, formatLogsExportBounded } from "./log-export";
 import {
@@ -610,4 +624,169 @@ export async function unlinkLogIssueRecord(
     RETURNING l.id
   `;
   if (!rows[0]) throw Object.assign(new Error("Log link not found"), { statusCode: 404 });
+}
+
+/* ---------- AI log context (opt-in, bounded, streamed) ---------- */
+
+function insertRankedEvent(
+  list: LogViewEvent[],
+  event: LogViewEvent,
+  max: number,
+  compare: (a: LogViewEvent, b: LogViewEvent) => number,
+): void {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (compare(list[mid]!, event) <= 0) low = mid + 1;
+    else high = mid;
+  }
+  list.splice(low, 0, event);
+  if (list.length > max) list.pop();
+}
+
+function emptyAiBuckets(): Record<LogLevel, LogViewEvent[]> {
+  return { error: [], warn: [], info: [], debug: [] };
+}
+
+function alignedAiEvent(event: LogViewEvent): event is LogViewEvent & { atMs: number } {
+  return event.atMs !== null && event.timeStatus === "aligned";
+}
+
+export interface LogAiSourceEvents {
+  events: LogViewEvent[];
+  totalEligible: number;
+  scanTruncated: boolean;
+}
+
+/** Streams logs and keeps only the best summary candidates (errors, warns, newest info/debug). */
+export async function loadLogAiSummaryEventsRecord(
+  userId: string,
+  sessionId: string,
+): Promise<
+  LogAiSourceEvents & { latestErrorAtMs: number | null; latestAlignedAtMs: number | null }
+> {
+  await assertSessionOwned(userId, sessionId);
+  const [clock, scan] = await Promise.all([
+    getSessionClockBySessionId(sessionId),
+    logChunksForScan(sessionId),
+  ]);
+  const buckets = emptyAiBuckets();
+  let totalEligible = 0;
+  let latestErrorAtMs: number | null = null;
+  let latestAlignedAtMs: number | null = null;
+  const scanResult = await scanLogChunks(sessionId, {
+    chunks: scan.chunks,
+    clock,
+    onEvent(event) {
+      if (!alignedAiEvent(event)) return true;
+      totalEligible += 1;
+      if (latestAlignedAtMs === null || event.atMs > latestAlignedAtMs) {
+        latestAlignedAtMs = event.atMs;
+      }
+      if (event.level === "error" && (latestErrorAtMs === null || event.atMs > latestErrorAtMs)) {
+        latestErrorAtMs = event.atMs;
+      }
+      insertRankedEvent(
+        buckets[event.level],
+        event,
+        LOG_AI_SUMMARY_MAX_LINES,
+        compareLogAiSummaryRank,
+      );
+      return true;
+    },
+  });
+  return {
+    events: [...buckets.error, ...buckets.warn, ...buckets.info, ...buckets.debug],
+    totalEligible,
+    scanTruncated: scanResult.truncated || scan.truncated,
+    latestErrorAtMs,
+    latestAlignedAtMs,
+  };
+}
+
+/** Streams logs and keeps only the best candidates within ±windowMs of a recording moment. */
+export async function loadLogAiMomentEventsRecord(
+  userId: string,
+  sessionId: string,
+  atMs: number,
+  windowMs: number = LOG_AI_MOMENT_WINDOW_MS,
+): Promise<LogAiSourceEvents> {
+  await assertSessionOwned(userId, sessionId);
+  if (!Number.isFinite(atMs) || atMs < 0) {
+    return { events: [], totalEligible: 0, scanTruncated: false };
+  }
+  const fromMs = Math.max(0, atMs - windowMs);
+  const toMs = atMs + windowMs;
+  const [clock, scan] = await Promise.all([
+    getSessionClockBySessionId(sessionId),
+    logChunksForScan(sessionId),
+  ]);
+  const buckets = emptyAiBuckets();
+  let totalEligible = 0;
+  const compare = (a: LogViewEvent, b: LogViewEvent) => compareLogAiMomentRank(a, b, atMs);
+  const scanResult = await scanLogChunks(sessionId, {
+    chunks: scan.chunks,
+    clock,
+    onEvent(event) {
+      if (!alignedAiEvent(event)) return true;
+      if (event.atMs < fromMs || event.atMs > toMs) return true;
+      totalEligible += 1;
+      insertRankedEvent(buckets[event.level], event, LOG_AI_MOMENT_MAX_LINES, compare);
+      return true;
+    },
+  });
+  return {
+    events: [...buckets.error, ...buckets.warn, ...buckets.info, ...buckets.debug],
+    totalEligible,
+    scanTruncated: scanResult.truncated || scan.truncated,
+  };
+}
+
+/** Ownership-checked preview that uses the exact same selection/redaction as the AI pipelines. */
+export async function previewLogsAiContextRecord(
+  userId: string,
+  sessionId: string,
+  atMs?: number,
+): Promise<LogsAiPreview> {
+  await assertSessionOwned(userId, sessionId);
+  const session = await getSession(userId, sessionId);
+  if (!session) throw Object.assign(new Error("Session not found"), { statusCode: 404 });
+  const summaryLoad = await loadLogAiSummaryEventsRecord(userId, sessionId);
+  const summary: LogAiContext = buildSummaryLogContext(summaryLoad.events, {
+    totalEligible: summaryLoad.totalEligible,
+  });
+  const momentAtMs =
+    atMs !== undefined
+      ? Math.max(0, Math.trunc(atMs))
+      : (summaryLoad.latestErrorAtMs ?? summaryLoad.latestAlignedAtMs ?? null);
+  let moment: LogAiContext | null = null;
+  let scanTruncated = summaryLoad.scanTruncated;
+  if (momentAtMs !== null) {
+    const momentLoad = await loadLogAiMomentEventsRecord(userId, sessionId, momentAtMs);
+    moment =
+      momentLoad.totalEligible > 0
+        ? buildMomentLogContext(momentLoad.events, momentAtMs, {
+            totalEligible: momentLoad.totalEligible,
+          })
+        : buildMomentLogContext([], momentAtMs, { totalEligible: 0 });
+    scanTruncated = scanTruncated || momentLoad.scanTruncated;
+  } else if (atMs !== undefined) {
+    moment = emptyLogAiContext();
+  }
+  return {
+    enabled: session.logs_ai_enabled,
+    summary,
+    moment,
+    momentAtMs,
+    totalEvents: summaryLoad.totalEligible,
+    scanTruncated,
+    limits: {
+      momentWindowMs: LOG_AI_MOMENT_WINDOW_MS,
+      momentMaxLines: LOG_AI_MOMENT_MAX_LINES,
+      momentMaxBytes: LOG_AI_MOMENT_MAX_BYTES,
+      summaryMaxLines: LOG_AI_SUMMARY_MAX_LINES,
+      summaryMaxBytes: LOG_AI_SUMMARY_MAX_BYTES,
+    },
+  };
 }

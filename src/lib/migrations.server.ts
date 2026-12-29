@@ -227,4 +227,10 @@ CREATE INDEX log_issue_links_session_idx ON log_issue_links (session_id, created
 CREATE INDEX log_issue_links_issue_idx ON log_issue_links (issue_id, created_at, id);
 `,
   },
+  {
+    id: "0004_session_logs_ai_opt_in",
+    sql: `
+ALTER TABLE sessions ADD COLUMN logs_ai_enabled boolean NOT NULL DEFAULT false;
+`,
+  },
 ];

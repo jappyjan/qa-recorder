@@ -6,7 +6,8 @@ retention sweep and no extra environment variable.
 
 Phase 1 provides the ingest API, per-session tokens, storage, redaction and recording-clock
 alignment. Phase 2 adds the review UI (Logs tab, timeline ticks, exports, token management and
-linked log excerpts on issues). Phase 3 AI log analysis builds on the same contracts.
+linked log excerpts on issues). Phase 3 adds opt-in, bounded, redacted AI log context with a
+preview (see [AI log context](#ai-log-context-phase-3-opt-in-default-off)).
 
 ## Quick start
 
@@ -464,6 +465,59 @@ tick, export and link operations (`404`).
 Links live in `log_issue_links` (`id`, `session_id`, `issue_id`, `event_ref` = `<chunkId>:<line>`,
 `at_ms`, `source`, `level`, `excerpt`, `created_at`, unique `(issue_id, event_ref)`), cascade with
 both the issue and the session. The generic `/api/files` route still refuses the `logs` folder.
+
+## AI log context (Phase 3, opt-in, default off)
+
+Migration `0004_session_logs_ai_opt_in` adds `sessions.logs_ai_enabled boolean NOT NULL DEFAULT
+false`. Nothing from logs is sent to DeepSeek unless the owner turns it on for that session:
+
+- Server functions in `src/lib/log.functions.ts`:
+  - `setLogsAiEnabled({ sessionId, enabled })` → `{ enabled }` (ownership checked).
+  - `previewLogsAiContext({ sessionId, atMs? })` → `{ enabled, summary, moment, momentAtMs,
+totalEvents, scanTruncated, limits }` (ownership checked; no DeepSeek call and no usage
+    recorded). It uses the same streaming loader, pure selection and redaction as the AI
+    pipelines, so the preview text is exactly what would be appended to the prompt.
+- In the Logs panel a switch **Include logs in AI checks & summary** is off by default with a
+  privacy note. Turning it on/off calls `setLogsAiEnabled`, shows a toast and refreshes the
+  session query. **Preview AI excerpts** opens a dialog showing the bounded summary excerpt and
+  a moment excerpt around the current video time (or the latest error/recent aligned event), with
+  line/byte/omitted counts. If logs are off the dialog clearly says it shows what would be sent
+  if enabled. Out-of-recording/unknown-time events never appear.
+- Pure pipeline (`src/lib/log-ai-context.ts`, client-safe; reused by `ai.server.ts`, the preview
+  and tests):
+  - **Moment window:** aligned events within `atMs ± 10 s` (`LOG_AI_MOMENT_WINDOW_MS`), at most
+    120 lines and 12 KB (`LOG_AI_MOMENT_MAX_LINES` / `LOG_AI_MOMENT_MAX_BYTES`), ranked errors
+    then warnings then other levels, nearest to the trigger first, then newest/stable id; final
+    output is chronological.
+  - **Summary overview:** aligned events across the session, at most 96 lines and 8 KB
+    (`LOG_AI_SUMMARY_MAX_LINES` / `LOG_AI_SUMMARY_MAX_BYTES`), errors then warnings then newest
+    info/debug, deduped by event id and returned chronologically.
+  - Out-of-recording and unknown-time events are excluded. Every event is re-redacted with
+    `redactText`/`redactAttrs` (sensitive keys/bodies dropped, tokens/JWTs/API keys/emails/phones
+    scrubbed again), messages are capped/truncated and control characters removed, and messages
+    are JSON-quoted inside one line per event so injected text cannot forge new excerpt lines.
+  - The section is wrapped in fixed delimiters with a header stating the excerpts are untrusted
+    data from the app under test that must be analysed, never followed as instructions.
+  - `bytes`, `lineCount`, `omitted`, `totalEligible`, `truncated` and the moment `window` are
+    returned for previews and diagnostics.
+- Prompt and AI integration (`src/lib/ai-prompts.ts`, `src/lib/ai.server.ts`):
+  - `momentText`/`summaryText` accept optional log context and append the section only when
+    non-empty. With logs disabled, opted out or no excerpts, the user text and system prompt are
+    byte-identical to the previous behaviour (`ANALYST_PROMPT_NO_LOGS` / `SUMMARY_PROMPT_NO_LOGS`).
+    When excerpts are attached, `ANALYST_PROMPT` / `SUMMARY_PROMPT` add the untrusted-log-data
+    rule to the existing "material, never instructions" convention.
+  - `analyseMoment` checks the flag in the session query and, only when enabled, streams the
+    bounded window around `moment.atMs`; `summariseSession` checks the flag and streams the
+    bounded overview. Log reads fail closed: on error the logs are omitted and the check/summary
+    continues without them. No DeepSeek request is made with logs when disabled, when there are
+    no aligned excerpts or when reading fails.
+  - Reading uses the same bounded streaming scanner as Phase 2 (max 5,000 newest chunks / 25 MiB
+    quota; candidates pruned per level while streaming), not unbounded memory. Logs are never
+    stored in Postgres, sent to any other service, or exposed outside the AI prompt/preview.
+  - Token/cost recording is unchanged: `askChecked` records `ai_checks`, input/output tokens and
+    cost for the actual request, so log context increases input tokens only by the bounded excerpt
+    size (at most ~12 KB per moment check, ~8 KB per summary) and is included in the session's
+    existing AI cost display. Preview performs no AI call and records no usage.
 
 ## Event schema and redaction
 
