@@ -1,0 +1,139 @@
+# Coolify-ready Docker Compose definition for Snag (qa-recorder) — minimal shape.
+#
+# Deploy in Coolify as a Git-based "Docker Compose" resource:
+#   Base Directory: /            Docker Compose Location: /docker-compose.yml
+#
+# One app container + one named volume for recordings. Coolify builds the image
+# from ./Dockerfile, publishes the app through its Traefik proxy using the
+# SERVICE_FQDN_APP_3000 magic variable and generates the two app secrets
+# (APP_ENCRYPTION_KEY, SESSION_SECRET) unless they are set explicitly.
+#
+# Local run:  cp .env.example .env  (fill it in)  &&  docker compose up --build
+#
+# The app is a TanStack Start SSR server (Nitro node-server output): one Node
+# process serves pages, static assets and the /_serverFn/ RPC endpoints that call
+# DeepSeek. No separate worker, queue, object store or Redis.
+#
+# Do not add `ports:` — Coolify's proxy reaches the container on the internal
+# Docker network at port 3000.
+#
+# Ingress: AI checks POST up to ~16 MB of images/audio to /_serverFn/ and wait
+# for DeepSeek synchronously, so allow >= 24 MB request bodies and ~120 s
+# timeouts at every proxy in front (Coolify's Traefik sets no body limit by
+# default). Details: docs/self-hosting/02-coolify.md.
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # PROVISIONAL (non-Supabase data layer): the two VITE_* values below are
+      # what the current source reads at Vite build time
+      # (src/integrations/supabase/client.ts, src/lib/recorder/upload.ts).
+      # They are public client values, never secrets. Keep the keys in sync with
+      # the ARG names in Dockerfile and replace them with the chosen backend's
+      # build-time variables once the non-Supabase decision lands.
+      args:
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:-}
+        VITE_SUPABASE_PUBLISHABLE_KEY: ${VITE_SUPABASE_PUBLISHABLE_KEY:-}
+    restart: unless-stopped
+    environment:
+      # --- Coolify magic variable ---------------------------------------------------
+      # Assigns a generated https://<domain> to the `app` service, routed to port 3000.
+      # Replace it with an explicit domain on the resource's Domains page if you
+      # prefer a custom hostname (use https://host:3000 so Coolify knows the port).
+      - SERVICE_FQDN_APP_3000
+      # ------------------------------------------------------------------------------
+      - NODE_ENV=production
+      - HOST=0.0.0.0
+      - PORT=3000
+
+      # Persistent volume mount for recordings and screenshots (named volume below).
+      - RECORDINGS_DIR=${RECORDINGS_DIR:-/data/recordings}
+
+      # Encrypts the GitHub/Linear keys users save in app settings (server-side).
+      # Coolify generates and stores SERVICE_BASE64_64_APPENCRYPTIONKEY on first
+      # deploy. To bring your own key, set APP_ENCRYPTION_KEY and it wins. Rotating
+      # it later makes previously stored tracker keys unreadable.
+      - APP_ENCRYPTION_KEY=${APP_ENCRYPTION_KEY:-${SERVICE_BASE64_64_APPENCRYPTIONKEY}}
+
+      # DeepSeek — server-side only. AI features stay off (with a clear message)
+      # when the key is empty. BASE_URL/MODEL_* are optional overrides.
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      - DEEPSEEK_MODEL_FLASH=${DEEPSEEK_MODEL_FLASH:-}
+      - DEEPSEEK_MODEL_PRO=${DEEPSEEK_MODEL_PRO:-}
+
+      # --- Data layer: DB / auth / storage — PROVISIONAL, non-Supabase decision pending ---
+      # Simple target shape: small Postgres + this app + the recordings volume.
+      # Set DATABASE_URL to a Coolify Postgres database resource (private network
+      # URL, e.g. postgresql://snag:<password>@<db-internal-host>:5432/snag), or to
+      # the optional `db` service at the bottom of this file. These variable names
+      # are what the new data layer is expected to read; confirm/rename when the
+      # implementation lands.
+      - DATABASE_URL=${DATABASE_URL:-}
+      # If SQLite is chosen instead of Postgres, uncomment this (file lives on the
+      # same persistent /data volume) and leave DATABASE_URL empty:
+      # - DB_PATH=${DB_PATH:-/data/snag.sqlite}
+      # Signs session cookies; Coolify generates one if left empty.
+      - SESSION_SECRET=${SESSION_SECRET:-${SERVICE_BASE64_64_SESSIONSECRET}}
+      # OIDC sign-in (the owner's provider).
+      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      # Optional comma-separated email allow-list for a private tool; empty = any
+      # account the OIDC provider admits.
+      - ALLOWED_EMAIL=${ALLOWED_EMAIL:-}
+
+      # Current-source variables only (provisional; remove once the non-Supabase
+      # data layer lands). Empty values are harmless for the image build; current
+      # source reads them at runtime for the browser-baked URL fallback and auth.
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_PUBLISHABLE_KEY=${SUPABASE_PUBLISHABLE_KEY:-}
+      - VITE_SUPABASE_URL=${VITE_SUPABASE_URL:-}
+      - VITE_SUPABASE_PUBLISHABLE_KEY=${VITE_SUPABASE_PUBLISHABLE_KEY:-}
+      # ------------------------------------------------------------------------------
+    volumes:
+      # One volume for all app data on disk: /data/recordings (and /data/snag.sqlite
+      # if SQLite is chosen). Owned by the non-root `node` user (see Dockerfile).
+      - snag-data:/data
+    expose:
+      - "3000"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  snag-data:
+
+# ------------------------------------------------------------------------------
+# Optional all-in-one Postgres (ONLY if you do not use a Coolify database
+# resource). Uncomment this service, add `depends_on: [db]` to `app`, and set
+#     DATABASE_URL=postgresql://snag:<POSTGRES_PASSWORD>@db:5432/snag
+# in the resource's environment variables. Keep `app` free of `ports:`.
+#
+#   db:
+#     image: postgres:17-alpine
+#     restart: unless-stopped
+#     environment:
+#       POSTGRES_USER: ${POSTGRES_USER:-snag}
+#       POSTGRES_PASSWORD: ${SERVICE_PASSWORD_DB}
+#       POSTGRES_DB: ${POSTGRES_DB:-snag}
+#     volumes:
+#       - snag-db:/var/lib/postgresql/data
+#     healthcheck:
+#       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-snag} -d ${POSTGRES_DB:-snag}"]
+#       interval: 10s
+#       timeout: 5s
+#       retries: 5
+#
+# volumes:
+#   snag-db:
+# ------------------------------------------------------------------------------

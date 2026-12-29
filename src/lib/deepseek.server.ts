@@ -1,8 +1,15 @@
 import type { DeepSeekModel } from "./ai-rules";
 
-const BASE_URL = "https://connector-gateway.lovable.dev/udc_deepseek";
+/** DeepSeek's own OpenAI-compatible API. Override for a self-hosted proxy or gateway. */
+const DEFAULT_BASE_URL = "https://api.deepseek.com";
 /** DeepSeek now and then answers with a passing server error. */
 const RETRY_AFTER_MS = [800, 2500];
+
+/** Optional per-model overrides, e.g. to use deepseek-chat instead of deepseek-flash. */
+const MODEL_ENV: Record<DeepSeekModel, string> = {
+  "deepseek-flash": "DEEPSEEK_MODEL_FLASH",
+  "deepseek-v4-pro": "DEEPSEEK_MODEL_PRO",
+};
 
 export type AiProblem = "key" | "balance" | "busy" | "failed";
 
@@ -22,17 +29,33 @@ function problemFor(status: number): AiProblem {
   return "failed";
 }
 
+/** Server-only DeepSeek key. `UDC_DEEPSEEK_API_KEY` is read as a migration fallback. */
+function apiKey(): string | undefined {
+  const key =
+    process.env["DEEPSEEK_API_KEY"]?.trim() || process.env["UDC_DEEPSEEK_API_KEY"]?.trim();
+  return key || undefined;
+}
+
+/** Base URL without a trailing slash or `/v1`, since the API paths already name their version. */
+export function baseUrl(): string {
+  const raw = (process.env["DEEPSEEK_BASE_URL"]?.trim() || DEFAULT_BASE_URL).replace(/\/+$/, "");
+  return raw.replace(/\/v1$/, "");
+}
+
+/** The DeepSeek model name sent to the API for one of the app's logical models. */
+export function apiModel(model: DeepSeekModel): string {
+  return process.env[MODEL_ENV[model]]?.trim() || model;
+}
+
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
-  const lovableKey = process.env["LOVABLE_API_KEY"];
-  const connectionKey = process.env["UDC_DEEPSEEK_API_KEY"];
-  if (!lovableKey || !connectionKey) {
-    throw new DeepSeekError("key", "The DeepSeek connection is missing");
+  const key = apiKey();
+  if (!key) {
+    throw new DeepSeekError("key", "DEEPSEEK_API_KEY is not set");
   }
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${lovableKey}`);
-  headers.set("X-Connection-Api-Key", connectionKey);
+  headers.set("Authorization", `Bearer ${key}`);
   for (let attempt = 0; ; attempt++) {
-    const response = await fetch(`${BASE_URL}${path}`, { ...init, headers });
+    const response = await fetch(`${baseUrl()}${path}`, { ...init, headers });
     if (response.ok) return response;
     const body = await response.text();
     console.error(`DeepSeek ${path} failed [${response.status}]: ${body.slice(0, 1000)}`);
@@ -71,7 +94,7 @@ export async function askForJson(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model,
+      model: apiModel(model),
       thinking: { type: "disabled" },
       response_format: { type: "json_object" },
       messages: [

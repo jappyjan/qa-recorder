@@ -1,0 +1,34 @@
+# Keep the build context small and make Docker layer caching predictable.
+# Never send local env files (they hold real values and would be inlined by Vite).
+.env
+.env.*
+*.local
+.dev.vars
+
+# Dependencies and build output (recreated inside the image)
+node_modules
+.output
+.nitro
+.tanstack
+.vinxi
+dist
+dist-ssr
+.wrangler
+coverage
+.turbo
+.cache
+*.tsbuildinfo
+
+# VCS, editors, OS
+.git
+.gitignore
+.vscode
+.idea
+.DS_Store
+
+# Not needed to build or run the app
+docs
+.lovable
+supabase
+drizzle
+*.log
