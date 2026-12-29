@@ -44,6 +44,18 @@ export type IngestTokenSummary = {
   revoked_at: string | null;
 };
 
+export type LogIssueLink = {
+  id: string;
+  session_id: string;
+  issue_id: string;
+  event_ref: string;
+  at_ms: number | null;
+  source: LogSource;
+  level: LogLevel;
+  excerpt: string;
+  created_at: string;
+};
+
 export type LogChunkSummary = {
   id: string;
   session_id: string;

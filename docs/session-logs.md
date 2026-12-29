@@ -5,12 +5,13 @@ session's recording on `RECORDINGS_DIR` and are deleted with the session. There 
 retention sweep and no extra environment variable.
 
 Phase 1 provides the ingest API, per-session tokens, storage, redaction and recording-clock
-alignment. The review UI (Phase 2) and AI log analysis (Phase 3) build on the same contracts.
+alignment. Phase 2 adds the review UI (Logs tab, timeline ticks, exports, token management and
+linked log excerpts on issues). Phase 3 AI log analysis builds on the same contracts.
 
 ## Quick start
 
-1. Create a **write-only ingest token** for a session (Phase 2 exposes this in the session UI; the
-   server functions are `createIngestToken`, `listIngestTokens`, `revokeIngestToken` and
+1. Create a **write-only ingest token** for a session from the session's **Logs → Tokens** dialog
+   (the server functions are `createIngestToken`, `listIngestTokens`, `revokeIngestToken` and
    `rotateIngestToken` in `src/lib/log.functions.ts`). The plaintext token is shown **once** and
    only its SHA-256 hash is stored. Tokens are scoped to one session, can be listed/revoked
    independently and can be rotated.
@@ -418,9 +419,51 @@ missing and those events stay at `atMs: null` (unknown). Client-supplied `atMs` 
 
 The pure mapping helpers live in `src/lib/log-clock.ts`: `mapWallTimeToAtMs`,
 `mapWallTimeDetailed`, `parseLogTimestamp`, `parseIsoTimestamp`, `parseClockPauses`,
-`isValidSessionClock`. Phase 2 can show unknown/out-of-recording times separately using
-`mapWallTimeDetailed` reasons (`no_clock`, `invalid_clock`, `invalid_ts`, `before_start`,
-`paused`, `after_stop`, `ok`).
+`isValidSessionClock`.
+
+The Logs tab separates **aligned** events from **Out of recording / unknown time** entries:
+out-of-recording means a clock exists but the event falls before start, inside a pause or after
+stop; unknown means no usable clock or timestamp. `sanitizeStoredLogEvent` (in
+`src/lib/log-query.ts`) re-runs redaction on stored lines and maps missing stored `at_ms` from the
+clock when a clock has since been saved.
+
+## Review UI, reads, exports and issue links (Phase 2)
+
+The session review page has a **Logs** tab beside Transcript. It provides:
+
+- source and level filters, debounced text search (message + attributes), clear filters, event
+  counts by source/level, chunk/byte source health, last received time, clock status and active
+  token count;
+- chronological paginated events (100 per page, "Load more"; never loads the whole session into
+  the browser), each with recording time / out-of-recording or unknown-time badge, level badge,
+  source, message, expandable JSON attributes, "seek to" action, copy excerpt, link-to-issue menu,
+  and linked issue chips;
+- timeline error/warning ticks (capped, clickable to seek, with a show/hide legend toggle);
+- **Tokens** dialog: list labels/dates/status, create (plaintext shown once with copy), rotate and
+  revoke, plus endpoint/collector snippet hints;
+- **Export** menu: filtered/all NDJSON or text download, and copy filtered text;
+- linked log excerpts in the issue editor with seek and unlink.
+
+Ownership-checked server functions (`src/lib/log.functions.ts`):
+
+| Function                                                                 | Purpose                                                                                                                                                                                                              |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getSessionLogs({ sessionId, filters?, cursor?, limit? })`               | Paginated events (`limit` 1–200, default 100), `nextCursor`/`hasMore`/`matched`, unfiltered `summary` counts and `clock`. Filters: `source`, `level` or `levels`, `query`, `fromAtMs`, `toAtMs`.                     |
+| `getLogTicks({ sessionId, limit? })`                                     | Error/warn ticks with aligned `atMs` (out-of-recording omitted), capped at 400, preferring errors then newest warnings, returned chronologically with totals/`omitted`.                                              |
+| `exportSessionLogs({ sessionId, filters?, format: "ndjson" \| "text" })` | Filtered export text bounded by 50,000 events / 5,000,000 characters, with `count`, `matched`, `truncated`, `filename`.                                                                                              |
+| `linkLogToIssue({ sessionId, issueId, chunkId, line })`                  | Links a stored event (identified by chunk DB id + 1-based line) to an issue in the same session. The server reads the event from disk, builds a redacted ≤2 KB excerpt and stores it; repeated links are idempotent. |
+| `listLogIssueLinks({ sessionId })`                                       | All linked excerpts for the session.                                                                                                                                                                                 |
+| `unlinkLogFromIssue({ sessionId, linkId })`                              | Removes a link (ownership checked).                                                                                                                                                                                  |
+
+Reading streams each NDJSON chunk line by line with bounded per-request work (at most 5,000
+chunks / the 25 MiB quota), re-redacts each event, sorts aligned events by `atMs` then `ts`,
+`receivedAt`, `eventId`, then unknown/out-of-recording events by `ts`, `receivedAt`, `eventId`,
+and paginates with an opaque cursor. Malformed lines are skipped. Another user is denied all read,
+tick, export and link operations (`404`).
+
+Links live in `log_issue_links` (`id`, `session_id`, `issue_id`, `event_ref` = `<chunkId>:<line>`,
+`at_ms`, `source`, `level`, `excerpt`, `created_at`, unique `(issue_id, event_ref)`), cascade with
+both the issue and the session. The generic `/api/files` route still refuses the `logs` folder.
 
 ## Event schema and redaction
 
@@ -496,10 +539,10 @@ Logs live with the session on the recordings volume:
   so logs are only readable through ownership-checked server code / future review routes.
 - Metadata is in Postgres: `log_chunks` (path, source, received_at, first/last ts, first/last
   `at_ms`, bytes, event_count, error_count), `ingest_tokens` (hash only, label, last_used_at,
-  revoked_at) and `session_clock`.
+  revoked_at), `session_clock` and `log_issue_links`.
 - Deleting a session removes its directory (`removeSessionDirectory` recursively removes `logs/`)
-  and cascades `log_chunks`, `ingest_tokens` and `session_clock` rows. No retention sweep or extra
-  env var in this phase.
+  and cascades `log_chunks`, `ingest_tokens`, `session_clock` and `log_issue_links` rows. Deleting
+  an issue cascades its `log_issue_links`. No retention sweep or extra env var in this phase.
 
 ## Token security and CORS
 

@@ -2,10 +2,39 @@ import { createHash, randomBytes } from "node:crypto";
 import { getSql, jsonValue, toNumber, toText } from "./db.server";
 import { assertSessionOwned } from "./data.server";
 import { isValidSessionClock, parseClockPauses, type SessionClockData } from "./log-clock";
+import { exportFilename, formatLogExcerpt, formatLogsExportBounded } from "./log-export";
+import {
+  compareLogEvents,
+  compareLogSortKeys,
+  compareLogTicks,
+  decodeLogCursor,
+  encodeLogCursor,
+  logSortKey,
+  matchesLogFilters,
+  selectLogTicks,
+  type LogCursor,
+  type LogFilters,
+  type LogTick,
+  type LogTickResult,
+  type LogViewEvent,
+  type SessionLogExportResult,
+  type SessionLogsPage,
+  type SessionLogSummary,
+  DEFAULT_LOG_PAGE_LIMIT,
+  MAX_EXPORT_CHARS,
+  MAX_EXPORT_EVENTS,
+  MAX_LINK_EXCERPT_CHARS,
+  MAX_LOG_PAGE_LIMIT,
+  MAX_LOG_SCAN_CHUNKS,
+  MAX_LOG_TICKS,
+} from "./log-query";
+import { readLogEventAtLine, scanLogChunks } from "./log-reader.server";
 import {
   INGEST_TOKEN_PREFIX,
   type IngestTokenSummary,
   type LogChunkSummary,
+  type LogIssueLink,
+  type LogLevel,
   type LogSource,
 } from "./log-schema";
 import { logChunkPath } from "./storage.server";
@@ -270,4 +299,315 @@ export async function listLogChunksRecord(
     LIMIT 5000
   `;
   return rows.map(mapLogChunk);
+}
+
+function emptyLevelCounts(): Record<LogLevel, number> {
+  return { error: 0, warn: 0, info: 0, debug: 0 };
+}
+
+function emptySourceCounts(): Record<LogSource, number> {
+  return { browser: 0, server: 0, network: 0, custom: 0 };
+}
+
+interface ScanChunks {
+  chunks: LogChunkSummary[];
+  truncated: boolean;
+  stats: { chunks: number; bytes: number; lastReceivedAt: string | null };
+}
+
+async function logChunksForScan(sessionId: string): Promise<ScanChunks> {
+  const sql = await getSql();
+  const [rows, statsRows] = await Promise.all([
+    sql<Raw[]>`
+      SELECT * FROM log_chunks
+      WHERE session_id = ${sessionId}::uuid
+      ORDER BY received_at DESC, id DESC
+      LIMIT ${MAX_LOG_SCAN_CHUNKS + 1}
+    `,
+    sql<Raw[]>`
+      SELECT count(*)::int AS chunks, COALESCE(SUM(bytes), 0)::bigint AS bytes,
+        MAX(received_at) AS last_received_at
+      FROM log_chunks WHERE session_id = ${sessionId}::uuid
+    `,
+  ]);
+  const stat = statsRows[0];
+  const truncated = rows.length > MAX_LOG_SCAN_CHUNKS;
+  return {
+    chunks: rows.slice(0, MAX_LOG_SCAN_CHUNKS).map(mapLogChunk),
+    truncated,
+    stats: {
+      chunks: toNumber(stat?.["chunks"]),
+      bytes: toNumber(stat?.["bytes"]),
+      lastReceivedAt: nullableStr(stat?.["last_received_at"]),
+    },
+  };
+}
+
+export interface SessionLogsQuery {
+  filters: LogFilters;
+  cursor: string | null;
+  limit: number;
+}
+
+/** Ownership-checked paginated log read: streams NDJSON chunks, sorts chronologically, caps work. */
+export async function readSessionLogsRecord(
+  userId: string,
+  sessionId: string,
+  query: SessionLogsQuery,
+): Promise<SessionLogsPage> {
+  await assertSessionOwned(userId, sessionId);
+  let cursor: LogCursor | null = null;
+  if (query.cursor) {
+    cursor = decodeLogCursor(query.cursor);
+    if (!cursor) throw Object.assign(new Error("Invalid cursor"), { statusCode: 400 });
+  }
+  const limit = Math.max(
+    1,
+    Math.min(MAX_LOG_PAGE_LIMIT, Math.trunc(query.limit || DEFAULT_LOG_PAGE_LIMIT)),
+  );
+  const [clock, scan] = await Promise.all([
+    getSessionClockBySessionId(sessionId),
+    logChunksForScan(sessionId),
+  ]);
+  const summary: SessionLogSummary = {
+    totalEvents: 0,
+    bySource: emptySourceCounts(),
+    byLevel: emptyLevelCounts(),
+    chunks: scan.stats.chunks,
+    bytes: scan.stats.bytes,
+    lastReceivedAt: scan.stats.lastReceivedAt,
+    scannedChunks: 0,
+    scanTruncated: scan.truncated,
+  };
+  let matched = 0;
+  const best: LogViewEvent[] = [];
+
+  const scanResult = await scanLogChunks(sessionId, {
+    chunks: scan.chunks,
+    clock,
+    onEvent(event) {
+      summary.totalEvents += 1;
+      summary.bySource[event.source] += 1;
+      summary.byLevel[event.level] += 1;
+      if (!matchesLogFilters(event, query.filters)) return;
+      matched += 1;
+      if (cursor && compareLogSortKeys(logSortKey(event), cursor) <= 0) return;
+      let low = 0;
+      let high = best.length;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        if (compareLogEvents(best[mid]!, event) <= 0) low = mid + 1;
+        else high = mid;
+      }
+      best.splice(low, 0, event);
+      if (best.length > limit + 1) best.pop();
+    },
+  });
+  summary.scannedChunks = scanResult.scannedChunks;
+  summary.scanTruncated = summary.scanTruncated || scanResult.truncated;
+  const hasMore = best.length > limit;
+  const events = best.slice(0, limit);
+  const nextCursor =
+    hasMore && events.length > 0 ? encodeLogCursor(logSortKey(events[events.length - 1]!)) : null;
+  return { events, nextCursor, hasMore, matched, summary, clock };
+}
+
+function insertNewestTick(list: LogTick[], tick: LogTick, max: number): void {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (compareLogTicks(list[mid]!, tick) <= 0) low = mid + 1;
+    else high = mid;
+  }
+  list.splice(low, 0, tick);
+  if (list.length > max) list.shift();
+}
+
+/** Error/warn timeline ticks with recording positions; out-of-recording events are omitted. */
+export async function readSessionLogTicksRecord(
+  userId: string,
+  sessionId: string,
+  maxTicks: number = MAX_LOG_TICKS,
+): Promise<LogTickResult> {
+  await assertSessionOwned(userId, sessionId);
+  const cap = Math.max(1, Math.min(MAX_LOG_TICKS, Math.trunc(maxTicks || MAX_LOG_TICKS)));
+  const [clock, scan] = await Promise.all([
+    getSessionClockBySessionId(sessionId),
+    logChunksForScan(sessionId),
+  ]);
+  let totalErrors = 0;
+  let totalWarns = 0;
+  const errors: LogTick[] = [];
+  const warns: LogTick[] = [];
+  await scanLogChunks(sessionId, {
+    chunks: scan.chunks,
+    clock,
+    onEvent(event) {
+      if (event.atMs === null) return;
+      if (event.level !== "error" && event.level !== "warn") return;
+      const tick: LogTick = {
+        eventId: event.eventId,
+        chunkId: event.chunkId,
+        line: event.line,
+        atMs: event.atMs,
+        ts: event.ts,
+        level: event.level,
+        source: event.source,
+        message: event.message.slice(0, 300),
+      };
+      if (tick.level === "error") {
+        totalErrors += 1;
+        insertNewestTick(errors, tick, cap);
+      } else {
+        totalWarns += 1;
+        insertNewestTick(warns, tick, cap);
+      }
+    },
+  });
+  return selectLogTicks([...errors, ...warns], cap, {
+    errors: totalErrors,
+    warns: totalWarns,
+  });
+}
+
+/** Ownership-checked filtered export; bounded by event and character caps. */
+export async function exportSessionLogsRecord(
+  userId: string,
+  sessionId: string,
+  options: { filters: LogFilters; format: "ndjson" | "text" },
+): Promise<SessionLogExportResult> {
+  await assertSessionOwned(userId, sessionId);
+  const [clock, scan] = await Promise.all([
+    getSessionClockBySessionId(sessionId),
+    logChunksForScan(sessionId),
+  ]);
+  const selected: LogViewEvent[] = [];
+  let matched = 0;
+  let truncated = false;
+  const scanResult = await scanLogChunks(sessionId, {
+    chunks: scan.chunks,
+    clock,
+    onEvent(event) {
+      if (!matchesLogFilters(event, options.filters)) return true;
+      matched += 1;
+      if (selected.length >= MAX_EXPORT_EVENTS) {
+        truncated = true;
+        return false;
+      }
+      selected.push(event);
+      return true;
+    },
+  });
+  selected.sort(compareLogEvents);
+  const formatted = formatLogsExportBounded(selected, options.format, MAX_EXPORT_CHARS);
+  if (formatted.truncated || scanResult.truncated || scan.truncated) truncated = true;
+  return {
+    filename: exportFilename(sessionId, options.format),
+    format: options.format,
+    content: formatted.content,
+    count: formatted.count,
+    truncated,
+    matched,
+  };
+}
+
+/* ---------- log ↔ issue links ---------- */
+
+function mapLogIssueLink(row: Raw): LogIssueLink {
+  return {
+    id: toText(row["id"]),
+    session_id: toText(row["session_id"]),
+    issue_id: toText(row["issue_id"]),
+    event_ref: toText(row["event_ref"]),
+    at_ms: row["at_ms"] === null || row["at_ms"] === undefined ? null : toNumber(row["at_ms"]),
+    source: toText(row["source"]) as LogSource,
+    level: toText(row["level"]) as LogLevel,
+    excerpt: toText(row["excerpt"]),
+    created_at: toText(row["created_at"]),
+  };
+}
+
+async function findLogChunk(sessionId: string, chunkId: string): Promise<LogChunkSummary | null> {
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT * FROM log_chunks
+    WHERE id = ${chunkId}::uuid AND session_id = ${sessionId}::uuid
+    LIMIT 1
+  `;
+  return rows[0] ? mapLogChunk(rows[0]) : null;
+}
+
+/**
+ * Links a stored log event (identified by chunk id + 1-based line, never
+ * client text) to an issue in the same session. Excerpt is built server-side
+ * from the stored event, redacted and capped; repeated links are idempotent.
+ */
+export async function createLogIssueLinkRecord(
+  userId: string,
+  sessionId: string,
+  issueId: string,
+  chunkId: string,
+  line: number,
+): Promise<LogIssueLink> {
+  await assertSessionOwned(userId, sessionId);
+  const chunk = await findLogChunk(sessionId, chunkId);
+  if (!chunk) throw Object.assign(new Error("Log chunk not found"), { statusCode: 404 });
+  const clock = await getSessionClockBySessionId(sessionId);
+  const event = await readLogEventAtLine(sessionId, chunk, line, clock);
+  if (!event) throw Object.assign(new Error("Log event not found"), { statusCode: 404 });
+  const excerpt = formatLogExcerpt(event, MAX_LINK_EXCERPT_CHARS);
+  const sql = await getSql();
+  const inserted = await sql<Raw[]>`
+    INSERT INTO log_issue_links (session_id, issue_id, event_ref, at_ms, source, level, excerpt)
+    SELECT s.id, i.id, ${event.eventId}, ${event.atMs}, ${event.source}, ${event.level}, ${excerpt}
+    FROM sessions s
+    JOIN issues i ON i.session_id = s.id
+    WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId} AND i.id = ${issueId}::uuid
+    ON CONFLICT (issue_id, event_ref) DO NOTHING
+    RETURNING *
+  `;
+  if (inserted[0]) return mapLogIssueLink(inserted[0]);
+  const existing = await sql<Raw[]>`
+    SELECT l.* FROM log_issue_links l
+    JOIN sessions s ON s.id = l.session_id
+    WHERE l.session_id = ${sessionId}::uuid AND l.issue_id = ${issueId}::uuid
+      AND l.event_ref = ${event.eventId} AND s.user_id = ${userId}
+    LIMIT 1
+  `;
+  if (existing[0]) return mapLogIssueLink(existing[0]);
+  throw Object.assign(new Error("Issue not found"), { statusCode: 404 });
+}
+
+export async function listLogIssueLinksRecord(
+  userId: string,
+  sessionId: string,
+): Promise<LogIssueLink[]> {
+  await assertSessionOwned(userId, sessionId);
+  const sql = await getSql();
+  const rows = await sql<Raw[]>`
+    SELECT l.* FROM log_issue_links l
+    JOIN sessions s ON s.id = l.session_id
+    WHERE l.session_id = ${sessionId}::uuid AND s.user_id = ${userId}
+    ORDER BY l.created_at ASC, l.id ASC
+    LIMIT 2000
+  `;
+  return rows.map(mapLogIssueLink);
+}
+
+export async function unlinkLogIssueRecord(
+  userId: string,
+  sessionId: string,
+  linkId: string,
+): Promise<void> {
+  await assertSessionOwned(userId, sessionId);
+  const sql = await getSql();
+  const rows = await sql<{ id: string }[]>`
+    DELETE FROM log_issue_links l
+    USING sessions s
+    WHERE l.id = ${linkId}::uuid AND l.session_id = ${sessionId}::uuid
+      AND s.id = l.session_id AND s.user_id = ${userId}
+    RETURNING l.id
+  `;
+  if (!rows[0]) throw Object.assign(new Error("Log link not found"), { statusCode: 404 });
 }

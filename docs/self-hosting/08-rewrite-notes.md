@@ -24,11 +24,11 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 
 ## Schema and migrations
 
-- Schema lives in `src/lib/migrations.server.ts` (`0001_initial_schema` + `0002_session_logs`, 12
-  app tables plus `schema_migrations`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
-  `add_session_usage` RPC). `0002` adds `ingest_tokens`, `log_chunks` and `session_clock` (all
-  `ON DELETE CASCADE` from `sessions`). `user_id` is `text`; the old `drizzle/` directory and
-  Drizzle dependencies were removed.
+- Schema lives in `src/lib/migrations.server.ts` (`0001_initial_schema`, `0002_session_logs` and
+  `0003_log_issue_links`, 13 app tables plus `schema_migrations`; no `app_owners`, no RLS, no
+  `auth`/`storage` schemas, no `add_session_usage` RPC). `0002` adds `ingest_tokens`, `log_chunks`
+  and `session_clock`; `0003` adds `log_issue_links` (cascades from `sessions` and `issues`).
+  `user_id` is `text`; the old `drizzle/` directory and Drizzle dependencies were removed.
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first
   request) and every query awaits the same idempotent promise, so a briefly unavailable DB at boot
@@ -84,7 +84,11 @@ Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with
   and server-side redaction, writes `<sessionId>/logs/<source>-<chunkId>.ndjson` plus a
   `log_chunks` metadata row, and computes `at_ms` from `session_clock` (recording wall start, pause
   intervals, stop). `GET /api/ingest/<token>/clock` returns only the token-scoped clock for
-  collectors. CORS `*` preflight (`OPTIONS 204`). Documented in `docs/session-logs.md`.
+  collectors. CORS `*` preflight (`OPTIONS 204`). Phase 2 reads/exports/ticks and log↔issue links
+  are ownership-checked server functions (`getSessionLogs`, `getLogTicks`, `exportSessionLogs`,
+  `linkLogToIssue`, `listLogIssueLinks`, `unlinkLogFromIssue` in `src/lib/log.functions.ts`) that
+  stream chunk files line by line; the review page shows them in a Logs tab with timeline ticks,
+  token management and linked excerpts on issues. Documented in `docs/session-logs.md`.
 - **Plain file API**: `/api/files/<sessionId>/(parts|media|shots)/<name>` (the `logs` folder is
   validated internally but rejected here so logs are only read through ownership-checked server
   code / future review routes).

@@ -1,5 +1,5 @@
 import { Occasions } from "./occasions";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { ArrowLeft, ExternalLink, Unlink } from "lucide-react";
 import { useState } from "react";
 import { ShotImage } from "@/components/shot-image";
 import { Button } from "@/components/ui/button";
@@ -23,6 +23,7 @@ import {
   type IssueExport,
   type Sighting,
 } from "@/lib/domain";
+import type { LogIssueLink } from "@/lib/log-schema";
 
 export interface IssueFields {
   title: string;
@@ -64,6 +65,9 @@ export function IssueEditor({
   onSeek,
   onSeparate,
   onClose,
+  logLinks = [],
+  onUnlinkLog,
+  onSeekLog,
 }: {
   issue: FullIssue | null;
   atMs: number;
@@ -73,6 +77,9 @@ export function IssueEditor({
   onSeek?: (ms: number) => void;
   onSeparate?: (sighting: Sighting) => Promise<void>;
   onClose: () => void;
+  logLinks?: LogIssueLink[];
+  onUnlinkLog?: (link: LogIssueLink) => Promise<void>;
+  onSeekLog?: (ms: number) => void;
 }) {
   const [fields, setFields] = useState<IssueFields>(() =>
     issue
@@ -122,6 +129,52 @@ export function IssueEditor({
           onSeek={onSeek}
           onSeparate={(sighting) => void act(() => onSeparate(sighting))}
         />
+      )}
+      {issue && logLinks.length > 0 && (
+        <section aria-label="Linked logs" className="space-y-2">
+          <h3 className="text-sm font-medium">Linked logs</h3>
+          <ul className="space-y-2">
+            {logLinks.map((link) => (
+              <li key={link.id} className="rounded-md border bg-muted/40 p-2">
+                <div className="flex items-start gap-2">
+                  <div className="shrink-0">
+                    {link.at_ms !== null && onSeekLog ? (
+                      <button
+                        type="button"
+                        onClick={() => onSeekLog(link.at_ms!)}
+                        className="cursor-pointer font-mono text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                        aria-label={`Seek to ${formatTime(link.at_ms)}`}
+                      >
+                        {formatTime(link.at_ms)}
+                      </button>
+                    ) : (
+                      <span className="font-mono text-xs text-muted-foreground">
+                        {link.at_ms !== null ? formatTime(link.at_ms) : "out of recording"}
+                      </span>
+                    )}
+                  </div>
+                  <pre className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
+                    {link.excerpt}
+                  </pre>
+                  {onUnlinkLog && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 shrink-0"
+                      aria-label="Unlink log excerpt"
+                      title="Unlink log excerpt"
+                      disabled={saving}
+                      onClick={() => void act(() => onUnlinkLog(link))}
+                    >
+                      <Unlink className="size-3.5" />
+                    </Button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
       {!issue && (
         <p className="rounded-md bg-secondary px-3 py-2 text-sm">

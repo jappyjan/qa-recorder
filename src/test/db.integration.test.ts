@@ -55,6 +55,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       "issue_sightings",
       "issues",
       "log_chunks",
+      "log_issue_links",
       "markers",
       "media_files",
       "questions",
@@ -67,6 +68,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     const migrations = await sql<{ id: string }[]>`SELECT id FROM schema_migrations`;
     expect(migrations.map((m) => m.id)).toContain("0001_initial_schema");
     expect(migrations.map((m) => m.id)).toContain("0002_session_logs");
+    expect(migrations.map((m) => m.id)).toContain("0003_log_issue_links");
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
       WHERE relname IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'public')
@@ -971,5 +973,388 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     `;
     expect(counts[0]).toEqual({ chunks: 0, tokens: 0, clocks: 0 });
     expect(await logs.authenticateIngestToken(token.token)).toBeNull();
+  });
+
+  it("reads paginated filtered logs, ticks and exports with ownership checks", async () => {
+    resetIngestRateLimitsForTest();
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Log reader session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const sessionB = await data.createSessionRecord(USER_B, {
+      title: "Other reader session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const token = await logs.createIngestTokenRecord(USER_A, sessionA, "reader");
+    const T0 = Date.parse("2026-12-29T12:00:00.000Z");
+    const iso = (offset: number) => new Date(T0 + offset).toISOString();
+    const clock = {
+      startedAt: iso(0),
+      stoppedAt: iso(60_000),
+      pauses: [{ pausedAt: iso(10_000), resumedAt: iso(20_000) }],
+    };
+    await logs.saveSessionClockRecord(USER_A, sessionA, clock);
+
+    const ingest = async (events: Record<string, unknown>[]) => {
+      const url = new URL(`http://localhost:3000/api/ingest/${token.token}/server`);
+      const response = await handleIngestRequest(
+        new Request(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-ndjson" },
+          body: events.map((event) => JSON.stringify(event)).join("\n"),
+        }),
+        url,
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { chunkId: string; chunkPath: string };
+      expect(body.chunkId).toBeTruthy();
+      const chunks = await logs.listLogChunksRecord(USER_A, sessionA);
+      const meta = chunks.find((chunk) => chunk.path === body.chunkPath);
+      expect(meta).toBeTruthy();
+      return meta!.id;
+    };
+
+    const chunk1 = await ingest([
+      { ts: iso(5000), level: "error", source: "server", message: "first error" },
+      { ts: iso(15_000), level: "warn", source: "browser", message: "paused warning" },
+      { ts: iso(25_000), level: "info", source: "browser", message: "click save" },
+    ]);
+    const chunk2 = await ingest([
+      { ts: iso(6000), level: "info", source: "browser", message: "later chunk info" },
+      { ts: iso(30_000), level: "error", source: "server", message: "second error" },
+      { ts: iso(35_000), level: "warn", source: "network", message: "late warning" },
+    ]);
+    expect(chunk1).not.toBe(chunk2);
+
+    const page1 = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: {},
+      cursor: null,
+      limit: 2,
+    });
+    expect(page1.events.map((event) => event.message)).toEqual(["first error", "later chunk info"]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeTruthy();
+    expect(page1.matched).toBe(6);
+    expect(page1.clock).toEqual(clock);
+    expect(page1.events[0]).toMatchObject({
+      atMs: 5000,
+      storedAtMs: 5000,
+      timeStatus: "aligned",
+      level: "error",
+      source: "server",
+      chunkId: chunk1,
+      line: 1,
+    });
+    expect(page1.events[0]?.eventId).toBe(`${chunk1}:1`);
+    expect(page1.summary).toMatchObject({
+      totalEvents: 6,
+      chunks: 2,
+      byLevel: { error: 2, warn: 2, info: 2, debug: 0 },
+      bySource: { browser: 3, server: 2, network: 1, custom: 0 },
+      scannedChunks: 2,
+      scanTruncated: false,
+    });
+    expect(page1.summary.bytes).toBeGreaterThan(0);
+    expect(page1.summary.lastReceivedAt).toEqual(expect.any(String));
+
+    const page2 = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: {},
+      cursor: page1.nextCursor,
+      limit: 2,
+    });
+    expect(page2.events.map((event) => event.message)).toEqual(["click save", "second error"]);
+    expect(page2.hasMore).toBe(true);
+    const page3 = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: {},
+      cursor: page2.nextCursor,
+      limit: 2,
+    });
+    expect(page3.events.map((event) => event.message)).toEqual(["late warning", "paused warning"]);
+    expect(page3.hasMore).toBe(false);
+    expect(page3.nextCursor).toBeNull();
+    expect(page3.matched).toBe(6);
+    expect(page3.events[0]).toMatchObject({ atMs: 25_000, timeStatus: "aligned" });
+    expect(page3.events[1]).toMatchObject({
+      atMs: null,
+      storedAtMs: null,
+      timeStatus: "out_of_recording",
+      timeReason: "paused",
+    });
+
+    // Filters, text search, window and invalid cursor.
+    const serverErrors = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: { source: "server", levels: ["error"] },
+      cursor: null,
+      limit: 10,
+    });
+    expect(serverErrors.events.map((e) => e.message)).toEqual(["first error", "second error"]);
+    expect(serverErrors.matched).toBe(2);
+    const warningsAndInfos = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: { levels: ["warn", "info"] },
+      cursor: null,
+      limit: 10,
+    });
+    expect(warningsAndInfos.events.map((e) => e.message)).toEqual([
+      "later chunk info",
+      "click save",
+      "late warning",
+      "paused warning",
+    ]);
+    const search = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: { query: "CLICK" },
+      cursor: null,
+      limit: 10,
+    });
+    expect(search.events.map((e) => e.message)).toEqual(["click save"]);
+    const windowed = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: { fromAtMs: 15_000, toAtMs: 20_000 },
+      cursor: null,
+      limit: 10,
+    });
+    expect(windowed.events.map((e) => e.message)).toEqual(["click save", "second error"]);
+    const filteredPage1 = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: { source: "browser", levels: ["info"] },
+      cursor: null,
+      limit: 1,
+    });
+    expect(filteredPage1.events.map((e) => e.message)).toEqual(["later chunk info"]);
+    expect(filteredPage1.matched).toBe(2);
+    expect(filteredPage1.hasMore).toBe(true);
+    const filteredPage2 = await logs.readSessionLogsRecord(USER_A, sessionA, {
+      filters: { source: "browser", levels: ["info"] },
+      cursor: filteredPage1.nextCursor,
+      limit: 1,
+    });
+    expect(filteredPage2.events.map((e) => e.message)).toEqual(["click save"]);
+    expect(filteredPage2.hasMore).toBe(false);
+    await expect(
+      logs.readSessionLogsRecord(USER_A, sessionA, {
+        filters: {},
+        cursor: "garbage",
+        limit: 10,
+      }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    // Timeline ticks: errors first when capped, out-of-recording warnings excluded.
+    const ticks = await logs.readSessionLogTicksRecord(USER_A, sessionA, 10);
+    expect(ticks.ticks.map((tick) => [tick.message, tick.atMs, tick.level])).toEqual([
+      ["first error", 5000, "error"],
+      ["second error", 20_000, "error"],
+      ["late warning", 25_000, "warn"],
+    ]);
+    expect(ticks).toMatchObject({ totalErrors: 2, totalWarns: 1, omitted: 0 });
+    const capped = await logs.readSessionLogTicksRecord(USER_A, sessionA, 1);
+    expect(capped.ticks.map((tick) => tick.message)).toEqual(["second error"]);
+    expect(capped.omitted).toBe(2);
+
+    // Exports (NDJSON all, text filtered).
+    const exported = await logs.exportSessionLogsRecord(USER_A, sessionA, {
+      filters: {},
+      format: "ndjson",
+    });
+    expect(exported).toMatchObject({ format: "ndjson", count: 6, matched: 6, truncated: false });
+    expect(exported.filename).toContain(sessionA.slice(0, 8));
+    const lines = exported.content
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(lines).toHaveLength(6);
+    expect(lines.map((line) => line["message"])).toEqual([
+      "first error",
+      "later chunk info",
+      "click save",
+      "second error",
+      "late warning",
+      "paused warning",
+    ]);
+    expect(lines[5]).toMatchObject({ atMs: null, timeStatus: "out_of_recording" });
+    expect(lines[0]).toMatchObject({ eventId: `${chunk1}:1`, level: "error", source: "server" });
+    const text = await logs.exportSessionLogsRecord(USER_A, sessionA, {
+      filters: { levels: ["error"] },
+      format: "text",
+    });
+    expect(text).toMatchObject({ format: "text", count: 2, matched: 2 });
+    expect(text.content).toContain("[00:05] ERROR server: first error");
+    expect(text.content).toContain("[00:20] ERROR server: second error");
+    const empty = await logs.exportSessionLogsRecord(USER_A, sessionA, {
+      filters: { query: "no-such-log-line" },
+      format: "ndjson",
+    });
+    expect(empty).toMatchObject({ count: 0, content: "", matched: 0 });
+
+    // Another user is denied all reads/exports/ticks.
+    await expect(
+      logs.readSessionLogsRecord(USER_B, sessionA, { filters: {}, cursor: null, limit: 10 }),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(logs.readSessionLogTicksRecord(USER_B, sessionA, 10)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(
+      logs.exportSessionLogsRecord(USER_B, sessionA, { filters: {}, format: "ndjson" }),
+    ).rejects.toMatchObject({ statusCode: 404 });
+
+    // Session without a persisted clock maps events as unknown time.
+    const sessionNoClock = await data.createSessionRecord(USER_A, {
+      title: "No clock session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const tokenNoClock = await logs.createIngestTokenRecord(USER_A, sessionNoClock, "noclk");
+    const noClockUrl = new URL(`http://localhost:3000/api/ingest/${tokenNoClock.token}/server`);
+    const noClockResponse = await handleIngestRequest(
+      new Request(noClockUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: JSON.stringify({ ts: iso(5000), level: "error", message: "no clock event" }),
+      }),
+      noClockUrl,
+    );
+    expect(noClockResponse.status).toBe(200);
+    const noClockPage = await logs.readSessionLogsRecord(USER_A, sessionNoClock, {
+      filters: {},
+      cursor: null,
+      limit: 10,
+    });
+    expect(noClockPage.clock).toBeNull();
+    expect(noClockPage.events[0]).toMatchObject({
+      atMs: null,
+      timeStatus: "unknown",
+      timeReason: "no_clock",
+    });
+    expect((await logs.readSessionLogTicksRecord(USER_A, sessionNoClock, 10)).ticks).toEqual([]);
+  });
+
+  it("links log excerpts to issues with ownership, idempotency and cascade deletes", async () => {
+    resetIngestRateLimitsForTest();
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Link session A",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const sessionB = await data.createSessionRecord(USER_B, {
+      title: "Link session B",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const tokenA = await logs.createIngestTokenRecord(USER_A, sessionA, "linker");
+    const tokenB = await logs.createIngestTokenRecord(USER_B, sessionB, "linker");
+    const T0 = Date.parse("2026-12-29T13:00:00.000Z");
+    const clock = { startedAt: new Date(T0).toISOString(), stoppedAt: null, pauses: [] };
+    await logs.saveSessionClockRecord(USER_A, sessionA, clock);
+    await logs.saveSessionClockRecord(USER_B, sessionB, clock);
+    const sql = await getSql();
+
+    const postEvent = async (token: string, message: string) => {
+      const url = new URL(`http://localhost:3000/api/ingest/${token}/server`);
+      const response = await handleIngestRequest(
+        new Request(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-ndjson" },
+          body: JSON.stringify({
+            ts: new Date(T0 + 5000).toISOString(),
+            level: "error",
+            source: "server",
+            message,
+          }),
+        }),
+        url,
+      );
+      const body = (await response.json()) as { chunkId: string; chunkPath: string };
+      const chunks = await sql`
+        SELECT id, path FROM log_chunks WHERE path = ${body.chunkPath} LIMIT 1
+      `;
+      return String(chunks[0]?.["id"]);
+    };
+    const chunkA = await postEvent(tokenA.token, "boom Authorization: Bearer linksecret123456");
+    const chunkB = await postEvent(tokenB.token, "other session log");
+
+    const issueA = await data.createIssueRecord(USER_A, {
+      sessionId: sessionA,
+      title: "Checkout broken",
+    });
+    const issueA2 = await data.createIssueRecord(USER_A, {
+      sessionId: sessionA,
+      title: "Second issue",
+    });
+    const issueB = await data.createIssueRecord(USER_B, {
+      sessionId: sessionB,
+      title: "Other issue",
+    });
+
+    const link = await logs.createLogIssueLinkRecord(USER_A, sessionA, issueA.id, chunkA, 1);
+    expect(link).toMatchObject({
+      session_id: sessionA,
+      issue_id: issueA.id,
+      event_ref: `${chunkA}:1`,
+      at_ms: 5000,
+      source: "server",
+      level: "error",
+    });
+    expect(link.excerpt).toContain("[00:05] ERROR server: boom");
+    expect(link.excerpt).toContain("[REDACTED]");
+    expect(link.excerpt).not.toContain("linksecret123456");
+    expect(link.excerpt.length).toBeLessThanOrEqual(2048);
+
+    // Linking the same event to the same issue is idempotent.
+    const duplicate = await logs.createLogIssueLinkRecord(USER_A, sessionA, issueA.id, chunkA, 1);
+    expect(duplicate.id).toBe(link.id);
+
+    // Ownership and cross-session validation.
+    await expect(
+      logs.createLogIssueLinkRecord(USER_B, sessionA, issueA.id, chunkA, 1),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(
+      logs.createLogIssueLinkRecord(USER_A, sessionA, issueB.id, chunkA, 1),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(
+      logs.createLogIssueLinkRecord(USER_A, sessionA, issueA.id, chunkB, 1),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(
+      logs.createLogIssueLinkRecord(USER_A, sessionA, issueA.id, chunkA, 99),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    await expect(
+      logs.createLogIssueLinkRecord(
+        USER_A,
+        sessionA,
+        issueA.id,
+        "00000000-0000-4000-8000-000000000000",
+        1,
+      ),
+    ).rejects.toMatchObject({ statusCode: 404 });
+
+    expect(await logs.listLogIssueLinksRecord(USER_A, sessionA)).toEqual([link]);
+    await expect(logs.listLogIssueLinksRecord(USER_B, sessionA)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(logs.unlinkLogIssueRecord(USER_B, sessionA, link.id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    expect(await logs.listLogIssueLinksRecord(USER_A, sessionA)).toHaveLength(1);
+
+    // Unlink works for the owner and is not silent about unknown ids.
+    const otherLink = await logs.createLogIssueLinkRecord(USER_A, sessionA, issueA2.id, chunkA, 1);
+    await logs.unlinkLogIssueRecord(USER_A, sessionA, link.id);
+    expect(await logs.listLogIssueLinksRecord(USER_A, sessionA)).toEqual([otherLink]);
+    await expect(logs.unlinkLogIssueRecord(USER_A, sessionA, link.id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+
+    // Deleting the issue or the session cascades links.
+    await sql`DELETE FROM issues WHERE id = ${issueA2.id}::uuid`;
+    expect(await logs.listLogIssueLinksRecord(USER_A, sessionA)).toEqual([]);
+    const finalLink = await logs.createLogIssueLinkRecord(USER_A, sessionA, issueA.id, chunkA, 1);
+    await removeSessionDirectory(sessionA);
+    await data.deleteSessionRecord(USER_A, sessionA);
+    const remaining = await sql<{ count: number }[]>`
+      SELECT count(*)::int AS count FROM log_issue_links WHERE id = ${finalLink.id}::uuid
+    `;
+    expect(remaining[0]?.count).toBe(0);
   });
 });

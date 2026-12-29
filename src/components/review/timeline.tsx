@@ -1,4 +1,5 @@
 import { formatTime, type FullIssue, type Marker, type Question } from "@/lib/domain";
+import type { LogTick } from "@/lib/log-query";
 import { occasions } from "@/lib/report/issue-text";
 import { cn } from "@/lib/utils";
 
@@ -17,6 +18,9 @@ export function Timeline({
   selectedId,
   onSeek,
   onSelectIssue,
+  logTicks = [],
+  showLogTicks = true,
+  onToggleLogTicks,
 }: {
   duration: number;
   time: number;
@@ -26,13 +30,19 @@ export function Timeline({
   selectedId: string | undefined;
   onSeek: (ms: number) => void;
   onSelectIssue: (issue: FullIssue, atMs: number) => void;
+  logTicks?: LogTick[];
+  showLogTicks?: boolean;
+  onToggleLogTicks?: () => void;
 }) {
   const place = (ms: number) => ({
     left: `${Math.min(100, (ms / Math.max(1, duration)) * 100)}%`,
   });
+  const visibleTicks = logTicks.filter((tick) => tick.atMs <= Math.max(1, duration));
+  const errorTicks = visibleTicks.filter((tick) => tick.level === "error").length;
+  const warnTicks = visibleTicks.filter((tick) => tick.level === "warn").length;
   return (
     <div className="space-y-2">
-      <div className="relative h-12">
+      <div className="relative h-14">
         <div className="absolute inset-x-0 top-7 h-1.5 rounded-full bg-secondary">
           <div
             className="h-full rounded-full bg-foreground"
@@ -91,6 +101,25 @@ export function Timeline({
             />
           )),
         )}
+        {showLogTicks &&
+          visibleTicks.map((tick) => (
+            <button
+              key={tick.eventId}
+              type="button"
+              aria-label={`${tick.level === "error" ? "Error" : "Warning"} log at ${formatTime(tick.atMs)}: ${tick.message}`}
+              title={`${tick.level === "error" ? "Error" : "Warning"} log at ${formatTime(tick.atMs)} — ${tick.message}`}
+              onClick={() => onSeek(tick.atMs)}
+              style={place(tick.atMs)}
+              className="absolute top-11 flex h-3 w-3 -translate-x-1/2 cursor-pointer items-center justify-center focus-visible:outline-2 focus-visible:outline-ring"
+            >
+              <span
+                className={cn(
+                  "block h-3 w-1 rounded-full transition-transform hover:scale-y-125",
+                  tick.level === "error" ? "bg-destructive" : "bg-amber-500",
+                )}
+              />
+            </button>
+          ))}
       </div>
       <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-muted-foreground">
         <span className="font-mono text-foreground tabular-nums">
@@ -99,6 +128,33 @@ export function Timeline({
         <Legend color="bg-picture" label="Spotted by AI" />
         <Legend color="bg-speech" label="From what you said" />
         <Legend color="bg-manual" label="Added by you" />
+        {visibleTicks.length > 0 && onToggleLogTicks && (
+          <button
+            type="button"
+            onClick={onToggleLogTicks}
+            aria-pressed={showLogTicks}
+            title={
+              showLogTicks ? "Hide log error and warning ticks" : "Show log error and warning ticks"
+            }
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-sm underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            <span className={cn("inline-flex items-center gap-1", !showLogTicks && "opacity-30")}>
+              {errorTicks > 0 && <span className="size-2 rounded-full bg-destructive" />}
+              {warnTicks > 0 && (
+                <span
+                  className={cn("size-2 rounded-full bg-amber-500", errorTicks === 0 && "ml-0")}
+                />
+              )}
+              {errorTicks === 0 && warnTicks === 0 && (
+                <span className="size-2 rounded-full bg-muted-foreground/40" />
+              )}
+            </span>
+            <span className={cn(!showLogTicks && "line-through")}>
+              Logs ({errorTicks} {errorTicks === 1 ? "error" : "errors"}
+              {warnTicks > 0 ? `, ${warnTicks} warn` : ""})
+            </span>
+          </button>
+        )}
       </div>
     </div>
   );

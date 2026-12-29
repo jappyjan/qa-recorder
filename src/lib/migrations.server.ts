@@ -208,4 +208,23 @@ CREATE TRIGGER session_clock_touch BEFORE UPDATE ON session_clock
 COMMENT ON COLUMN session_clock.pauses IS 'Array of {"pausedAt": ISO-8601 wall time, "resumedAt": ISO-8601 wall time or null}.';
 `,
   },
+  {
+    id: "0003_log_issue_links",
+    sql: `
+CREATE TABLE log_issue_links (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  issue_id uuid NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+  event_ref text NOT NULL,
+  at_ms integer,
+  source text NOT NULL,
+  level text NOT NULL,
+  excerpt text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (issue_id, event_ref)
+);
+CREATE INDEX log_issue_links_session_idx ON log_issue_links (session_id, created_at DESC, id);
+CREATE INDEX log_issue_links_issue_idx ON log_issue_links (issue_id, created_at, id);
+`,
+  },
 ];
