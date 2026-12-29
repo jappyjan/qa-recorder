@@ -92,6 +92,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await clearRecording(SESSION).catch(() => undefined);
   await closeLocalStore();
   vi.unstubAllGlobals();
@@ -286,6 +287,73 @@ describe("recovery ordering with the outbox", () => {
     expect(ai.answerQuestion).toHaveBeenCalledTimes(1);
     expect(ai.checkMoment).toHaveBeenCalledTimes(1);
     expect(await listOutbox(SESSION)).toEqual([]);
+  });
+
+  it("retries lingering cleanup with growing backoff across scans", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await saveRecording(recording({ serverReady: true, state: "uploading", sessionCreated: true }));
+    finalise.finaliseRecording.mockImplementation(async () => undefined);
+    const outcome = await runRecovery(SESSION, { manual: true });
+    expect(outcome).toEqual({ status: "done" });
+    expect(finalise.finaliseRecording).toHaveBeenCalledTimes(1);
+    const item = getRecoveryState().items.find((entry) => entry.sessionId === SESSION);
+    expect(item?.phase).toBe("local");
+    expect(item?.message).toContain("cleanup");
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => expect(finalise.finaliseRecording).toHaveBeenCalledTimes(2));
+    // The second cleanup retry waits 6s (exponential), not another 3s.
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(finalise.finaliseRecording).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(() => expect(finalise.finaliseRecording).toHaveBeenCalledTimes(3));
+  });
+
+  it("stops the AI resumer listeners once recovery finishes the last job", async () => {
+    const adds: string[] = [];
+    const removes: string[] = [];
+    const target = new EventTarget();
+    vi.stubGlobal("window", {
+      addEventListener: (type: string, ...args: unknown[]) => {
+        adds.push(type);
+        return target.addEventListener(
+          type,
+          args[0] as EventListener,
+          args[1] as AddEventListenerOptions,
+        );
+      },
+      removeEventListener: (type: string, ...args: unknown[]) => {
+        removes.push(type);
+        return target.removeEventListener(
+          type,
+          args[0] as EventListener,
+          args[1] as EventListenerOptions,
+        );
+      },
+      dispatchEvent: target.dispatchEvent.bind(target),
+    });
+    await saveRecording(recording({ sessionCreated: true }));
+    await saveJob({
+      sessionId: SESSION,
+      kind: "picture",
+      atMs: 500,
+      full: new Blob(["shot"]),
+      crop: null,
+      cropRegion: null,
+    });
+    finalise.finaliseRecording.mockImplementation(async (sessionId: string) => {
+      await clearRecording(sessionId);
+    });
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    const outcome = await runRecovery(SESSION, { manual: true });
+    expect(outcome).toEqual({ status: "done" });
+    await waitFor(async () => (await countJobs(SESSION)) === 0);
+    await waitFor(() => removes.includes("online"));
+    expect(getRecoveryState().items.some((entry) => entry.sessionId === SESSION)).toBe(false);
+    expect(removes.filter((type) => type === "online").length).toBeGreaterThanOrEqual(
+      adds.filter((type) => type === "online").length,
+    );
   });
 
   it("notifies a live recording when its queued answer syncs", async () => {

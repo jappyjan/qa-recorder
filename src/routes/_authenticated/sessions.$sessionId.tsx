@@ -27,6 +27,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { answerQuestion, summarise, type AiProblem } from "@/lib/ai.functions";
+import { isUnauthorizedError, notifyAuthExpired } from "@/lib/auth-errors";
 import {
   fileSlug,
   formatSize,
@@ -218,6 +219,11 @@ function Review({ data }: { data: SessionBundle }) {
       await refresh();
     } catch (error) {
       console.error(error);
+      if (isUnauthorizedError(error)) {
+        notifyAuthExpired();
+        toast.error("Sign in again to continue. Everything saved on this device stays here.");
+        return;
+      }
       toast.error(failure);
     }
   }
@@ -241,6 +247,10 @@ function Review({ data }: { data: SessionBundle }) {
           credentials: "same-origin",
           body: draft.shot,
         });
+        if (uploaded.status === 401 || uploaded.status === 403) {
+          notifyAuthExpired();
+          throw new Error("Sign in again to add the issue.");
+        }
         if (!uploaded.ok) throw new Error("The screenshot could not be uploaded");
       }
       await createIssue({
@@ -480,7 +490,8 @@ function Review({ data }: { data: SessionBundle }) {
 
 /** Checks that could not run while recording start by themselves; the button is for what still fails. */
 function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () => Promise<void> }) {
-  const { online } = useRecovery();
+  const recovery = useRecovery();
+  const { online } = recovery;
   const { data: count = 0, refetch } = useQuery({
     queryKey: ["waiting-checks", sessionId],
     queryFn: () => countJobs(sessionId),
@@ -489,9 +500,18 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
   const [problem, setProblem] = useState<AiProblem | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
   const [permanent, setPermanent] = useState(0);
+  const [retryable, setRetryable] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [scheduled, setScheduled] = useState(false);
   const resumer = useRef<AiJobResumer | null>(null);
   const summarised = useRef(false);
   const active = count > 0;
+
+  // Recovery-band actions (and sync messages from other tabs) publish new recovery
+  // state; refresh the waiting-check count so this panel follows along.
+  useEffect(() => {
+    void refetch();
+  }, [recovery.items, recovery.outbox, refetch]);
 
   useEffect(() => {
     if (!active) return;
@@ -500,23 +520,45 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
     setProblem(null);
     setDetail(null);
     setPermanent(0);
+    setRetryable(0);
+    setBusy(false);
+    setScheduled(false);
     const runner = createAiJobResumer(sessionId, {
       onProgress: (remaining) => setLeft(remaining),
       onState: (state) => {
         setProblem(state.problem);
         setDetail(state.detail ?? null);
         setPermanent(state.permanent ?? 0);
+        setRetryable(state.retryable ?? 0);
+        setBusy(state.busy === true);
+        setScheduled(state.nextRetryAt !== null);
         setLeft(state.left > 0 ? state.left : null);
       },
       onFinished: async () => {
         if (!summarised.current) {
           summarised.current = true;
+          let clientKey: string | undefined;
           try {
-            const clientKey = await getOrCreateSummaryKey(sessionId);
-            const result = await summarise({ data: { sessionId, clientKey } });
-            if (result.ok) await clearSummaryKey(sessionId).catch(() => undefined);
+            clientKey = await getOrCreateSummaryKey(sessionId);
+            const result = await summarise({
+              data: { sessionId, ...(clientKey ? { clientKey } : {}) },
+            });
+            if (result.ok) {
+              await clearSummaryKey(sessionId).catch(() => undefined);
+            } else if (result.problem === "auth") {
+              notifyAuthExpired();
+              setProblem("auth");
+              toast.error("Sign in again to write the summary.");
+            }
           } catch (error) {
             console.error(error);
+            if (isUnauthorizedError(error)) {
+              notifyAuthExpired();
+              setProblem("auth");
+              toast.error("Sign in again to write the summary.");
+            } else {
+              toast.error("DeepSeek could not write the summary. Please try again later.");
+            }
           }
         }
         await Promise.all([refetch(), onDone()]);
@@ -535,13 +577,18 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
 
   if (count === 0) return null;
   const waiting = left === null;
+  const canRetry = waiting || permanent > 0 || busy || retryable > 0;
   const message = !online
     ? "Waiting for a connection. The checks resume automatically when you are back online."
     : problem
       ? `${PROBLEM_TEXT[problem]}${detail ? ` ${detail}` : ""}`
-      : waiting
-        ? "This will try again on its own."
-        : "Keep this page open; the checks retry automatically.";
+      : busy
+        ? scheduled
+          ? "AI checks are running in another tab. They are tried again shortly."
+          : "AI checks are running in another tab. Try again to continue."
+        : waiting || scheduled
+          ? "This will try again on its own."
+          : "The checks did not continue automatically. Try again.";
   async function retryNow() {
     await resetAiJobsForRetry(sessionId).catch(() => undefined);
     setPermanent(0);
@@ -567,7 +614,7 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
         <p className="text-xs text-muted-foreground">{message}</p>
       </div>
       <div className="flex items-center gap-2">
-        {(waiting || permanent > 0) && (
+        {canRetry && (
           <Button
             size="sm"
             disabled={!online}
@@ -601,11 +648,28 @@ function Summary({
   async function write() {
     setBusy(true);
     const clientKey = await getOrCreateSummaryKey(session.id).catch(() => undefined);
-    const result = await summarise({
-      data: { sessionId: session.id, ...(clientKey ? { clientKey } : {}) },
-    }).catch(() => null);
-    if (result?.ok) {
+    let result: Awaited<ReturnType<typeof summarise>> | null = null;
+    try {
+      result = await summarise({
+        data: { sessionId: session.id, ...(clientKey ? { clientKey } : {}) },
+      });
+    } catch (error) {
+      console.error(error);
+      if (isUnauthorizedError(error)) {
+        notifyAuthExpired();
+        toast.error("Sign in again to write the summary.");
+      } else {
+        toast.error("DeepSeek could not write the summary. Please try again later.");
+      }
+      await onDone();
+      setBusy(false);
+      return;
+    }
+    if (result.ok) {
       if (clientKey) await clearSummaryKey(session.id).catch(() => undefined);
+    } else if (result.problem === "auth") {
+      notifyAuthExpired();
+      toast.error("Sign in again to write the summary.");
     } else {
       toast.error("DeepSeek could not write the summary. Please try again later.");
     }

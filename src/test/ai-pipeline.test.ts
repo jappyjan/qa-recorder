@@ -185,6 +185,102 @@ describe("AI job persistence and resume", () => {
     expect(ai.checkMoment).toHaveBeenCalledTimes(1);
   });
 
+  it("retries busy jobs on a bounded timer after another tab releases the lock", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    await saveJob(pictureJob());
+    expect(await claimLockLease(aiLockName(SESSION), "other-tab")).toBe(true);
+    const states: AiResumeState[] = [];
+    const onFinished = vi.fn();
+    const resumer = createAiJobResumer(SESSION, {
+      onState: (state) => states.push(state),
+      onFinished,
+    });
+    const busy = await resumer.kick();
+    expect(busy.busy).toBe(true);
+    expect(busy.left).toBe(1);
+    expect(busy.nextRetryAt).not.toBeNull();
+    expect(busy.nextRetryAt!).toBeGreaterThan(0);
+    expect(onFinished).not.toHaveBeenCalled();
+    expect(ai.checkMoment).not.toHaveBeenCalled();
+
+    await releaseLockLease(aiLockName(SESSION), "other-tab");
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.waitFor(async () => expect(await countJobs(SESSION)).toBe(0));
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    expect(states.at(-1)?.left).toBe(0);
+    expect(onFinished).toHaveBeenCalledTimes(1);
+    resumer.stop();
+  });
+
+  it("retries instead of calling onFinished when running waiting jobs throws", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    await saveJob(pictureJob());
+    vi.stubGlobal("navigator", {
+      locks: { request: vi.fn().mockRejectedValueOnce(new Error("lock failed")) },
+    });
+    const states: AiResumeState[] = [];
+    const onFinished = vi.fn();
+    const resumer = createAiJobResumer(SESSION, {
+      onState: (state) => states.push(state),
+      onFinished,
+    });
+    const first = await resumer.kick();
+    expect(first.left).toBe(1);
+    expect(first.permanent).toBe(0);
+    expect(first.nextRetryAt).not.toBeNull();
+    expect(onFinished).not.toHaveBeenCalled();
+    expect(ai.checkMoment).not.toHaveBeenCalled();
+
+    vi.stubGlobal("navigator", {});
+    windowTarget.dispatchEvent(new Event("online"));
+    await vi.waitFor(async () => expect(await countJobs(SESSION)).toBe(0));
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    expect(onFinished).toHaveBeenCalledTimes(1);
+    resumer.stop();
+  });
+
+  it("gates live pipeline jobs after permanent, auth or owner failures", async () => {
+    for (const problem of ["permanent", "auth"] as const) {
+      await closeLocalStore();
+      vi.stubGlobal("indexedDB", new IDBFactory());
+      ai.checkMoment.mockReset();
+      ai.checkMoment.mockResolvedValueOnce({ ok: false, problem });
+      const pipeline = new AiPipeline(
+        () => undefined,
+        () => undefined,
+      );
+      await pipeline.add(pictureJob());
+      await pipeline.add({ ...pictureJob(), atMs: 2000 });
+      pipeline.dispose();
+      expect(ai.checkMoment, problem).toHaveBeenCalledTimes(1);
+      const jobs = await listJobs(SESSION);
+      expect(jobs, problem).toHaveLength(2);
+      expect(
+        jobs.find((job) => job.kind === "picture" && job.atMs === 2000)?.attempts,
+        problem,
+      ).toBe(0);
+    }
+
+    await closeLocalStore();
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    const storage = new MemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    writeCachedViewer({ userId: "user-b", email: "b@example.com" }, storage, Date.now());
+    ai.checkMoment.mockReset();
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    const pipeline = new AiPipeline(
+      () => undefined,
+      () => undefined,
+    );
+    await pipeline.add({ ...pictureJob(), ownerId: "user-a" });
+    await pipeline.add({ ...pictureJob(), atMs: 2000, ownerId: "user-a" });
+    pipeline.dispose();
+    expect(ai.checkMoment).not.toHaveBeenCalled();
+    expect((await listJobs(SESSION)).map((job) => job.attempts ?? 0)).toEqual([0, 0]);
+  });
+
   it("retries queued jobs when the browser comes back online instead of looping in memory", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     ai.checkMoment.mockResolvedValue({ ok: false, problem: "failed" });
@@ -372,6 +468,21 @@ describe("AI job persistence and resume", () => {
     expect(remaining[0]?.attempts).toBe(1);
   });
 
+  it("stops the queue on a serialized outage without incrementing later jobs", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    ai.checkMoment.mockResolvedValue({ ok: false, problem: "failed", outage: true });
+    await saveJob(pictureJob());
+    await saveJob({ ...pictureJob(), atMs: 2000 });
+    await saveJob({ ...pictureJob(), atMs: 3000 });
+    const during = await runWaitingJobs(SESSION);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    expect(during.left).toBe(3);
+    expect(during.problem).toBe("failed");
+    const after = await listJobs(SESSION);
+    expect(after.map((job) => job.attempts)).toEqual([1, 0, 0]);
+    expect(after[0]?.lastProblem).toBe("failed");
+  });
+
   it("waits for pending question answers to flush before running AI checks", async () => {
     const questionId = "44444444-4444-4444-8444-444444444444";
     await enqueueOutbox({
@@ -392,6 +503,39 @@ describe("AI job persistence and resume", () => {
     const done = await runWaitingJobs(SESSION);
     expect(done.left).toBe(0);
     expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a lingering server-ready recording as ready for AI jobs", async () => {
+    const { saveRecording, clearRecording } = await import("@/lib/recorder/local-store");
+    const { aiJobsBlocked } = await import("@/lib/recorder/ai-pipeline");
+    const base = {
+      sessionId: SESSION,
+      title: "Cleanup pending",
+      startedAt: 1,
+      tracks: [{ id: "video", kind: "video" as const, label: "Screen recording" }],
+      details: {
+        title: "Cleanup pending",
+        brief: "",
+        language: "en",
+        surface: null,
+        spokenQuestions: false,
+      },
+      state: "uploading" as const,
+      durationMs: 1000,
+      updatedAt: 1,
+      activeTabId: null,
+      heartbeatAt: null,
+      lastSeq: {},
+      lastError: null,
+      progress: null,
+      backupFailures: 0,
+      sessionCreated: true,
+    };
+    await saveRecording(base);
+    expect(await aiJobsBlocked(SESSION)).toBe(true);
+    await saveRecording({ ...base, serverReady: true });
+    expect(await aiJobsBlocked(SESSION)).toBe(false);
+    await clearRecording(SESSION);
   });
 
   it("does not run or retry a job for another viewer from the resumer", async () => {

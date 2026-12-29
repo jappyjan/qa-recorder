@@ -10,6 +10,8 @@ export interface AiFailure {
   ok: false;
   problem: AiProblem;
   detail?: string;
+  /** A server/network outage or transient DB failure: stop the queue and retry later. */
+  outage?: boolean;
 }
 
 export interface AiFailureInfo {
@@ -17,6 +19,8 @@ export interface AiFailureInfo {
   detail?: string;
   /** A thrown network/offline failure rather than an explicit server answer. */
   transport: boolean;
+  /** An outage (5xx/408/429, transport or transient DB) that should pause the whole queue. */
+  outage?: boolean;
 }
 
 const RETRYABLE: ReadonlySet<string> = new Set(["key", "balance", "busy", "failed"]);
@@ -72,7 +76,11 @@ export function classifyAiError(error: unknown): AiFailureInfo {
       typeof candidate.problem === "string" &&
       RETRYABLE.has(candidate.problem)
     ) {
-      return { problem: candidate.problem as RetryableAiProblem, transport: false };
+      return {
+        problem: candidate.problem as RetryableAiProblem,
+        transport: false,
+        ...(candidate.problem === "busy" ? { outage: true } : {}),
+      };
     }
     if (candidate.permanent === true) {
       const status = typeof candidate.statusCode === "number" ? candidate.statusCode : null;
@@ -85,7 +93,7 @@ export function classifyAiError(error: unknown): AiFailureInfo {
     return { problem: "auth", detail: "Sign in again to sync.", transport: false };
   }
   if (status === 408 || status === 429 || (status !== null && status >= 500)) {
-    return { problem: "failed", transport: false };
+    return { problem: "failed", transport: false, outage: true };
   }
   if (status !== null && status >= 400 && status < 500) {
     return { problem: "permanent", detail: permanentDetailFor(error, status), transport: false };
@@ -101,13 +109,28 @@ export function classifyAiError(error: unknown): AiFailureInfo {
   if (/session not found|question not found|issue not found|no longer running/i.test(message)) {
     return { problem: "permanent", detail: permanentDetailFor(error, null), transport: false };
   }
-  if (error instanceof TypeError || isTransportErrorMessage(message)) {
-    return { problem: "failed", transport: true };
+  if (error instanceof TypeError || isTransportErrorMessage(message) || isTransientDbError(error)) {
+    return { problem: "failed", transport: true, outage: true };
   }
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    return { problem: "failed", transport: true };
+    return { problem: "failed", transport: true, outage: true };
   }
   return { problem: "failed", transport: false };
+}
+
+/** SQLSTATE classes for connection, resource, transaction rollback and server shutdown errors. */
+export function isTransientDbError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const candidate = error as { code?: unknown; cause?: { code?: unknown } | null };
+  const code =
+    typeof candidate.code === "string"
+      ? candidate.code
+      : typeof candidate.cause?.code === "string"
+        ? candidate.cause.code
+        : null;
+  if (!code) return false;
+  // 08 connection exception, 40 transaction rollback, 53 insufficient resources, 57 operator intervention
+  return /^(08|40|53|57)/.test(code);
 }
 
 /** Server-side post-DeepSeek deterministic failures are marked permanent so they don't re-charge forever. */

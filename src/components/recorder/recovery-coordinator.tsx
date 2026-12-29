@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { useAuthUiState } from "@/lib/auth-state";
 import { formatTime } from "@/lib/domain";
+import { OWNER_MISMATCH_ERROR } from "@/lib/recorder/outbox";
 import type { OutboxItem } from "@/lib/recorder/local-store";
 import {
   checkAgain,
@@ -126,6 +127,10 @@ function phaseDetail(item: RecoveryItem): string {
   return "Try again when you are ready.";
 }
 
+function isOwnerBlocked(item: RecoveryItem): boolean {
+  return item.problem === "owner" || item.message === OWNER_MISMATCH_ERROR;
+}
+
 function ItemActions({ item, online }: { item: RecoveryItem; online: boolean }) {
   if (item.phase === "syncing") return null;
   if (item.phase === "owned") {
@@ -136,14 +141,20 @@ function ItemActions({ item, online }: { item: RecoveryItem; online: boolean }) 
       </Button>
     );
   }
+  const ownerBlocked = isOwnerBlocked(item);
+  const retryTitle = !online
+    ? "Try again when you are back online"
+    : ownerBlocked
+      ? OWNER_MISMATCH_ERROR
+      : undefined;
   if (item.phase === "waiting-ai") {
     return (
       <>
         <Button
           size="sm"
           variant="outline"
-          disabled={!online}
-          title={!online ? "Try again when you are back online" : undefined}
+          disabled={!online || ownerBlocked}
+          title={retryTitle}
           onClick={() => void retryAiJobs(item.sessionId)}
         >
           {item.permanentJobs > 0 ? "Retry" : "Try AI checks"}
@@ -164,8 +175,8 @@ function ItemActions({ item, online }: { item: RecoveryItem; online: boolean }) 
     <Button
       size="sm"
       variant="outline"
-      disabled={!online}
-      title={!online ? "Try again when you are back online" : undefined}
+      disabled={!online || ownerBlocked}
+      title={retryTitle}
       onClick={() => void retryRecording(item.sessionId)}
     >
       Try again
@@ -248,10 +259,19 @@ export function RecoveryCoordinator() {
         {state.storageError && (
           <div
             role="alert"
-            className="rounded-md border border-destructive/40 bg-background px-3 py-2"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-background px-3 py-2"
           >
-            <p className="font-medium">Browser storage is not available</p>
-            <p className="text-xs text-muted-foreground">{state.storageError}</p>
+            <div className="min-w-0 flex-1">
+              <p className="font-medium">Browser storage is not available</p>
+              <p className="text-xs text-muted-foreground">{state.storageError}</p>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void (state.online ? syncNow() : checkAgain())}
+            >
+              Try again
+            </Button>
           </div>
         )}
         <OutboxQueued items={state.outbox} online={state.online} />

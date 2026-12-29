@@ -5,12 +5,14 @@ import { errorStatus, isUnauthorizedError } from "@/lib/auth-errors";
 import { shouldRetryQuery } from "@/lib/query-retry";
 import { SIGN_OUT_STORAGE_KEY, announceSignOut, signOut, subscribeSignOut } from "@/lib/sign-out";
 import {
+  AUTH_EPOCH_KEY,
   LOGOUT_PENDING_KEY,
   VIEWER_CACHE_KEY,
   VIEWER_CACHE_TTL_MS,
   clearCachedViewer,
   clearPendingLogout,
   isLogoutPending,
+  readAuthEpoch,
   readCachedViewer,
   setPendingLogout,
   writeCachedViewer,
@@ -250,6 +252,38 @@ describe("resolveViewer", () => {
     expect(fetchViewer).not.toHaveBeenCalled();
   });
 
+  it("does not write a stale in-flight viewer after a sign-out bumped the auth epoch", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    let resolveViewerCall!: (value: typeof VIEWER | null) => void;
+    const fetchViewer = vi.fn(
+      () =>
+        new Promise<typeof VIEWER | null>((resolve) => {
+          resolveViewerCall = resolve;
+        }),
+    );
+    const pending = resolveViewer({
+      storage,
+      isOnline: online,
+      now: () => NOW,
+      fetchViewer,
+    });
+    await vi.waitFor(() => expect(fetchViewer).toHaveBeenCalledTimes(1));
+    await signOut(new QueryClient(), {
+      storage,
+      isOnline: online,
+      logout: async () => new Response(null, { status: 204 }),
+    });
+    expect(readCachedViewer(storage, NOW)).toBeNull();
+    resolveViewerCall(VIEWER);
+    await expect(pending).resolves.toEqual({
+      status: "signed-out",
+      offline: false,
+      expired: false,
+    });
+    expect(readCachedViewer(storage, NOW)).toBeNull();
+    expect(storage.raw(VIEWER_CACHE_KEY)).toBeNull();
+  });
+
   it("replays a pending logout online before resolving the viewer", async () => {
     const storage = freshWith({ ...VIEWER, cachedAt: NOW });
     setPendingLogout(storage, NOW);
@@ -326,6 +360,81 @@ describe("signOut and auth error helpers", () => {
     expect(readCachedViewer(storage, NOW)).toBeNull();
     expect(isLogoutPending(storage)).toBe(true);
     expect(logout).not.toHaveBeenCalled();
+  });
+
+  it("marks the shared pending logout before announcing and awaiting the server logout", async () => {
+    const channels: FakeChannel[] = [];
+    class FakeChannel {
+      private listeners: ((event: { data: unknown }) => void)[] = [];
+      constructor(public name: string) {
+        channels.push(this);
+      }
+      addEventListener(_type: string, listener: (event: { data: unknown }) => void) {
+        this.listeners.push(listener);
+      }
+      removeEventListener(_type: string, listener: (event: { data: unknown }) => void) {
+        this.listeners = this.listeners.filter((item) => item !== listener);
+      }
+      postMessage(data: unknown) {
+        for (const channel of channels) {
+          if (channel === this) continue;
+          for (const listener of channel.listeners) listener({ data });
+        }
+      }
+      close() {}
+    }
+    vi.stubGlobal("BroadcastChannel", FakeChannel);
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    const events: string[] = [];
+    let releaseLogout!: () => void;
+    const logoutGate = new Promise<Response>((resolve) => {
+      releaseLogout = () => resolve(new Response(null, { status: 204 }));
+    });
+    const unsubscribe = subscribeSignOut(() => {
+      events.push("announced");
+      expect(isLogoutPending(storage)).toBe(true);
+      expect(storage.raw(LOGOUT_PENDING_KEY)).toBeTruthy();
+      expect(readCachedViewer(storage, NOW)).toBeNull();
+      expect(readAuthEpoch(storage)).toBe(1);
+    }, storage);
+    const signingOut = signOut(new QueryClient(), {
+      storage,
+      isOnline: online,
+      logout: () => {
+        events.push("logout-requested");
+        return logoutGate;
+      },
+    });
+    await vi.waitFor(() => expect(events).toContain("announced"));
+    expect(isLogoutPending(storage)).toBe(true);
+    expect(readAuthEpoch(storage)).toBe(1);
+    expect(storage.getItem(SIGN_OUT_STORAGE_KEY)).toBeTruthy();
+    // While the logout request is in flight, other tabs resolve signed-out without
+    // querying the still-valid server viewer.
+    const fetchViewer = vi.fn(async () => VIEWER);
+    let flushes = 0;
+    const resolution = await resolveViewer({
+      storage,
+      isOnline: online,
+      now: () => NOW,
+      fetchViewer,
+      logout: async () => {
+        flushes++;
+        return new Response(null, { status: 204 });
+      },
+    });
+    expect(flushes).toBe(1);
+    expect(fetchViewer).not.toHaveBeenCalled();
+    expect(resolution).toEqual({ status: "signed-out", offline: false, expired: false });
+    expect(isLogoutPending(storage)).toBe(false);
+    expect(storage.raw(AUTH_EPOCH_KEY)).toBe("1");
+    releaseLogout();
+    await expect(signingOut).resolves.toEqual({ pendingLogout: false });
+    expect(events[0]).toBe("announced");
+    expect(events).toContain("logout-requested");
+    expect(isLogoutPending(storage)).toBe(false);
+    unsubscribe();
+    vi.unstubAllGlobals();
   });
 
   it("sets the pending logout flag when the online POST fails, and clears nothing else", async () => {

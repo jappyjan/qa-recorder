@@ -162,6 +162,34 @@ async function send(item: OutboxItem): Promise<void> {
   }
 }
 
+async function markSessionAuthPaused(
+  sessionId: string,
+  failed?: { seq: number; attempts: number },
+): Promise<void> {
+  const items = await listOutbox(sessionId);
+  for (const item of items) {
+    if (item.seq === undefined) continue;
+    if (failed && item.seq === failed.seq) {
+      await updateOutboxItem(item.seq, {
+        attempts: failed.attempts,
+        nextAttemptAt: NEVER_RETRY_AT,
+        state: "pending",
+        errorKind: "auth",
+        lastError: "Sign in again to sync.",
+      });
+      continue;
+    }
+    if (item.state !== "pending") continue;
+    if (item.errorKind === "auth" && item.nextAttemptAt === NEVER_RETRY_AT) continue;
+    await updateOutboxItem(item.seq, {
+      state: "pending",
+      errorKind: "auth",
+      lastError: "Sign in again to sync.",
+      nextAttemptAt: NEVER_RETRY_AT,
+    });
+  }
+}
+
 async function markDependentsBlocked(sessionId: string): Promise<void> {
   const items = await listOutbox(sessionId);
   for (const item of items) {
@@ -211,6 +239,8 @@ async function flushLocked(): Promise<FlushOutboxResult> {
       continue;
     }
     if (item.errorKind === "auth") {
+      // Pause every pending change for this session, including ones queued later.
+      await markSessionAuthPaused(item.sessionId);
       stopped.add(item.sessionId);
       continue;
     }
@@ -239,13 +269,7 @@ async function flushLocked(): Promise<FlushOutboxResult> {
         });
         stopped.add(item.sessionId);
       } else if (kind === "auth") {
-        await updateOutboxItem(item.seq, {
-          attempts,
-          nextAttemptAt: NEVER_RETRY_AT,
-          state: "pending",
-          errorKind: "auth",
-          lastError: "Sign in again to sync.",
-        });
+        await markSessionAuthPaused(item.sessionId, { seq: item.seq, attempts });
         stopped.add(item.sessionId);
         notifyAuthExpired();
       } else {
@@ -315,6 +339,15 @@ export async function markOutboxDue(sessionId: string): Promise<void> {
 export async function markOutboxForRetry(seq: number): Promise<OutboxItem | undefined> {
   const existing = (await listOutbox()).find((entry) => entry.seq === seq);
   if (!existing) return undefined;
+  // Retrying one auth-paused change resumes the whole paused session queue in order.
+  if (existing.errorKind === "auth") {
+    const items = await listOutbox(existing.sessionId);
+    for (const entry of items) {
+      if (entry.seq !== undefined && entry.errorKind === "auth") {
+        await resetOutboxItemForRetry(entry.seq);
+      }
+    }
+  }
   // Retrying a dependent blocked by a failed session.create retries the blocker itself.
   if (existing.errorKind === "blocked" && existing.kind !== "session.create") {
     const items = await listOutbox(existing.sessionId);

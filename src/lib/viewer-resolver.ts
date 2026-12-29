@@ -11,6 +11,7 @@ import {
   clearCachedViewer,
   clearPendingLogout,
   isLogoutPending,
+  readAuthEpoch,
   readCachedViewer,
   writeCachedViewer,
 } from "./viewer-cache";
@@ -70,6 +71,7 @@ export async function resolveViewer(deps: ResolveViewerDeps = {}): Promise<Viewe
   const storage = deps.storage ?? browserStorage();
   const online = (deps.isOnline ?? defaultIsOnline)();
   const now = (deps.now ?? Date.now)();
+  const epoch = readAuthEpoch(storage);
 
   if (isLogoutPending(storage)) {
     const flushed = await flushPendingLogout({ ...deps, storage, isOnline: () => online });
@@ -88,8 +90,14 @@ export async function resolveViewer(deps: ResolveViewerDeps = {}): Promise<Viewe
   }
 
   const hadCached = readCachedViewer(storage, now) !== null;
+  const signedOutMeanwhile = () => readAuthEpoch(storage) !== epoch || isLogoutPending(storage);
   try {
     const viewer = await (deps.fetchViewer ?? fetchViewerFromServer)();
+    if (signedOutMeanwhile()) {
+      // A sign-out in this or another tab happened while the request was in flight.
+      clearCachedViewer(storage);
+      return { status: "signed-out", offline: false, expired: false };
+    }
     if (viewer) {
       writeCachedViewer(viewer, storage, now);
       return { status: "authenticated", viewer, source: "server", offline: false };
@@ -100,6 +108,10 @@ export async function resolveViewer(deps: ResolveViewerDeps = {}): Promise<Viewe
     if (isUnauthorizedError(error)) {
       clearCachedViewer(storage);
       return { status: "signed-out", offline: false, expired: hadCached };
+    }
+    if (signedOutMeanwhile()) {
+      clearCachedViewer(storage);
+      return { status: "signed-out", offline: false, expired: false };
     }
     // Network failure, offline fetch rejection or a 5xx: trust the short-lived cached identity.
     const cached = readCachedViewer(storage, now);

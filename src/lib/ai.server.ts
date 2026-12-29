@@ -56,13 +56,21 @@ async function guardAi<T extends object>(work: () => Promise<T>): Promise<AiOutc
   try {
     return { ok: true, ...(await work()) };
   } catch (error) {
-    if (error instanceof DeepSeekError) return { ok: false, problem: error.problem };
+    if (error instanceof DeepSeekError) {
+      return {
+        ok: false,
+        problem: error.problem,
+        ...(error.problem === "busy" ? { outage: true } : {}),
+      };
+    }
     const classified = classifyAiError(error);
     console.error("AI step failed", error);
+    const outage = classified.outage === true || classified.transport;
     return {
       ok: false,
       problem: classified.problem,
       ...(classified.detail ? { detail: classified.detail } : {}),
+      ...(outage ? { outage: true } : {}),
     };
   }
 }

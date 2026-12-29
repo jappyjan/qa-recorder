@@ -62,16 +62,44 @@ describe("AI failure classification", () => {
     expect(classifyAiError(new Error("Sign in again to sync."))).toMatchObject({
       problem: "auth",
     });
-    expect(classifyAiError({ statusCode: 500 })).toEqual({ problem: "failed", transport: false });
-    expect(classifyAiError({ statusCode: 429 })).toEqual({ problem: "failed", transport: false });
-    expect(classifyAiError({ statusCode: 408 })).toEqual({ problem: "failed", transport: false });
+    expect(classifyAiError({ statusCode: 500 })).toEqual({
+      problem: "failed",
+      transport: false,
+      outage: true,
+    });
+    expect(classifyAiError({ statusCode: 429 })).toEqual({
+      problem: "failed",
+      transport: false,
+      outage: true,
+    });
+    expect(classifyAiError({ statusCode: 408 })).toEqual({
+      problem: "failed",
+      transport: false,
+      outage: true,
+    });
     expect(classifyAiError(new TypeError("Failed to fetch"))).toEqual({
       problem: "failed",
       transport: true,
+      outage: true,
     });
     expect(classifyAiError({ name: "DeepSeekError", problem: "balance" })).toEqual({
       problem: "balance",
       transport: false,
+    });
+    expect(classifyAiError({ name: "DeepSeekError", problem: "busy" })).toEqual({
+      problem: "busy",
+      transport: false,
+      outage: true,
+    });
+    // Transient DB SQLSTATE classes are outages that stop the queue instead of failures.
+    for (const code of ["08006", "40001", "53300", "57P01"]) {
+      expect(classifyAiError({ code, message: "database unavailable" }), code).toMatchObject({
+        problem: "failed",
+        outage: true,
+      });
+    }
+    expect(classifyAiError({ code: "23505", message: "duplicate" })).not.toMatchObject({
+      outage: true,
     });
   });
 

@@ -9,10 +9,12 @@ export type AiResult<T> = ({ ok: true } & T) | AiFailure;
 
 function failureFromError(error: unknown): AiFailure {
   const classified = classifyAiError(error);
+  const outage = classified.outage === true || classified.transport;
   return {
     ok: false,
     problem: classified.problem,
     ...(classified.detail ? { detail: classified.detail } : {}),
+    ...(outage ? { outage: true } : {}),
   };
 }
 
@@ -32,7 +34,13 @@ async function guarded<T extends object>(work: () => Promise<T>): Promise<AiResu
     return { ok: true, ...(await work()) };
   } catch (error) {
     const { DeepSeekError } = await import("./deepseek.server");
-    if (error instanceof DeepSeekError) return { ok: false, problem: error.problem };
+    if (error instanceof DeepSeekError) {
+      return {
+        ok: false,
+        problem: error.problem,
+        ...(error.problem === "busy" ? { outage: true } : {}),
+      };
+    }
     console.error("AI step failed", error);
     return failureFromError(error);
   }
@@ -43,7 +51,13 @@ async function safely<T extends object>(work: () => Promise<AiResult<T>>): Promi
     return await work();
   } catch (error) {
     const { DeepSeekError } = await import("./deepseek.server");
-    if (error instanceof DeepSeekError) return { ok: false, problem: error.problem };
+    if (error instanceof DeepSeekError) {
+      return {
+        ok: false,
+        problem: error.problem,
+        ...(error.problem === "busy" ? { outage: true } : {}),
+      };
+    }
     console.error("AI step failed", error);
     return failureFromError(error);
   }

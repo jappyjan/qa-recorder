@@ -8,7 +8,14 @@ import {
   WebMOutputFormat,
 } from "mediabunny";
 import { getSessionMedia, markSessionReady, upsertMediaFile } from "../session.functions";
-import { clearRecording, getRecording, readPieces, type TrackInfo } from "./local-store";
+import { isUnauthorizedError, notifyAuthExpired } from "../auth-errors";
+import {
+  clearRecording,
+  getRecording,
+  readPieces,
+  updateRecording,
+  type TrackInfo,
+} from "./local-store";
 import { safeTrackId } from "./track-id";
 import { listFiles, removeFiles, uploadResumable } from "./upload";
 
@@ -114,8 +121,15 @@ export async function finaliseRecording(
   }
 
   await markSessionReady({ data: { sessionId, durationMs: duration } });
-  // The server already has the finished recording. Cleanup is retried by recovery
-  // if it fails: a lingering local record is finalised again and finds every track done.
+  // Remember that the server already has the finished recording so lingering local
+  // data waiting for cleanup does not block the pending AI checks.
+  try {
+    await updateRecording(sessionId, (current) => ({ ...current, serverReady: true }));
+  } catch (error) {
+    console.error("Could not record that the recording is ready on the server", error);
+  }
+  // Cleanup is retried by recovery if it fails: a lingering local record is
+  // finalised again (finding every track done) and cleaned up then.
   await cleanupAfterReady(sessionId);
 }
 
@@ -127,6 +141,7 @@ async function cleanupAfterReady(sessionId: string): Promise<void> {
     await removeFiles(sessionId, await listFiles(sessionId, "parts"));
   } catch (error) {
     serverCleaned = false;
+    if (isUnauthorizedError(error)) notifyAuthExpired();
     console.error("The backup pieces could not be cleaned up after saving", error);
   }
   if (!serverCleaned) return;

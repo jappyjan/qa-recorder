@@ -314,7 +314,12 @@ describe("outbox sync engine", () => {
       errorKind: "auth",
       lastError: "Sign in again to sync.",
     });
-    expect(items[1]).toMatchObject({ state: "pending", errorKind: null });
+    // Following items in the same session are auth-paused too, not enabled no-ops.
+    expect(items[1]).toMatchObject({
+      state: "pending",
+      errorKind: "auth",
+      lastError: "Sign in again to sync.",
+    });
     expect(await listOutbox(B)).toEqual([]);
     expect(server.createSession).toHaveBeenCalledTimes(2);
 
@@ -322,9 +327,18 @@ describe("outbox sync engine", () => {
     await flushOutbox();
     expect(server.createSession).toHaveBeenCalledTimes(2);
 
+    // A change queued after the 401 is also annotated as auth-paused.
+    const late = await enqueueOutbox({ sessionId: A, kind: "marker.add", payload: { atMs: 20 } });
+    await flushOutbox();
+    expect(server.addMarker).not.toHaveBeenCalled();
+    expect((await listOutbox(A)).find((item) => item.seq === late.seq)).toMatchObject({
+      state: "pending",
+      errorKind: "auth",
+    });
+
     await markOutboxForRetry(create.seq!);
     await flushOutbox();
-    expect(server.addMarker).toHaveBeenCalledTimes(1);
+    expect(server.addMarker).toHaveBeenCalledTimes(2);
     expect(await listOutbox(A)).toEqual([]);
   });
 

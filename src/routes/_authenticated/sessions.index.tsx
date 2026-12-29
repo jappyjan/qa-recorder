@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
+import { isUnauthorizedError, notifyAuthExpired } from "@/lib/auth-errors";
 import { useRecovery } from "@/lib/recorder/use-recovery";
 import { formatTime, type SessionSummary } from "@/lib/domain";
 import { clearJobs, clearOutbox, clearRecording } from "@/lib/recorder/local-store";
@@ -119,7 +120,12 @@ function Sessions() {
       toast.success("Session deleted");
     } catch (error) {
       console.error(error);
-      toast.error("The session could not be deleted completely. Please try again.");
+      if (isUnauthorizedError(error)) {
+        notifyAuthExpired();
+        toast.error("Sign in again to delete the session.");
+      } else {
+        toast.error("The session could not be deleted completely. Please try again.");
+      }
     }
     await queryClient.invalidateQueries({ queryKey: ["sessions"] });
   }

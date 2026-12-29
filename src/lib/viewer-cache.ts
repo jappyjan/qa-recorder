@@ -10,6 +10,8 @@ import type { ViewerInfo } from "./auth.functions";
 
 export const VIEWER_CACHE_KEY = "snag.viewer.v1";
 export const LOGOUT_PENDING_KEY = "snag.logoutPending.v1";
+/** Monotonic generation bumped on sign-out so stale in-flight resolutions cannot write cache. */
+export const AUTH_EPOCH_KEY = "snag.authEpoch.v1";
 /** Matches the 30-day session cookie lifetime. */
 export const VIEWER_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -126,4 +128,25 @@ export function clearPendingLogout(storage: Storage | undefined = browserStorage
   } catch {
     // Ignore storage failures.
   }
+}
+
+export function readAuthEpoch(storage: Storage | undefined = browserStorage()): number {
+  if (!storage) return 0;
+  try {
+    const parsed = Number(storage.getItem(AUTH_EPOCH_KEY));
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function bumpAuthEpoch(storage: Storage | undefined = browserStorage()): number {
+  const next = readAuthEpoch(storage) + 1;
+  if (!storage) return next;
+  try {
+    storage.setItem(AUTH_EPOCH_KEY, String(next));
+  } catch {
+    // Ignore storage failures.
+  }
+  return next;
 }

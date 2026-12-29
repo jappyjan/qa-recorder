@@ -26,9 +26,10 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 
 - Schema lives in `src/lib/migrations.server.ts` (`0001_initial_schema` creates the 9 app tables;
   `0002_offline_idempotency` adds the `client_key` idempotency columns/indexes and `ai_requests`
-  with `claim_token`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
-  `add_session_usage` RPC). `user_id` is `text`; the old `drizzle/` directory and Drizzle
-  dependencies were removed.
+  with `claim_token`; `0003_ai_request_claim_token` adds `claim_token` idempotently for databases
+  that already applied the earlier `0002_offline_idempotency`; no `app_owners`, no RLS, no
+  `auth`/`storage` schemas, no `add_session_usage` RPC). `user_id` is `text`; the old `drizzle/`
+  directory and Drizzle dependencies were removed.
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first
   request) and every query awaits the same idempotent promise, so a briefly unavailable DB at boot
@@ -116,11 +117,14 @@ standalone`, 192/512 `any` icons and a 512 `maskable` icon) plus `public/icons/*
   (including serialized `Error("Unauthorized")`), and outbox auth failures do too. On definitive
   sign-out it clears cached viewer + in-memory React Query data and routes to `/auth`; IndexedDB
   recordings, pieces, AI jobs and outbox are never cleared.
-- **Sign-out:** `src/lib/sign-out.ts` clears the cached viewer and query cache immediately and POSTs
-  `/auth/logout` best-effort. Offline or failed POST sets `snag.logoutPending.v1`, replayed on the
-  next online resolution (`flushPendingLogout`) before reading the viewer; a fresh sign-in clears
-  the flag. Local data stays in the browser and syncs after signing back in as the same account:
-  new local recordings/outbox items store the owner's OIDC `sub` (`ownerId`) and are paused
+- **Sign-out:** `src/lib/sign-out.ts` bumps `snag.authEpoch.v1`, writes
+  `snag.logoutPending.v1` and clears the cached viewer/cache **before** announcing to other tabs
+  and posting `/auth/logout` best-effort. A pending marker prevents other tabs from querying or
+  caching the still-valid server viewer; in-flight `resolveViewer` results from before the epoch
+  bump are discarded. The marker is cleared only after a successful logout response or fresh
+  sign-in; offline or failed POSTs replay on the next online resolution (`flushPendingLogout`).
+  Local data stays in the browser and syncs after signing back in as the same account: new local
+  recordings/outbox items store the owner's OIDC `sub` (`ownerId`) and are paused
   (`errorKind: "owner"`) while another account is signed in. Local data is not encrypted and is
   tied to this browser profile.
 - **Online-only review and status UI:** `/sessions` and `/sessions/$sessionId` remain online-only
@@ -138,8 +142,9 @@ standalone`, 192/512 `any` icons and a 512 `maskable` icon) plus `public/icons/*
   coordinator's 30 s check and manual **Sync now** (Safari/Firefox/others). Periodic Sync is not
   implemented; nothing syncs while all tabs are closed.
 - **No new environment variables or Docker/compose changes; Phase 3 adds no schema migrations**
-  (Phase 2 adds `0002_offline_idempotency`, including the AI claim token) — the build output already
-  ships `manifest.webmanifest`, icons, fonts and `sw.js` inside `.output/public`.
+  (Phase 2 adds `0002_offline_idempotency` plus follow-up `0003_ai_request_claim_token`, including
+  the AI claim token) — the build output already ships `manifest.webmanifest`, icons, fonts and
+  `sw.js` inside `.output/public`.
 
 ## File routes
 

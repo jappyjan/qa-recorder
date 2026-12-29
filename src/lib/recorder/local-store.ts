@@ -42,6 +42,8 @@ export interface LocalRecording {
    * before offline start existed; false until the `session.create` outbox item syncs.
    */
   sessionCreated?: boolean;
+  /** Whether the server has the finished recording (markSessionReady succeeded). */
+  serverReady?: boolean;
   /** Viewer who started the recording; only the same account may sync it locally. */
   ownerId?: string | null;
 }
@@ -168,6 +170,7 @@ export function normalizeRecording(
     progress: input.progress ?? null,
     backupFailures: input.backupFailures ?? 0,
     sessionCreated: input.sessionCreated ?? true,
+    serverReady: input.serverReady ?? false,
     ownerId: input.ownerId ?? null,
   };
 }

@@ -1,5 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { browserStorage, clearCachedViewer, setPendingLogout } from "./viewer-cache";
+import {
+  browserStorage,
+  bumpAuthEpoch,
+  clearCachedViewer,
+  clearPendingLogout,
+  setPendingLogout,
+} from "./viewer-cache";
 
 export const SIGN_OUT_CHANNEL = "snag-auth";
 export const SIGN_OUT_STORAGE_KEY = "snag.signedOut.v1";
@@ -79,17 +85,24 @@ export async function signOut(
   queryClient: QueryClient,
   options: SignOutOptions = {},
 ): Promise<{ pendingLogout: boolean }> {
-  await queryClient.cancelQueries();
-  queryClient.clear();
   const storage = options.storage ?? browserStorage();
+  // Record the local sign-out before telling other tabs or the server: a concurrent
+  // resolveViewer in another tab must not trust the still-valid cookie or rewrite cache.
+  bumpAuthEpoch(storage);
+  setPendingLogout(storage);
   clearCachedViewer(storage);
   announceSignOut(storage);
+  try {
+    await queryClient.cancelQueries();
+  } catch {
+    // Ignore cancellation races while clearing local query data.
+  }
+  queryClient.clear();
   const online = (
     options.isOnline ??
     (() => (typeof navigator === "undefined" ? true : navigator.onLine !== false))
   )();
   if (!online) {
-    setPendingLogout(storage);
     return { pendingLogout: true };
   }
   let ok = false;
@@ -99,6 +112,12 @@ export async function signOut(
   } catch {
     ok = false;
   }
-  if (!ok) setPendingLogout(storage);
+  if (ok) {
+    clearPendingLogout(storage);
+    clearCachedViewer(storage);
+  } else {
+    setPendingLogout(storage);
+    clearCachedViewer(storage);
+  }
   return { pendingLogout: !ok };
 }

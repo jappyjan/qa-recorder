@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { isUnauthorizedError, notifyAuthExpired } from "@/lib/auth-errors";
 import type { FullIssue, IssueExport } from "@/lib/domain";
 import { trackerBody } from "@/lib/report/issue-text";
 import { TRACKERS, trackersQuery, type Target } from "@/lib/trackers";
@@ -75,8 +76,13 @@ export function SendDialog({
               : result.reason === "access"
                 ? `Not sent. Your ${service} key may not create issues there.`
                 : `Not sent. ${service} didn't accept it; try again.`;
-      } catch {
-        text = "Not confirmed. Try again; it won't be created twice.";
+      } catch (error) {
+        if (isUnauthorizedError(error)) {
+          notifyAuthExpired();
+          text = "Sign in again to send issues.";
+        } else {
+          text = "Not confirmed. Try again; it won't be created twice.";
+        }
       }
       setResults((old) => ({ ...old, [`${target}:${issue.id}`]: text }));
     }

@@ -441,6 +441,7 @@ export async function runRecovery(
 
     try {
       const latest = await getRecording(sessionId).catch(() => undefined);
+      const cleanupRetry = latest?.serverReady === true;
       const info = await jobInfo(sessionId);
       const pendingJobs = info.pendingJobs;
       const wasQuota =
@@ -600,8 +601,12 @@ export async function runRecovery(
       }
 
       failedSessions.delete(sessionId);
-      failures.delete(sessionId);
-      cancelRetry(sessionId);
+      if (!cleanupRetry) {
+        // A fresh successful finalise resets earlier save failures; cleanup retries keep
+        // their own backoff counter across scans instead of rescheduling at 3s forever.
+        failures.delete(sessionId);
+        cancelRetry(sessionId);
+      }
       await syncOutbox();
       const lingering = await getRecording(sessionId).catch(() => undefined);
       const left = await jobInfo(sessionId);
@@ -621,9 +626,13 @@ export async function runRecovery(
           detail: left.detail,
           message: permanent
             ? `${PROBLEM_TEXT.permanent}${left.detail ? ` ${left.detail}` : ""}`
-            : "Saved. The AI checks are waiting.",
+            : lingering
+              ? "Saved. The AI checks are waiting while local cleanup finishes."
+              : "Saved. The AI checks are waiting.",
           quotaError: false,
         });
+        if (lingering) scheduleRetry(sessionId);
+        else cancelRetry(sessionId);
         if (isOnline()) {
           void ensureResumer(sessionId)
             .kick()
@@ -644,6 +653,8 @@ export async function runRecovery(
         });
         scheduleRetry(sessionId);
       } else {
+        failures.delete(sessionId);
+        cancelRetry(sessionId);
         removeItem(sessionId);
         stopResumerIfIdle(sessionId);
       }
@@ -687,6 +698,7 @@ function aiMessage(next: AiResumeState): string {
 function applyAiState(sessionId: string, next: AiResumeState) {
   const current = items.get(sessionId);
   if (next.left === 0) {
+    stopResumerIfIdle(sessionId);
     if (!current) return;
     if (!current.hasLocal) {
       removeItem(sessionId);
@@ -774,6 +786,7 @@ function ensureResumer(sessionId: string): AiJobResumer {
         });
       } else {
         applyAiState(sessionId, { left: 0, problem: null, busy: false, nextRetryAt: null });
+        stopResumerIfIdle(sessionId);
       }
       notifyTabs({ type: "changed", sessionId });
     },
@@ -974,6 +987,33 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
         .catch((error: unknown) => console.error("AI checks could not be resumed", error));
     }
   }
+  if (online) {
+    for (const item of items.values()) {
+      if (!waitingNeedsRecheck(item)) continue;
+      void ensureResumer(item.sessionId)
+        .kick()
+        .catch((error: unknown) => console.error("AI checks could not be resumed", error));
+    }
+  }
+}
+
+function waitingNeedsRecheck(item: RecoveryItem): boolean {
+  if (item.phase !== "waiting-ai" || item.permanentJobs > 0) return false;
+  if (item.problem === "auth" || item.problem === "owner") return false;
+  if (item.message === PROBLEM_TEXT.auth || item.message === OWNER_MISMATCH_ERROR) return false;
+  const resumer = resumers.get(item.sessionId);
+  return !resumer || !resumer.hasPendingWork();
+}
+
+/** Whether the coordinator's periodic check should rescan (outbox, locks, storage error or stuck AI). */
+export function recoveryNeedsRecheck(): boolean {
+  if (state.storageError !== null) return true;
+  if (state.outbox.some(outboxItemNeedsSync)) return true;
+  if (state.items.some((item) => item.phase === "owned" && item.owner === "other-tab")) return true;
+  for (const item of items.values()) {
+    if (waitingNeedsRecheck(item)) return true;
+  }
+  return false;
 }
 
 /** Manual retry for a local recording shown in the banner, sessions list or recorder. */
@@ -1124,11 +1164,7 @@ function start() {
     // Keep truly active queued changes moving, and recheck locks held elsewhere.
     setInterval(() => {
       if (!isOnline()) return;
-      const pending = state.outbox.some(outboxItemNeedsSync);
-      const ownedElsewhere = state.items.some(
-        (item) => item.phase === "owned" && item.owner === "other-tab",
-      );
-      if (pending || ownedElsewhere) {
+      if (recoveryNeedsRecheck()) {
         void scanPending("visible").catch((error: unknown) =>
           console.error("Pending work could not be checked", error),
         );

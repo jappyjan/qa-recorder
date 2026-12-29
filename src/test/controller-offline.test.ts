@@ -44,6 +44,7 @@ import {
   clearOutbox,
   clearRecording,
   closeLocalStore,
+  getLockLease,
   getRecording,
   listOutbox,
   listRecordings,
@@ -51,6 +52,7 @@ import {
   updateRecording,
 } from "@/lib/recorder/local-store";
 import { AUTH_EXPIRED_EVENT } from "@/lib/auth-errors";
+import { sessionLockName } from "@/lib/recorder/locks";
 import { requestOutboxFlush } from "@/lib/recorder/recovery";
 import type { Question } from "@/lib/domain";
 
@@ -455,6 +457,72 @@ describe("offline recording start, marks and answers", () => {
       cropRegion: null,
     });
     expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps ownership and avoids concurrent scans when disposed while saving", async () => {
+    finalise.finaliseRecording.mockReset();
+    const gate = (() => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    })();
+    finalise.finaliseRecording.mockImplementation(async (sessionId: string) => {
+      await gate.promise;
+      await clearRecording(sessionId);
+    });
+    ai.summarise.mockResolvedValue({ ok: true });
+    const controller = new RecorderController(() => undefined);
+    attachScreen(controller);
+    await controller.start(DETAILS);
+    const sessionId = controller.getState().sessionId!;
+    online = true;
+    server.createSession.mockResolvedValue({ id: sessionId });
+
+    const stopping = controller.stop();
+    await vi.waitFor(() => expect(finalise.finaliseRecording).toHaveBeenCalledTimes(1));
+    expect(await getLockLease(sessionLockName(sessionId))).toBeDefined();
+
+    const disposing = controller.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(finalise.finaliseRecording).toHaveBeenCalledTimes(1);
+    expect(await getLockLease(sessionLockName(sessionId))).toBeDefined();
+    expect((await getRecording(sessionId))?.activeTabId).toBeTruthy();
+
+    gate.resolve();
+    await stopping;
+    await disposing;
+    expect(finalise.finaliseRecording).toHaveBeenCalledTimes(1);
+    expect(await getLockLease(sessionLockName(sessionId))).toBeUndefined();
+    expect((await getRecording(sessionId))?.activeTabId ?? null).toBeNull();
+  });
+
+  it("reports auth expiry when finishChecks cannot write the summary", async () => {
+    const target = new EventTarget();
+    vi.stubGlobal("window", {
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+      dispatchEvent: target.dispatchEvent.bind(target),
+    });
+    const expired = vi.fn();
+    target.addEventListener(AUTH_EXPIRED_EVENT, expired);
+    const controller = new RecorderController(() => undefined);
+    const internals = controller as unknown as {
+      state: RecorderState;
+      finishChecks(sessionId: string): Promise<void>;
+    };
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    internals.state = { ...controller.getState(), phase: "saving", sessionId };
+    ai.summarise.mockRejectedValueOnce(new Error("Unauthorized"));
+    await internals.finishChecks(sessionId);
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(controller.getState().problem).toBe("auth");
+
+    ai.summarise.mockResolvedValueOnce({ ok: false, problem: "auth" });
+    await internals.finishChecks(sessionId);
+    expect(expired).toHaveBeenCalledTimes(2);
+    expect(controller.getState().problem).toBe("auth");
   });
 
   it("reports auth expiry when a piece backup receives 401", async () => {

@@ -3,12 +3,14 @@ import { randomUUID } from "node:crypto";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createSessionCookieForTest } from "./test-helpers";
 import { ANALYST_PROMPT, SAME_PROMPT, SUMMARY_PROMPT } from "@/lib/ai-prompts";
 import * as data from "@/lib/data.server";
 import { closeDb, ensureSchema, getSql } from "@/lib/db.server";
 import { handleFileApi, handleTusRequest } from "@/lib/files.server";
+import { MIGRATIONS } from "@/lib/migrations.server";
 
 const TEST_URL = process.env["TEST_DATABASE_URL"];
 const run = TEST_URL ? describe : describe.skip;
@@ -94,12 +96,108 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     const migrations = await sql<{ id: string }[]>`SELECT id FROM schema_migrations`;
     expect(migrations.map((m) => m.id)).toContain("0001_initial_schema");
     expect(migrations.map((m) => m.id)).toContain("0002_offline_idempotency");
+    expect(migrations.map((m) => m.id)).toContain("0003_ai_request_claim_token");
+    const claimColumns = await sql<{ column_name: string }[]>`
+      SELECT column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'ai_requests'
+        AND column_name = 'claim_token'
+    `;
+    expect(claimColumns).toHaveLength(1);
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
       WHERE relname IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'public')
         AND relnamespace = 'public'::regnamespace AND relkind = 'r'
     `;
     expect(rls.every((row) => row.relrowsecurity === false)).toBe(true);
+  });
+
+  it("migrates fresh, 0001-only and old-0002 databases to ai_requests.claim_token", async () => {
+    const baseUrl = new URL(TEST_URL!);
+    const adminUrl = new URL(baseUrl);
+    adminUrl.pathname = "/postgres";
+    const admin = postgres(adminUrl.toString(), { max: 1, onnotice: () => undefined });
+    const suffix = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    const names = {
+      fresh: `snag_mig_fresh_${suffix}`,
+      base: `snag_mig_base_${suffix}`,
+      old: `snag_mig_old_${suffix}`,
+    };
+    const scenarioUrl = (name: string) => {
+      const url = new URL(baseUrl);
+      url.pathname = `/${name}`;
+      return url.toString();
+    };
+    const createDatabase = async (name: string) => {
+      await admin.unsafe(`CREATE DATABASE "${name}"`);
+    };
+    const seed = async (name: string, migrations: { id: string; sql: string }[]) => {
+      const connection = postgres(scenarioUrl(name), { max: 1, onnotice: () => undefined });
+      await connection.unsafe(`
+        CREATE TABLE schema_migrations (
+          id text PRIMARY KEY,
+          applied_at timestamptz NOT NULL DEFAULT now()
+        );
+      `);
+      for (const migration of migrations) {
+        await connection.unsafe(migration.sql);
+        await connection`INSERT INTO schema_migrations (id) VALUES (${migration.id})`;
+      }
+      await connection.end({ timeout: 5 });
+    };
+    try {
+      for (const name of Object.values(names)) await createDatabase(name);
+      await seed(names.base, [MIGRATIONS[0]!]);
+      const old0002 = MIGRATIONS[1]!.sql.replace(/^\s*claim_token[^\n]*\n/m, "");
+      expect(old0002).not.toContain("claim_token");
+      await seed(names.old, [MIGRATIONS[0]!, { id: MIGRATIONS[1]!.id, sql: old0002 }]);
+
+      const oldSeed = postgres(scenarioUrl(names.old), { max: 1, onnotice: () => undefined });
+      const before = await oldSeed<{ column_name: string }[]>`
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'ai_requests'
+          AND column_name = 'claim_token'
+      `;
+      expect(before).toHaveLength(0);
+      await oldSeed.end({ timeout: 5 });
+
+      for (const [scenario, name] of Object.entries(names)) {
+        process.env["DATABASE_URL"] = scenarioUrl(name);
+        await closeDb();
+        await ensureSchema();
+        const sql = await getSql();
+        const columns = await sql<
+          { column_name: string; is_nullable: string; column_default: string | null }[]
+        >`
+          SELECT column_name, is_nullable, column_default
+          FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'ai_requests'
+            AND column_name = 'claim_token'
+        `;
+        expect(columns, scenario).toHaveLength(1);
+        expect(columns[0]?.is_nullable, scenario).toBe("NO");
+        expect(columns[0]?.column_default, scenario).toContain("gen_random_uuid");
+        const applied = await sql<{ id: string }[]>`
+          SELECT id FROM schema_migrations ORDER BY id
+        `;
+        expect(
+          applied.map((row) => row.id),
+          scenario,
+        ).toEqual([
+          "0001_initial_schema",
+          "0002_offline_idempotency",
+          "0003_ai_request_claim_token",
+        ]);
+        await closeDb();
+      }
+    } finally {
+      await closeDb();
+      process.env["DATABASE_URL"] = TEST_URL;
+      await ensureSchema();
+      for (const name of Object.values(names)) {
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => undefined);
+      }
+      await admin.end({ timeout: 5 });
+    }
   });
 
   it("scopes sessions, issues and sightings to their owner", async () => {

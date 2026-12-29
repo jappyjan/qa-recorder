@@ -195,4 +195,10 @@ CREATE TABLE ai_requests (
 CREATE INDEX ai_requests_session_idx ON ai_requests (session_id);
 `,
   },
+  {
+    id: "0003_ai_request_claim_token",
+    sql: `
+ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS claim_token uuid NOT NULL DEFAULT gen_random_uuid();
+`,
+  },
 ];

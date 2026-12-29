@@ -28,6 +28,8 @@ export interface AiJobResumer {
   sessionId: string;
   /** Runs queued jobs once; safe to call often (single-flight per instance, locked per session). */
   kick(): Promise<AiResumeState>;
+  /** Whether a retry timer is scheduled or a run is in flight. */
+  hasPendingWork(): boolean;
   stop(): void;
 }
 
@@ -93,12 +95,18 @@ export function createAiJobResumer(
         };
       } catch (error) {
         console.error("Waiting AI checks could not run", error);
+        const left = await countJobs(sessionId).catch(() => 0);
         state = {
-          left: await countJobs(sessionId).catch(() => 0),
+          left,
           problem: "failed",
           detail: null,
           busy: false,
-          retryable: 0,
+          waiting: false,
+          offline: false,
+          owner: false,
+          auth: false,
+          retryable: left,
+          permanent: 0,
         };
       }
       if (stopped) return { ...state, nextRetryAt: null };
@@ -110,6 +118,8 @@ export function createAiJobResumer(
       }
       const retryable = state.retryable ?? state.left;
       const onlyPermanent =
+        state.problem === "permanent" &&
+        (state.permanent ?? 0) > 0 &&
         retryable === 0 &&
         !state.busy &&
         !state.waiting &&
@@ -121,7 +131,7 @@ export function createAiJobResumer(
         await handlers.onFinished?.();
         return { ...state, nextRetryAt: null };
       }
-      const paused = state.offline || state.owner || state.auth || retryable === 0;
+      const paused = state.offline || state.owner || state.auth;
       const delay = paused
         ? 0
         : state.busy || state.waiting
@@ -160,6 +170,7 @@ export function createAiJobResumer(
       failures = 0;
       return once();
     },
+    hasPendingWork: () => timer !== undefined || running !== null,
     stop: () => {
       stopped = true;
       clearTimer();

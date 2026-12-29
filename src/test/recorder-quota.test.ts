@@ -206,6 +206,73 @@ describe("quota-aware recording stop", () => {
     expect(await readPieces(SESSION, "video")).toHaveLength(1);
   });
 
+  it.each([
+    {
+      label: "quota",
+      error: new DOMException("The quota has been exceeded.", "QuotaExceededError"),
+      kind: "quota",
+      state: "quota-error",
+    },
+    {
+      label: "storage",
+      error: new Error("Storage write refused"),
+      kind: "storage",
+      state: "failed",
+    },
+  ])(
+    "classifies a final flush failure during normal stop as $label",
+    async ({ error, kind, state }) => {
+      await saveRecording({
+        sessionId: SESSION,
+        title: "Final flush test",
+        startedAt: 1,
+        tracks: [{ id: "video", kind: "video", label: "Screen recording" }],
+        details: {
+          title: "Final flush test",
+          brief: "",
+          language: "en",
+          surface: null,
+          spokenQuestions: false,
+        },
+        state: "recording",
+        durationMs: 0,
+        updatedAt: 1,
+        activeTabId: "tab-test",
+        heartbeatAt: Date.now(),
+        lastSeq: {},
+        lastError: null,
+        progress: null,
+        backupFailures: 0,
+      });
+      const controller = new RecorderController(() => undefined);
+      const internals = controller as unknown as Internals;
+      internals.clock.start(performance.now());
+      internals.state = { ...controller.getState(), phase: "recording", sessionId: SESSION };
+      const recorder = internals.record(
+        SESSION,
+        { id: "video", kind: "video", label: "Screen recording" },
+        {},
+      );
+      internals.recorders = [recorder];
+      recorder.start();
+      const originalStop = recorder.stop.bind(recorder);
+      recorder.stop = () => {
+        recorder.emit("dataavailable", new Blob(["final piece"]));
+        originalStop();
+      };
+      pieceControl.error = error;
+      pieceControl.failFrom = 1;
+
+      await controller.stop();
+      expect(controller.getState().phase).toBe("storage-full");
+      expect(controller.getState().storageKind).toBe(kind);
+      expect((await getRecording(SESSION))?.state).toBe(state);
+      expect(controller.getState().storageError).toContain(
+        kind === "quota" ? "out of storage space" : "could not be saved",
+      );
+    },
+  );
+
   it("distinguishes a non-quota piece failure from a full browser", async () => {
     await saveRecording({
       sessionId: SESSION,

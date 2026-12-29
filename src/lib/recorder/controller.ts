@@ -136,6 +136,8 @@ export class RecorderController {
   private quotaFailed = false;
   private stopping = false;
   private saving = false;
+  private stopTask: Promise<void> | null = null;
+  private saveTask: Promise<void> | null = null;
   private backupUnavailable = false;
   private backupFailures = 0;
   private ownership: SessionOwnership | null = null;
@@ -450,13 +452,26 @@ export class RecorderController {
       .catch((error: unknown) => console.error("Queued answer could not be flushed", error));
   }
 
-  async stop(reason?: "user" | "quota" | "storage"): Promise<void> {
+  stop(reason?: "user" | "quota" | "storage"): Promise<void> {
     const { sessionId } = this.state;
-    if (!sessionId || !this.isActive() || this.stopping) return;
+    if (!sessionId || !this.isActive() || this.stopping) {
+      return this.stopTask ?? Promise.resolve();
+    }
     this.stopping = true;
-    const storageKind: "quota" | "storage" | null =
+    const task = this.performStop(sessionId, reason);
+    this.stopTask = task;
+    return task.finally(() => {
+      if (this.stopTask === task) this.stopTask = null;
+    });
+  }
+
+  private async performStop(
+    sessionId: string,
+    reason?: "user" | "quota" | "storage",
+  ): Promise<void> {
+    const initialStorageKind: "quota" | "storage" | null =
       this.quotaFailed || reason === "quota" ? "quota" : reason === "storage" ? "storage" : null;
-    const storageFailure = storageKind !== null;
+    const storageFailure = initialStorageKind !== null;
     const lastWords = this.state.phase === "recording" ? this.finishSpeech() : null;
     this.clock.pause(performance.now());
     const duration = this.position();
@@ -479,10 +494,17 @@ export class RecorderController {
     );
     this.release();
     await this.writes;
-    // A write may have hit the quota while stopping; never overwrite that state or clear pieces.
-    const failedStorage = storageFailure || this.quotaFailed || this.writeFailed;
+    // A write may have failed while stopping; recompute the final kind instead of
+    // trusting the kind captured before the final flush.
+    const storageKind: "quota" | "storage" | null =
+      this.quotaFailed || reason === "quota"
+        ? "quota"
+        : reason === "storage" || this.writeFailed
+          ? "storage"
+          : null;
+    const failedStorage = storageKind !== null;
     await this.persistRecording(
-      failedStorage ? (this.quotaFailed ? "quota-error" : "failed") : "stopping",
+      failedStorage ? (storageKind === "quota" ? "quota-error" : "failed") : "stopping",
       Math.round(duration),
       failedStorage ? this.state.storageError : null,
     );
@@ -501,7 +523,7 @@ export class RecorderController {
       const quota = storageKind === "quota";
       this.set({
         phase: "storage-full",
-        storageKind,
+        storageKind: storageKind ?? "storage",
         progress: null,
         storageError:
           this.state.storageError ??
@@ -516,9 +538,9 @@ export class RecorderController {
   }
 
   /** Stores the recording; can be called again when an earlier attempt failed. */
-  async save(): Promise<void> {
+  save(): Promise<void> {
     const { sessionId } = this.state;
-    if (!sessionId || this.saving) return;
+    if (!sessionId || this.saving) return this.saveTask ?? Promise.resolve();
     this.saving = true;
     this.set({
       phase: "saving",
@@ -526,6 +548,15 @@ export class RecorderController {
       storageError: null,
       storageKind: null,
     });
+    const task = this.performSave(sessionId);
+    this.saveTask = task;
+    return task.finally(() => {
+      if (this.saveTask === task) this.saveTask = null;
+      this.saving = false;
+    });
+  }
+
+  private async performSave(sessionId: string): Promise<void> {
     this.markRecordingState("uploading");
     notifyTabs({ type: "changed", sessionId });
     try {
@@ -538,7 +569,6 @@ export class RecorderController {
       await finaliseRecording(sessionId, (progress) => this.set({ progress }));
     } catch (error) {
       console.error("Saving the recording failed", error);
-      this.saving = false;
       const message = messageOf(error);
       const auth = isUnauthorizedError(error) || /^sign in again.*$/i.test(message.trim());
       if (auth) notifyAuthExpired();
@@ -568,7 +598,6 @@ export class RecorderController {
       notifyTabs({ type: "changed", sessionId });
       return;
     }
-    this.saving = false;
     // The server now has the finished recording; others may resume the remaining AI checks.
     await this.releaseOwnership();
     notifyTabs({ type: "changed", sessionId });
@@ -592,10 +621,22 @@ export class RecorderController {
     if (permanent) this.set({ problem: "permanent" });
     this.set({ progress: { label: "Writing the summary", fraction: 1 } });
     const clientKey = await getOrCreateSummaryKey(sessionId);
-    const result = await summarise({ data: { sessionId, clientKey } });
+    let result: Awaited<ReturnType<typeof summarise>>;
+    try {
+      result = await summarise({ data: { sessionId, clientKey } });
+    } catch (error) {
+      if (isUnauthorizedError(error)) {
+        notifyAuthExpired();
+        this.set({ problem: "auth" });
+        return;
+      }
+      throw error;
+    }
     if (result.ok) await clearSummaryKey(sessionId).catch(() => undefined);
-    else if (result.problem === "auth") notifyAuthExpired();
-    else if (result.problem === "permanent") {
+    else if (result.problem === "auth") {
+      notifyAuthExpired();
+      this.set({ problem: "auth" });
+    } else if (result.problem === "permanent") {
       this.set({ problem: result.problem });
       console.error("The summary could not be written", result.detail ?? PROBLEM_TEXT.permanent);
     }
@@ -667,8 +708,14 @@ export class RecorderController {
           this.quotaFailed || this.writeFailed ? this.state.storageError : null,
         );
       } else {
+        // Wait for an in-progress stop/save before releasing ownership or rescanning,
+        // so TUS/finalise or a recovery scan never runs concurrently.
+        const pending = this.stopTask ?? this.saveTask;
+        if (pending) await pending.catch(() => undefined);
         this.release();
       }
+      const saving = this.saveTask;
+      if (saving) await saving.catch(() => undefined);
       await this.releaseOwnership();
       if (sessionId) {
         notifyTabs({ type: "changed", sessionId });

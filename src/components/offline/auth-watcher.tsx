@@ -10,7 +10,7 @@ import {
 } from "@/lib/auth-state";
 import { createSerialTask } from "@/lib/serial-task";
 import { subscribeSignOut } from "@/lib/sign-out";
-import { clearCachedViewer } from "@/lib/viewer-cache";
+import { clearCachedViewer, readAuthEpoch } from "@/lib/viewer-cache";
 import { resolveViewer } from "@/lib/viewer-resolver";
 
 /**
@@ -46,9 +46,10 @@ export function AuthWatcher() {
 
     const refresh = createSerialTask(async () => {
       if (disposed) return;
+      const epoch = readAuthEpoch();
       const previous = getAuthUiState();
       const resolution = await resolveViewer();
-      if (disposed) return;
+      if (disposed || readAuthEpoch() !== epoch) return;
       setAuthUiState(authUiStateFromResolution(resolution));
       if (resolution.status === "authenticated") {
         if (resolution.source === "server" && previous.status === "signed-out") {

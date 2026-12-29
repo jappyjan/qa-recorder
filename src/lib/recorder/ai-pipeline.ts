@@ -26,7 +26,13 @@ export async function aiJobsBlocked(sessionId: string): Promise<boolean> {
     const recording = await getRecording(sessionId);
     if (recording) {
       if (recording.sessionCreated === false) return true;
-      if (recording.state !== "recording" && recording.state !== "paused") return true;
+      if (
+        recording.state !== "recording" &&
+        recording.state !== "paused" &&
+        recording.serverReady !== true
+      ) {
+        return true;
+      }
     }
     if (await hasPendingSessionCreate(sessionId)) return true;
     if (await hasPendingQuestionAnswers(sessionId)) return true;
@@ -48,6 +54,8 @@ export interface JobRunResult {
   detail?: string;
   /** A thrown network/offline failure rather than an explicit server answer. */
   transport?: boolean;
+  /** A server/network outage or transient DB failure: pause the queue. */
+  outage?: boolean;
 }
 
 /** Runs one check and returns what went wrong, or null when it is done. */
@@ -63,7 +71,11 @@ async function runJob(job: AiJob): Promise<JobRunResult> {
       const result = await transcribeSpeech({ data: form });
       if (!result.ok) {
         if (result.problem === "auth") notifyAuthExpired();
-        return { problem: result.problem, ...(result.detail ? { detail: result.detail } : {}) };
+        return {
+          problem: result.problem,
+          ...(result.detail ? { detail: result.detail } : {}),
+          ...(result.outage ? { outage: true } : {}),
+        };
       }
       job.transcribed = true;
       // Remember the transcript part right away so a retry does not transcribe it twice.
@@ -83,7 +95,11 @@ async function runJob(job: AiJob): Promise<JobRunResult> {
     const result = await checkMoment({ data: form });
     if (!result.ok) {
       if (result.problem === "auth") notifyAuthExpired();
-      return { problem: result.problem, ...(result.detail ? { detail: result.detail } : {}) };
+      return {
+        problem: result.problem,
+        ...(result.detail ? { detail: result.detail } : {}),
+        ...(result.outage ? { outage: true } : {}),
+      };
     }
     return { problem: null };
   } catch (error) {
@@ -94,6 +110,7 @@ async function runJob(job: AiJob): Promise<JobRunResult> {
       problem: classified.problem,
       ...(classified.detail ? { detail: classified.detail } : {}),
       transport: classified.transport,
+      ...(classified.outage || classified.transport ? { outage: true } : {}),
     };
   }
 }
@@ -117,6 +134,7 @@ export class AiPipeline {
   private sessionId: string | null = null;
   private problem: AiProblem | null = null;
   private stopped = false;
+  private hardStop = false;
   private readonly online = () => this.retryNow();
   private readonly visible = () => {
     if (typeof document === "undefined" || document.visibilityState === "visible") this.retryNow();
@@ -149,7 +167,7 @@ export class AiPipeline {
 
   /** Resumes waiting work immediately (e.g. after a pending answer was flushed). */
   resume(): void {
-    this.retryNow();
+    this.retryNow(true);
   }
 
   /** Finishes what is running and stops retrying; the caller takes over what is still waiting. */
@@ -175,8 +193,10 @@ export class AiPipeline {
     }
   }
 
-  private retryNow() {
+  private retryNow(force = false) {
     if (this.stopped) return;
+    if (this.hardStop && !force) return;
+    this.hardStop = false;
     clearTimeout(this.retry);
     this.retry = undefined;
     this.restUntil = 0;
@@ -186,12 +206,20 @@ export class AiPipeline {
     this.queue = this.queue.then(() => this.catchUp(sessionId)).catch(reportQueueError);
   }
 
+  private stopHard(problem: AiProblem) {
+    this.problem = problem;
+    this.hardStop = true;
+    this.restUntil = Number.POSITIVE_INFINITY;
+    clearTimeout(this.retry);
+    this.retry = undefined;
+    this.onProblem(problem);
+  }
+
   private async process(job: AiJob): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.hardStop) return;
     if (Date.now() < this.restUntil) return; // Already persisted; catchUp will pick it up.
     if (jobOwnerMismatch(job)) {
-      this.problem = "owner";
-      this.onProblem("owner");
+      this.stopHard("owner");
       this.onDone();
       return;
     }
@@ -224,14 +252,12 @@ export class AiPipeline {
     }
     const result = outcome.value;
     if (result.problem === "permanent") {
-      this.problem = "permanent";
-      this.onProblem("permanent");
+      this.stopHard("permanent");
       this.onDone();
       return;
     }
     if (result.problem === "auth") {
-      this.problem = "auth";
-      this.onProblem("auth");
+      this.stopHard("auth");
       this.onDone();
       return;
     }
@@ -241,7 +267,7 @@ export class AiPipeline {
   }
 
   private rest(sessionId: string, problem: AiProblem | null) {
-    if (this.stopped) return;
+    if (this.stopped || this.hardStop) return;
     this.failures++;
     if (problem) this.problem = problem;
     const delay = retryDelay(problem ?? "failed", this.failures);
@@ -250,25 +276,25 @@ export class AiPipeline {
     clearTimeout(this.retry);
     if (!isOnline()) return; // The online listener resumes; never loop while offline.
     this.retry = setTimeout(() => {
-      if (this.stopped) return;
+      if (this.stopped || this.hardStop) return;
       this.queue = this.queue.then(() => this.catchUp(sessionId)).catch(reportQueueError);
     }, delay);
   }
 
   private async catchUp(sessionId: string) {
-    if (this.stopped) return;
+    if (this.stopped || this.hardStop) return;
     this.restUntil = 0;
     const result = await runWaitingJobs(sessionId, this.onDone);
+    if (this.stopped || this.hardStop) {
+      this.onDone();
+      return;
+    }
     if (result.left === 0) this.recovered();
     else if (result.problem === "permanent" || result.problem === "auth") {
-      this.problem = result.problem;
-      this.onProblem(result.problem);
-      clearTimeout(this.retry);
-    } else if (result.offline || result.owner) {
-      if (result.owner) {
-        this.problem = "owner";
-        this.onProblem("owner");
-      }
+      this.stopHard(result.problem);
+    } else if (result.owner) {
+      this.stopHard("owner");
+    } else if (result.offline) {
       clearTimeout(this.retry);
     } else if (result.problem) this.rest(sessionId, result.problem);
     else if (result.busy || result.waiting) this.rest(sessionId, null);
@@ -281,6 +307,7 @@ export class AiPipeline {
     this.failures = 0;
     this.problem = null;
     this.restUntil = 0;
+    this.hardStop = false;
     this.onProblem(null);
   }
 }
@@ -383,7 +410,7 @@ export async function runWaitingJobs(
         auth = true;
         break;
       }
-      if (result.transport) {
+      if (result.transport || result.outage) {
         await saveJob({ ...job, attempts, lastProblem: "failed" });
         lastProblem = "failed";
         // An outage stops the queue: later jobs keep their ordering and attempts.
