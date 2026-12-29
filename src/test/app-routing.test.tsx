@@ -14,4 +14,18 @@ describe("App routing", () => {
 
     expect(matches.at(-1)?.routeId).not.toBe(rootRouteId);
   });
+
+  it("still matches the auth, recording, session list and review routes", () => {
+    const router = createRouter({ routeTree, context: { queryClient: new QueryClient() } });
+    const cases: [string, string][] = [
+      ["/auth", "/auth"],
+      ["/record", "/_authenticated/record"],
+      ["/sessions", "/_authenticated/sessions/"],
+      ["/sessions/11111111-1111-4111-8111-111111111111", "/_authenticated/sessions/$sessionId"],
+    ];
+    for (const [path, routeId] of cases) {
+      const matches = router.matchRoutes(path);
+      expect(matches.at(-1)?.routeId, path).toBe(routeId);
+    }
+  });
 });

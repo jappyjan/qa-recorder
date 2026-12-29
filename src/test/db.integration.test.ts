@@ -1,8 +1,10 @@
 // @vitest-environment node
+import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createSessionCookieForTest } from "./test-helpers";
 import * as data from "@/lib/data.server";
@@ -10,11 +12,13 @@ import { closeDb, ensureSchema, getSql } from "@/lib/db.server";
 import {
   ANALYST_PROMPT,
   ANALYST_PROMPT_NO_LOGS,
+  SAME_PROMPT,
   SUMMARY_PROMPT,
   SUMMARY_PROMPT_NO_LOGS,
 } from "@/lib/ai-prompts";
 import { handleFileApi, handleTusRequest } from "@/lib/files.server";
 import { handleIngestRequest, resetIngestRateLimitsForTest } from "@/lib/ingest.server";
+import { MIGRATIONS } from "@/lib/migrations.server";
 import * as logs from "@/lib/logs.server";
 import { INGEST_PREAUTH_IP_RATE_LIMIT, MAX_SESSION_LOG_BYTES } from "@/lib/log-schema";
 import { logChunkPath, removeSessionDirectory, writeRecordingFile } from "@/lib/storage.server";
@@ -26,6 +30,38 @@ const suffix = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
 const USER_A = `it-user-a-${suffix}`;
 const USER_B = `it-user-b-${suffix}`;
 let recordings = "";
+
+function chatReply(value: unknown) {
+  return Response.json({
+    choices: [{ message: { content: JSON.stringify(value) }, finish_reason: "stop" }],
+    usage: { prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 10, completion_tokens: 5 },
+  });
+}
+
+function systemOf(init?: RequestInit): string {
+  const body = JSON.parse(String(init?.body ?? "{}")) as {
+    messages?: { content?: unknown }[];
+  };
+  const content = body.messages?.[0]?.content;
+  return typeof content === "string" ? content : "";
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("Timed out waiting for condition");
+}
 
 run("Postgres data layer (TEST_DATABASE_URL)", () => {
   beforeAll(async () => {
@@ -56,6 +92,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       WHERE table_schema = 'public' ORDER BY table_name
     `;
     expect(tables.map((t) => t.table_name)).toEqual([
+      "ai_requests",
       "ingest_tokens",
       "issue_exports",
       "issue_sightings",
@@ -80,6 +117,8 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       "0001_initial_schema",
       "0002_linear_settings",
       "0002_mcp_oauth",
+      "0002_offline_idempotency",
+      "0003_ai_request_claim_token",
       "0003_drop_mcp_tokens",
       "0004_session_logs",
       "0005_log_issue_links",
@@ -87,12 +126,125 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       "0007_session_clock_revision",
       "0008_voice_answer_revisions",
     ]);
+    const claimColumns = await sql<{ column_name: string }[]>`
+      SELECT column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'ai_requests'
+        AND column_name = 'claim_token'
+    `;
+    expect(claimColumns).toHaveLength(1);
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
       WHERE relname IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'public')
         AND relnamespace = 'public'::regnamespace AND relkind = 'r'
     `;
     expect(rls.every((row) => row.relrowsecurity === false)).toBe(true);
+  });
+
+  it("migrates fresh, 0001-only and old-0002 databases to ai_requests.claim_token", async () => {
+    const baseUrl = new URL(TEST_URL!);
+    const adminUrl = new URL(baseUrl);
+    adminUrl.pathname = "/postgres";
+    const admin = postgres(adminUrl.toString(), { max: 1, onnotice: () => undefined });
+    const suffix = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    const names = {
+      fresh: `snag_mig_fresh_${suffix}`,
+      base: `snag_mig_base_${suffix}`,
+      old: `snag_mig_old_${suffix}`,
+    };
+    const scenarioUrl = (name: string) => {
+      const url = new URL(baseUrl);
+      url.pathname = `/${name}`;
+      return url.toString();
+    };
+    const createDatabase = async (name: string) => {
+      await admin.unsafe(`CREATE DATABASE "${name}"`);
+    };
+    const seed = async (name: string, migrations: { id: string; sql: string }[]) => {
+      const connection = postgres(scenarioUrl(name), { max: 1, onnotice: () => undefined });
+      await connection.unsafe(`
+        CREATE TABLE schema_migrations (
+          id text PRIMARY KEY,
+          applied_at timestamptz NOT NULL DEFAULT now()
+        );
+      `);
+      for (const migration of migrations) {
+        await connection.unsafe(migration.sql);
+        await connection`INSERT INTO schema_migrations (id) VALUES (${migration.id})`;
+      }
+      await connection.end({ timeout: 5 });
+    };
+    try {
+      for (const name of Object.values(names)) await createDatabase(name);
+      await seed(names.base, [MIGRATIONS[0]!]);
+      const old0002 = MIGRATIONS[1]!.sql.replace(/^\s*claim_token[^\n]*\n/m, "");
+      expect(old0002).not.toContain("claim_token");
+      await seed(names.old, [MIGRATIONS[0]!, { id: MIGRATIONS[1]!.id, sql: old0002 }]);
+
+      const oldSeed = postgres(scenarioUrl(names.old), { max: 1, onnotice: () => undefined });
+      const before = await oldSeed<{ column_name: string }[]>`
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'ai_requests'
+          AND column_name = 'claim_token'
+      `;
+      expect(before).toHaveLength(0);
+      await oldSeed.end({ timeout: 5 });
+
+      for (const [scenario, name] of Object.entries(names)) {
+        process.env["DATABASE_URL"] = scenarioUrl(name);
+        await closeDb();
+        await ensureSchema();
+        const sql = await getSql();
+        const columns = await sql<
+          { column_name: string; is_nullable: string; column_default: string | null }[]
+        >`
+          SELECT column_name, is_nullable, column_default
+          FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'ai_requests'
+            AND column_name = 'claim_token'
+        `;
+        expect(columns, scenario).toHaveLength(1);
+        expect(columns[0]?.is_nullable, scenario).toBe("NO");
+        expect(columns[0]?.column_default, scenario).toContain("gen_random_uuid");
+        const logTables = await sql<{ table_name: string }[]>`
+          SELECT table_name FROM information_schema.tables
+          WHERE table_schema = 'public'
+            AND table_name IN ('ingest_tokens', 'log_chunks', 'session_clock', 'log_issue_links')
+          ORDER BY table_name
+        `;
+        expect(
+          logTables.map((row) => row.table_name),
+          scenario,
+        ).toEqual(["ingest_tokens", "log_chunks", "log_issue_links", "session_clock"]);
+        const applied = await sql<{ id: string }[]>`
+          SELECT id FROM schema_migrations ORDER BY id
+        `;
+        expect(
+          applied.map((row) => row.id),
+          scenario,
+        ).toEqual([
+          "0001_initial_schema",
+          "0002_linear_settings",
+          "0002_mcp_oauth",
+          "0002_offline_idempotency",
+          "0003_ai_request_claim_token",
+          "0003_drop_mcp_tokens",
+          "0004_session_logs",
+          "0005_log_issue_links",
+          "0006_session_logs_ai_opt_in",
+          "0007_session_clock_revision",
+          "0008_voice_answer_revisions",
+        ]);
+        await closeDb();
+      }
+    } finally {
+      await closeDb();
+      process.env["DATABASE_URL"] = TEST_URL;
+      await ensureSchema();
+      for (const name of Object.values(names)) {
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => undefined);
+      }
+      await admin.end({ timeout: 5 });
+    }
   });
 
   it("scopes sessions, issues and sightings to their owner", async () => {
@@ -1993,6 +2145,984 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       expect(Number(usage[0]?.ai_cost_usd)).toBeGreaterThan(0);
       expect(issue.id).toBeTruthy();
     } finally {
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("accepts client session ids and replays markers, issues and transcripts exactly once", async () => {
+    const sql = await getSql();
+    const clientId = randomUUID();
+    const first = await data.createSessionRecord(USER_A, {
+      id: clientId,
+      title: "Offline session",
+      brief: "brief",
+      language: "nl",
+      surface: "window",
+    });
+    expect(first).toBe(clientId);
+    const replay = await data.createSessionRecord(USER_A, {
+      id: clientId,
+      title: "Changed",
+      brief: "changed",
+      language: "en",
+      surface: "monitor",
+    });
+    expect(replay).toBe(clientId);
+    expect(await data.getSession(USER_A, clientId)).toMatchObject({
+      title: "Offline session",
+      brief: "brief",
+      language: "nl",
+      surface: "window",
+    });
+    await expect(
+      data.createSessionRecord(USER_B, {
+        id: clientId,
+        title: "Hijack",
+        brief: "",
+        language: "en",
+        surface: null,
+      }),
+    ).rejects.toMatchObject({ statusCode: 404 });
+    const generated = await data.createSessionRecord(USER_A, {
+      title: "Online",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    expect(generated).not.toBe(clientId);
+
+    const markerKey = randomUUID();
+    const marker1 = await data.addMarkerRecord(USER_A, clientId, 1000, markerKey);
+    const marker2 = await data.addMarkerRecord(USER_A, clientId, 2000, markerKey);
+    expect(marker2).toBe(marker1);
+    const marker3 = await data.addMarkerRecord(USER_A, clientId, 3000, randomUUID());
+    expect(marker3).not.toBe(marker1);
+    const markers = await sql<{ at_ms: number }[]>`
+      SELECT at_ms FROM markers WHERE session_id = ${clientId}::uuid ORDER BY at_ms
+    `;
+    expect(markers.map((row) => row.at_ms)).toEqual([1000, 3000]);
+    await expect(data.addMarkerRecord(USER_B, clientId, 1, randomUUID())).rejects.toMatchObject({
+      statusCode: 404,
+    });
+
+    const issueKey = randomUUID();
+    const issue1 = await data.createIssueRecord(USER_A, {
+      sessionId: clientId,
+      title: "First",
+      clientKey: issueKey,
+    });
+    const issue2 = await data.createIssueRecord(USER_A, {
+      sessionId: clientId,
+      title: "Overwrite",
+      clientKey: issueKey,
+    });
+    expect(issue2.id).toBe(issue1.id);
+    expect(issue2.title).toBe("First");
+    const issueRows = await sql`SELECT id FROM issues WHERE session_id = ${clientId}::uuid`;
+    expect(issueRows).toHaveLength(1);
+    await expect(
+      data.createIssueRecord(USER_B, {
+        sessionId: clientId,
+        title: "Hijack",
+        clientKey: randomUUID(),
+      }),
+    ).rejects.toMatchObject({ statusCode: 404 });
+
+    const transcriptKey = randomUUID();
+    await data.insertTranscriptSegment(USER_A, clientId, {
+      startMs: 0,
+      endMs: 500,
+      text: "hello",
+      clientKey: transcriptKey,
+    });
+    await data.insertTranscriptSegment(USER_A, clientId, {
+      startMs: 0,
+      endMs: 500,
+      text: "hello again",
+      clientKey: transcriptKey,
+    });
+    await data.insertTranscriptSegment(USER_A, clientId, {
+      startMs: 600,
+      endMs: 900,
+      text: "second",
+      clientKey: randomUUID(),
+    });
+    const segments = await sql<{ text: string }[]>`
+      SELECT text FROM transcript_segments
+      WHERE session_id = ${clientId}::uuid ORDER BY start_ms
+    `;
+    expect(segments.map((row) => row.text)).toEqual(["hello", "second"]);
+    await expect(
+      data.insertTranscriptSegment(USER_B, clientId, {
+        startMs: 0,
+        endMs: 1,
+        text: "no",
+        clientKey: randomUUID(),
+      }),
+    ).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it("claims transcriptions before DeepSeek, replays empty and non-empty results and handles busy/stale claims", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const href = String(url);
+      if (href.endsWith("/v1/tools/asr"))
+        return Response.json({ text: "Hello there", duration_ms: 1200 });
+      throw new Error(`unexpected fetch ${href}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { transcribeSpeechForUser } = await import("@/lib/ai.server");
+      const sessionId = await data.createSessionRecord(USER_A, {
+        title: "Transcribe",
+        brief: "",
+        language: "en",
+        surface: null,
+      });
+      const key = randomUUID();
+      const audio = new Blob(["wav"], { type: "audio/wav" });
+      const first = await transcribeSpeechForUser(USER_A, {
+        sessionId,
+        startMs: 100,
+        endMs: 900,
+        audio,
+        clientKey: key,
+      });
+      expect(first).toEqual({ ok: true, text: "Hello there" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const sessionAfterFirst = await data.getSession(USER_A, sessionId);
+
+      const replay = await transcribeSpeechForUser(USER_A, {
+        sessionId,
+        startMs: 100,
+        endMs: 900,
+        audio,
+        clientKey: key,
+      });
+      expect(replay).toEqual({ ok: true, text: "Hello there" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const sessionAfterReplay = await data.getSession(USER_A, sessionId);
+      expect(sessionAfterReplay?.ai_speech_ms).toBe(sessionAfterFirst?.ai_speech_ms);
+      expect(sessionAfterReplay?.ai_cost_usd).toBeCloseTo(sessionAfterFirst?.ai_cost_usd ?? 0, 6);
+      const sql = await getSql();
+      const segments =
+        await sql`SELECT id FROM transcript_segments WHERE session_id = ${sessionId}::uuid`;
+      expect(segments).toHaveLength(1);
+
+      // An empty transcript is still remembered as done and replayed without another call.
+      fetchMock.mockResolvedValueOnce(Response.json({ text: "", duration_ms: 200 }));
+      const emptyKey = randomUUID();
+      expect(
+        await transcribeSpeechForUser(USER_A, {
+          sessionId,
+          startMs: 1000,
+          endMs: 1100,
+          audio,
+          clientKey: emptyKey,
+        }),
+      ).toEqual({ ok: true, text: "" });
+      expect(
+        await transcribeSpeechForUser(USER_A, {
+          sessionId,
+          startMs: 1000,
+          endMs: 1100,
+          audio,
+          clientKey: emptyKey,
+        }),
+      ).toEqual({ ok: true, text: "" });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Another user or a missing session is a 404 before DeepSeek is called.
+      await expect(
+        transcribeSpeechForUser(USER_B, {
+          sessionId,
+          startMs: 0,
+          endMs: 10,
+          audio,
+          clientKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ statusCode: 404 });
+      await expect(
+        transcribeSpeechForUser(USER_A, {
+          sessionId: randomUUID(),
+          startMs: 0,
+          endMs: 10,
+          audio,
+          clientKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ statusCode: 404 });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // A failed DeepSeek call releases the claim so the same key can be retried.
+      fetchMock.mockResolvedValueOnce(new Response("balance", { status: 402 }));
+      const retryKey = randomUUID();
+      const failed = await transcribeSpeechForUser(USER_A, {
+        sessionId,
+        startMs: 2000,
+        endMs: 2100,
+        audio,
+        clientKey: retryKey,
+      });
+      expect(failed).toEqual({ ok: false, problem: "balance" });
+      expect(
+        (
+          await sql`SELECT id FROM ai_requests WHERE session_id = ${sessionId}::uuid AND client_key = ${retryKey}::uuid`
+        ).length,
+      ).toBe(0);
+      fetchMock.mockResolvedValueOnce(Response.json({ text: "After retry", duration_ms: 800 }));
+      expect(
+        await transcribeSpeechForUser(USER_A, {
+          sessionId,
+          startMs: 2000,
+          endMs: 2100,
+          audio,
+          clientKey: retryKey,
+        }),
+      ).toEqual({ ok: true, text: "After retry" });
+
+      // A fresh running claim is busy; a stale one (>15 min) is reclaimed.
+      const busyKey = randomUUID();
+      await sql`
+        INSERT INTO ai_requests (session_id, client_key, kind, status, started_at)
+        VALUES (${sessionId}::uuid, ${busyKey}::uuid, 'transcribe', 'running', now())
+      `;
+      const callsBeforeBusy = fetchMock.mock.calls.length;
+      expect(
+        await transcribeSpeechForUser(USER_A, {
+          sessionId,
+          startMs: 3000,
+          endMs: 3100,
+          audio,
+          clientKey: busyKey,
+        }),
+      ).toEqual({ ok: false, problem: "busy" });
+      expect(fetchMock).toHaveBeenCalledTimes(callsBeforeBusy);
+
+      await sql`
+        UPDATE ai_requests SET started_at = now() - interval '16 minutes'
+        WHERE session_id = ${sessionId}::uuid AND client_key = ${busyKey}::uuid
+      `;
+      const gated = deferred<Response>();
+      fetchMock.mockImplementationOnce(() => gated.promise);
+      const reclaimed = transcribeSpeechForUser(USER_A, {
+        sessionId,
+        startMs: 3000,
+        endMs: 3100,
+        audio,
+        clientKey: busyKey,
+      });
+      await waitFor(() => fetchMock.mock.calls.length >= callsBeforeBusy + 1);
+      gated.resolve(Response.json({ text: "Reclaimed", duration_ms: 500 }));
+      expect(await reclaimed).toEqual({ ok: true, text: "Reclaimed" });
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("replays checks without duplicate cost, returns busy for concurrent claims, stores deterministic screenshots and rolls back failed mutations", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const sql = await getSql();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let analysis: unknown = {
+      findings: [
+        {
+          title: "Broken button",
+          description: "does nothing",
+          type: "functional",
+          severity: "high",
+          confidence: 0.9,
+          region: null,
+          question: "Is it broken?",
+          same_as: null,
+        },
+      ],
+      answers: [],
+    };
+    const gate = { current: null as ReturnType<typeof deferred<Response>> | null };
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const href = String(url);
+      if (!href.endsWith("/chat/completions")) throw new Error(`unexpected fetch ${href}`);
+      if (gate.current) {
+        const pending = gate.current;
+        gate.current = null;
+        return pending.promise;
+      }
+      const system = systemOf(init);
+      if (system === ANALYST_PROMPT_NO_LOGS) return chatReply(analysis);
+      if (system === SAME_PROMPT) return chatReply({ same_as: "I1" });
+      if (system === SUMMARY_PROMPT_NO_LOGS)
+        return chatReply({ summary: "Summary text", merge: [] });
+      throw new Error("unexpected prompt");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { checkMomentForUser } = await import("@/lib/ai.server");
+      const sessionId = await data.createSessionRecord(USER_A, {
+        title: "Check idempotency",
+        brief: "",
+        language: "en",
+        surface: null,
+      });
+      const key = randomUUID();
+      const full = new Blob(["jpeg"], { type: "image/jpeg" });
+      const first = await checkMomentForUser(USER_A, {
+        sessionId,
+        trigger: "picture",
+        atMs: 1000,
+        full,
+        crop: null,
+        cropRegion: null,
+        clientKey: key,
+      });
+      expect(first).toEqual({ ok: true });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const afterFirst = await data.getSession(USER_A, sessionId);
+      expect(afterFirst?.ai_checks).toBe(1);
+      const bundle = await data.getSessionBundle(USER_A, sessionId);
+      expect(bundle?.issues).toHaveLength(1);
+      const screenshotPath = `${sessionId}/shots/${key}.jpg`;
+      expect(bundle?.issues[0]?.screenshot_path).toBe(screenshotPath);
+      await expect(access(join(recordings, screenshotPath))).resolves.toBeUndefined();
+      const issueCount = bundle?.issues.length ?? 0;
+
+      const replay = await checkMomentForUser(USER_A, {
+        sessionId,
+        trigger: "picture",
+        atMs: 1000,
+        full,
+        crop: null,
+        cropRegion: null,
+        clientKey: key,
+      });
+      expect(replay).toEqual({ ok: true });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect((await data.getSession(USER_A, sessionId))?.ai_checks).toBe(1);
+      expect((await data.getSessionBundle(USER_A, sessionId))?.issues).toHaveLength(issueCount);
+
+      // Busy while a fresh claim for the same key is running.
+      const busyKey = randomUUID();
+      const pendingCheck = deferred<Response>();
+      gate.current = pendingCheck;
+      const running = checkMomentForUser(USER_A, {
+        sessionId,
+        trigger: "picture",
+        atMs: 2000,
+        full,
+        crop: null,
+        cropRegion: null,
+        clientKey: busyKey,
+      });
+      await waitFor(() => gate.current === null && fetchMock.mock.calls.length === 2);
+      const callsWhileBusy = fetchMock.mock.calls.length;
+      expect(
+        await checkMomentForUser(USER_A, {
+          sessionId,
+          trigger: "picture",
+          atMs: 2000,
+          full,
+          crop: null,
+          cropRegion: null,
+          clientKey: busyKey,
+        }),
+      ).toEqual({ ok: false, problem: "busy" });
+      expect(fetchMock).toHaveBeenCalledTimes(callsWhileBusy);
+      pendingCheck.resolve(chatReply({ findings: [], answers: [] }));
+      expect(await running).toEqual({ ok: true });
+
+      // Non-owner and missing session are 404 before DeepSeek.
+      await expect(
+        checkMomentForUser(USER_B, {
+          sessionId,
+          trigger: "picture",
+          atMs: 3000,
+          full,
+          crop: null,
+          cropRegion: null,
+          clientKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ statusCode: 404 });
+      await expect(
+        checkMomentForUser(USER_A, {
+          sessionId: randomUUID(),
+          trigger: "picture",
+          atMs: 3000,
+          full,
+          crop: null,
+          cropRegion: null,
+          clientKey: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ statusCode: 404 });
+
+      // Rollback: an earlier finding in the same transaction disappears when a
+      // later confirmation's invalid question candidate throws.
+      const rollbackSession = await data.createSessionRecord(USER_A, {
+        title: "Rollback check",
+        brief: "",
+        language: "en",
+        surface: null,
+      });
+      const questionRows = await sql<{ id: string }[]>`
+        INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+        VALUES (${rollbackSession}::uuid, 'Broken dialog?',
+          ${sql.json({ title: "", source: "speech" })}, 500, NULL, NULL)
+        RETURNING id
+      `;
+      const rollbackQuestion = questionRows[0]!.id;
+      const rollbackKey = randomUUID();
+      analysis = {
+        findings: [
+          {
+            title: "Should roll back",
+            description: "first finding in the transaction",
+            type: "functional",
+            severity: "medium",
+            confidence: 0.9,
+            region: null,
+            question: "",
+            same_as: null,
+          },
+          {
+            title: "Broken dialog",
+            description: "confirms the bad question",
+            type: "functional",
+            severity: "high",
+            confidence: 0.9,
+            region: null,
+            question: "",
+            same_as: "Q1",
+          },
+        ],
+        answers: [],
+      };
+      const failed = await checkMomentForUser(USER_A, {
+        sessionId: rollbackSession,
+        trigger: "picture",
+        atMs: 500,
+        full,
+        crop: null,
+        cropRegion: null,
+        clientKey: rollbackKey,
+      });
+      expect(failed).toEqual({
+        ok: false,
+        problem: "permanent",
+        detail: "This check has invalid data and could not be saved.",
+      });
+      expect((await data.getSessionBundle(USER_A, rollbackSession))?.issues).toHaveLength(0);
+      const stillOpen = await sql<{ status: string; answer: string; issue_id: string | null }[]>`
+        SELECT status, answer, issue_id FROM questions WHERE id = ${rollbackQuestion}::uuid
+      `;
+      expect(stillOpen[0]).toEqual({ status: "open", answer: "", issue_id: null });
+      expect(
+        (
+          await sql`SELECT id FROM ai_requests WHERE session_id = ${rollbackSession}::uuid AND client_key = ${rollbackKey}::uuid`
+        ).length,
+      ).toBe(0);
+
+      // After fixing the question, the same key retries and succeeds.
+      await sql`
+        UPDATE questions SET candidate = ${sql.json({
+          title: "Broken dialog",
+          description: "",
+          type: "functional",
+          severity: "high",
+          confidence: 0.5,
+          source: "speech",
+          quote: "q",
+        })}
+        WHERE id = ${rollbackQuestion}::uuid
+      `;
+      const retried = await checkMomentForUser(USER_A, {
+        sessionId: rollbackSession,
+        trigger: "picture",
+        atMs: 500,
+        full,
+        crop: null,
+        cropRegion: null,
+        clientKey: rollbackKey,
+      });
+      expect(retried).toEqual({ ok: true });
+      const fixed = await data.getSessionBundle(USER_A, rollbackSession);
+      expect(fixed?.questions.find((q) => q.id === rollbackQuestion)?.status).toBe("yes");
+    } finally {
+      errorSpy.mockRestore();
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("serializes concurrent question answers, returns canonical replays and rolls back failures", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const sql = await getSql();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const gate = deferred<Response>();
+    let sameCalls = 0;
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const href = String(url);
+      if (!href.endsWith("/chat/completions")) throw new Error(`unexpected fetch ${href}`);
+      if (systemOf(init) !== SAME_PROMPT) throw new Error("unexpected prompt");
+      sameCalls++;
+      return gate.promise;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { answerQuestionForUser } = await import("@/lib/ai.server");
+      const sessionId = await data.createSessionRecord(USER_A, {
+        title: "Answer concurrency",
+        brief: "",
+        language: "en",
+        surface: null,
+      });
+      const existing = await data.createIssueRecord(USER_A, {
+        sessionId,
+        title: "Broken button",
+        description: "details",
+        source: "picture",
+        severity: "high",
+        type: "functional",
+        atMs: 100,
+      });
+      const insertQuestion = async (candidate: unknown, title = "Is this broken?") => {
+        const rows = await sql<{ id: string }[]>`
+          INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+          VALUES (${sessionId}::uuid, ${title}, ${sql.json(candidate as never)}, 100, NULL, NULL)
+          RETURNING id
+        `;
+        return rows[0]!.id;
+      };
+      const validCandidate = {
+        title: "Broken button",
+        description: "details",
+        type: "functional",
+        severity: "high",
+        confidence: 0.5,
+        source: "picture",
+        quote: "q",
+      };
+      const questionId = await insertQuestion(validCandidate);
+
+      const first = answerQuestionForUser(USER_A, questionId, "yes");
+      const second = answerQuestionForUser(USER_A, questionId, "yes");
+      await waitFor(() => sameCalls === 1);
+      gate.resolve(chatReply({ same_as: "I1" }));
+      const [one, two] = await Promise.all([first, second]);
+      expect(sameCalls).toBe(1);
+      expect([one.replayed, two.replayed].sort()).toEqual([false, true]);
+      expect(one).toMatchObject({ questionId, status: "yes", issueId: existing.id });
+      expect(two).toMatchObject({ questionId, status: "yes", issueId: existing.id });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const stored = await sql<{ status: string; issue_id: string | null }[]>`
+        SELECT status, issue_id FROM questions WHERE id = ${questionId}::uuid
+      `;
+      expect(stored[0]).toEqual({ status: "yes", issue_id: existing.id });
+      const sightings = await sql`
+        SELECT id FROM issue_sightings WHERE issue_id = ${existing.id}::uuid
+      `;
+      expect(sightings).toHaveLength(1);
+
+      // Replaying a different verdict does not overwrite the stored answer.
+      const replay = await answerQuestionForUser(USER_A, questionId, "no");
+      expect(replay).toEqual({
+        questionId,
+        status: "yes",
+        issueId: existing.id,
+        replayed: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // A missing question or another user's question is 404.
+      await expect(answerQuestionForUser(USER_A, randomUUID(), "yes")).rejects.toMatchObject({
+        statusCode: 404,
+      });
+      const otherQuestion = await insertQuestion(validCandidate);
+      await expect(answerQuestionForUser(USER_B, otherQuestion, "yes")).rejects.toMatchObject({
+        statusCode: 404,
+      });
+
+      // A failure inside the answer transaction rolls the claim back to open,
+      // and the same question can be answered again after its candidate is fixed.
+      const badQuestion = await insertQuestion({ title: "" });
+      await expect(answerQuestionForUser(USER_A, badQuestion, "yes")).rejects.toThrow();
+      const open = await sql<{ status: string; answer: string; issue_id: string | null }[]>`
+        SELECT status, answer, issue_id FROM questions WHERE id = ${badQuestion}::uuid
+      `;
+      expect(open[0]).toEqual({ status: "open", answer: "", issue_id: null });
+      const badIssues = await sql`
+        SELECT id FROM issues WHERE session_id = ${sessionId}::uuid AND title = ''
+      `;
+      expect(badIssues).toHaveLength(0);
+
+      await sql`
+        UPDATE questions SET candidate = ${sql.json(validCandidate as never)}
+        WHERE id = ${badQuestion}::uuid
+      `;
+      const fixed = await answerQuestionForUser(USER_A, badQuestion, "no");
+      expect(fixed).toEqual({
+        questionId: badQuestion,
+        status: "no",
+        issueId: null,
+        replayed: false,
+      });
+    } finally {
+      errorSpy.mockRestore();
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("records AI usage on the transaction connection so five concurrent answers cannot deadlock the pool", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const sql = await getSql();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let sameCalls = 0;
+    const gate = deferred<void>();
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const href = String(url);
+      if (!href.endsWith("/chat/completions")) throw new Error(`unexpected fetch ${href}`);
+      if (systemOf(init) !== SAME_PROMPT) throw new Error("unexpected prompt");
+      sameCalls++;
+      if (sameCalls === 5) gate.resolve();
+      await gate.promise;
+      return chatReply({ same_as: "I1" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { answerQuestionForUser } = await import("@/lib/ai.server");
+      const validCandidate = {
+        title: "Broken button",
+        description: "details",
+        type: "functional",
+        severity: "high",
+        confidence: 0.5,
+        source: "picture",
+        quote: "q",
+      };
+      const cases: { sessionId: string; issueId: string; questionId: string }[] = [];
+      for (let index = 0; index < 5; index++) {
+        const sessionId = await data.createSessionRecord(USER_A, {
+          title: `Pool concurrency ${index}`,
+          brief: "",
+          language: "en",
+          surface: null,
+        });
+        const issue = await data.createIssueRecord(USER_A, {
+          sessionId,
+          title: "Broken button",
+          description: "details",
+          source: "picture",
+          severity: "high",
+          type: "functional",
+          atMs: 100,
+        });
+        const rows = await sql<{ id: string }[]>`
+          INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+          VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(validCandidate as never)}, 100, NULL, NULL)
+          RETURNING id
+        `;
+        cases.push({ sessionId, issueId: issue.id, questionId: rows[0]!.id });
+      }
+
+      const pending = cases.map((entry) => answerQuestionForUser(USER_A, entry.questionId, "yes"));
+      await waitFor(() => sameCalls === 5, 3000);
+      gate.resolve();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const results = await Promise.race([
+        Promise.all(pending),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("deadlocked: concurrent answers did not finish")),
+            6000,
+          );
+        }),
+      ]).finally(() => clearTimeout(timer));
+      expect(results).toHaveLength(5);
+      for (let index = 0; index < cases.length; index++) {
+        const entry = cases[index]!;
+        expect(results[index]).toMatchObject({
+          questionId: entry.questionId,
+          status: "yes",
+          issueId: entry.issueId,
+          replayed: false,
+        });
+        const session = await data.getSession(USER_A, entry.sessionId);
+        expect(session?.ai_checks).toBe(1);
+        expect(session?.ai_cost_usd ?? 0).toBeGreaterThan(0);
+      }
+    } finally {
+      errorSpy.mockRestore();
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("rolls back AI usage with the answer transaction when a later step fails", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const sql = await getSql();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const validCandidate = {
+      title: "Broken button",
+      description: "details",
+      type: "functional",
+      severity: "high",
+      confidence: 0.5,
+      source: "picture",
+      quote: "q",
+    };
+    let deleted = false;
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      if (!String(url).endsWith("/chat/completions")) throw new Error("unexpected fetch");
+      if (systemOf(init) !== SAME_PROMPT) throw new Error("unexpected prompt");
+      if (!deleted) {
+        deleted = true;
+        // Delete the matched issue after the transaction read it but before it writes a sighting.
+        await sql`DELETE FROM issues WHERE session_id = ${sessionId}::uuid`;
+      }
+      return chatReply({ same_as: "I1" });
+    });
+    const sessionId = await data.createSessionRecord(USER_A, {
+      title: "Usage rollback",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    await data.createIssueRecord(USER_A, {
+      sessionId,
+      title: "Broken button",
+      description: "details",
+      source: "picture",
+      severity: "high",
+      type: "functional",
+      atMs: 100,
+    });
+    const rows = await sql<{ id: string }[]>`
+      INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+      VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(validCandidate as never)}, 100, NULL, NULL)
+      RETURNING id
+    `;
+    const questionId = rows[0]!.id;
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { answerQuestionForUser } = await import("@/lib/ai.server");
+      await expect(answerQuestionForUser(USER_A, questionId, "yes")).rejects.toThrow(
+        /Issue not found/,
+      );
+      const session = await data.getSession(USER_A, sessionId);
+      expect(session?.ai_checks).toBe(0);
+      expect(session?.ai_cost_usd).toBe(0);
+      const question = await sql<{ status: string; answer: string; issue_id: string | null }[]>`
+        SELECT status, answer, issue_id FROM questions WHERE id = ${questionId}::uuid
+      `;
+      expect(question[0]).toEqual({ status: "open", answer: "", issue_id: null });
+    } finally {
+      errorSpy.mockRestore();
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("binds AI request complete/release to the claim token across stale takeovers", async () => {
+    const sql = await getSql();
+    const sessionId = await data.createSessionRecord(USER_A, {
+      title: "Claim token",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const key = randomUUID();
+    const first = await data.claimAiRequest(USER_A, sessionId, "summary", key);
+    expect(first.state).toBe("claimed");
+    if (first.state !== "claimed") throw new Error("expected first claim");
+    await sql`
+      UPDATE ai_requests SET started_at = now() - interval '16 minutes'
+      WHERE session_id = ${sessionId}::uuid AND client_key = ${key}::uuid
+    `;
+    const second = await data.claimAiRequest(USER_A, sessionId, "summary", key);
+    expect(second.state).toBe("claimed");
+    if (second.state !== "claimed") throw new Error("expected stale takeover");
+    expect(second.token).not.toBe(first.token);
+
+    // The old worker cannot complete or release the newer worker's claim.
+    await expect(
+      data.completeAiRequest(USER_A, sessionId, "summary", key, { summary: "old" }, first.token),
+    ).rejects.toThrow(/no longer running/);
+    await data.releaseAiRequest(USER_A, sessionId, "summary", key, first.token);
+    const stillRunning = await sql<{ status: string; claim_token: string }[]>`
+      SELECT status, claim_token FROM ai_requests
+      WHERE session_id = ${sessionId}::uuid AND client_key = ${key}::uuid
+    `;
+    expect(stillRunning).toHaveLength(1);
+    expect(stillRunning[0]?.status).toBe("running");
+    expect(stillRunning[0]?.claim_token).toBe(second.token);
+
+    await data.completeAiRequest(
+      USER_A,
+      sessionId,
+      "summary",
+      key,
+      { summary: "new" },
+      second.token,
+    );
+    expect(await data.claimAiRequest(USER_A, sessionId, "summary", key)).toEqual({
+      state: "done",
+      result: { summary: "new" },
+    });
+  });
+
+  it("replays summaries, serializes claims, rolls back merges/summary and releases failed claims", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const sql = await getSql();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let response: unknown = {
+      summary: "All done",
+      merge: [{ keep: "I1", drop: ["I2"] }],
+    };
+    const gate = { current: null as ReturnType<typeof deferred<Response>> | null };
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const href = String(url);
+      if (!href.endsWith("/chat/completions")) throw new Error(`unexpected fetch ${href}`);
+      if (systemOf(init) !== SUMMARY_PROMPT_NO_LOGS) throw new Error("unexpected prompt");
+      if (gate.current) {
+        const pending = gate.current;
+        gate.current = null;
+        return pending.promise;
+      }
+      return chatReply(response);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { summariseForUser } = await import("@/lib/ai.server");
+      const setupSession = async (title: string) => {
+        const sessionId = await data.createSessionRecord(USER_A, {
+          title,
+          brief: "",
+          language: "en",
+          surface: null,
+        });
+        const first = await data.createIssueRecord(USER_A, {
+          sessionId,
+          title: "Broken button",
+          source: "picture",
+          atMs: 100,
+        });
+        const second = await data.createIssueRecord(USER_A, {
+          sessionId,
+          title: "Broken button again",
+          source: "picture",
+          atMs: 200,
+        });
+        return { sessionId, first, second };
+      };
+
+      const { sessionId, first, second } = await setupSession("Summary idempotency");
+      const key = randomUUID();
+      expect(await summariseForUser(USER_A, sessionId, key)).toEqual({ ok: true });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const afterFirst = await data.getSession(USER_A, sessionId);
+      expect(afterFirst?.summary).toBe("All done");
+      expect(afterFirst?.ai_checks).toBe(1);
+      const merged = await data.getSessionBundle(USER_A, sessionId);
+      expect(merged?.issues.find((issue) => issue.id === second.id)?.status).toBe("merged");
+      expect(merged?.issues.find((issue) => issue.id === first.id)?.status).toBe("open");
+
+      const replay = await summariseForUser(USER_A, sessionId, key);
+      expect(replay).toEqual({ ok: true });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect((await data.getSession(USER_A, sessionId))?.ai_checks).toBe(1);
+
+      // Busy while a fresh summary claim is running.
+      const busySetup = await setupSession("Summary busy");
+      const busyKey = randomUUID();
+      const pendingSummary = deferred<Response>();
+      gate.current = pendingSummary;
+      const busyRun = summariseForUser(USER_A, busySetup.sessionId, busyKey);
+      await waitFor(() => gate.current === null && fetchMock.mock.calls.length === 2);
+      expect(await summariseForUser(USER_A, busySetup.sessionId, busyKey)).toEqual({
+        ok: false,
+        problem: "busy",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      pendingSummary.resolve(chatReply({ summary: "Busy run", merge: [] }));
+      expect(await busyRun).toEqual({ ok: true });
+
+      // A failed DeepSeek call releases the claim so the same key can be retried.
+      response = "bad";
+      fetchMock.mockResolvedValueOnce(new Response("balance", { status: 402 }));
+      const failedKey = randomUUID();
+      expect(await summariseForUser(USER_A, busySetup.sessionId, failedKey)).toEqual({
+        ok: false,
+        problem: "balance",
+      });
+      expect(
+        (
+          await sql`SELECT id FROM ai_requests WHERE session_id = ${busySetup.sessionId}::uuid AND client_key = ${failedKey}::uuid`
+        ).length,
+      ).toBe(0);
+      response = { summary: "After retry", merge: [] };
+      expect(await summariseForUser(USER_A, busySetup.sessionId, failedKey)).toEqual({ ok: true });
+      expect((await data.getSession(USER_A, busySetup.sessionId))?.summary).toBe("After retry");
+
+      // Non-owner and missing session are 404 before DeepSeek.
+      const callsBefore404 = fetchMock.mock.calls.length;
+      await expect(summariseForUser(USER_B, sessionId, randomUUID())).rejects.toMatchObject({
+        statusCode: 404,
+      });
+      await expect(summariseForUser(USER_A, randomUUID(), randomUUID())).rejects.toMatchObject({
+        statusCode: 404,
+      });
+      expect(fetchMock.mock.calls.length).toBe(callsBefore404);
+
+      // A forced failure while writing the summary rolls back the merge and mark-done.
+      await sql`
+        CREATE OR REPLACE FUNCTION snag_it_fail_summary() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.summary = 'Force rollback' THEN
+            RAISE EXCEPTION 'forced summary failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$
+      `;
+      await sql`DROP TRIGGER IF EXISTS snag_it_fail_summary ON sessions`;
+      await sql`
+        CREATE TRIGGER snag_it_fail_summary BEFORE UPDATE ON sessions
+        FOR EACH ROW EXECUTE FUNCTION snag_it_fail_summary()
+      `;
+      try {
+        const rollbackSetup = await setupSession("Summary rollback");
+        const rollbackKey = randomUUID();
+        response = {
+          summary: "Force rollback",
+          merge: [{ keep: "I1", drop: ["I2"] }],
+        };
+        expect(await summariseForUser(USER_A, rollbackSetup.sessionId, rollbackKey)).toEqual({
+          ok: false,
+          problem: "permanent",
+          detail: "The summary could not be saved.",
+        });
+        expect((await data.getSession(USER_A, rollbackSetup.sessionId))?.summary).toBeNull();
+        const afterRollback = await data.getSessionBundle(USER_A, rollbackSetup.sessionId);
+        expect(afterRollback?.issues.every((issue) => issue.status === "open")).toBe(true);
+        expect(
+          (
+            await sql`SELECT id FROM ai_requests WHERE session_id = ${rollbackSetup.sessionId}::uuid AND client_key = ${rollbackKey}::uuid`
+          ).length,
+        ).toBe(0);
+        response = { summary: "Recovered summary", merge: [] };
+        expect(await summariseForUser(USER_A, rollbackSetup.sessionId, rollbackKey)).toEqual({
+          ok: true,
+        });
+        expect((await data.getSession(USER_A, rollbackSetup.sessionId))?.summary).toBe(
+          "Recovered summary",
+        );
+      } finally {
+        await sql`DROP TRIGGER IF EXISTS snag_it_fail_summary ON sessions`;
+        await sql`DROP FUNCTION IF EXISTS snag_it_fail_summary()`;
+      }
+    } finally {
+      errorSpy.mockRestore();
       vi.unstubAllGlobals();
       delete process.env["DEEPSEEK_API_KEY"];
     }

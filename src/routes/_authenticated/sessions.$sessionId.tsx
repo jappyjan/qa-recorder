@@ -1,5 +1,11 @@
 import { useQuery, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
-import { createFileRoute, Link, notFound } from "@tanstack/react-router";
+import {
+  createFileRoute,
+  Link,
+  notFound,
+  useRouter,
+  type ErrorComponentProps,
+} from "@tanstack/react-router";
 import { Bookmark, Download, Plus, Send } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -22,7 +28,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { answerQuestion, summarise } from "@/lib/ai.functions";
+import { answerQuestion, summarise, type AiProblem } from "@/lib/ai.functions";
+import { isUnauthorizedError, notifyAuthExpired } from "@/lib/auth-errors";
 import {
   fileSlug,
   formatSize,
@@ -34,8 +41,15 @@ import {
   type Region,
 } from "@/lib/domain";
 import { getLogTicks, listLogIssueLinks, unlinkLogFromIssue } from "@/lib/log.functions";
-import { PROBLEM_TEXT, finishWaitingJobs } from "@/lib/recorder/ai-pipeline";
-import { countJobs } from "@/lib/recorder/local-store";
+import { discardFailedAiJobs, resetAiJobsForRetry } from "@/lib/recorder/ai-pipeline";
+import { createAiJobResumer, type AiJobResumer } from "@/lib/recorder/ai-resume";
+import { clearSummaryKey, countJobs, getOrCreateSummaryKey } from "@/lib/recorder/local-store";
+import { useRecovery } from "@/lib/recorder/use-recovery";
+import {
+  waitingChecksCanRetry,
+  waitingChecksMessage,
+  waitingChecksView,
+} from "@/lib/recorder/waiting-checks";
 import { downloadBlob } from "@/lib/report/download";
 import { markdownReport } from "@/lib/report/issue-text";
 import {
@@ -62,8 +76,66 @@ export const Route = createFileRoute("/_authenticated/sessions/$sessionId")({
   },
   head: ({ loaderData }) => ({ meta: [{ title: `${loaderData?.title ?? "Session"} — Snag` }] }),
   notFoundComponent: MissingSession,
+  errorComponent: SessionError,
   component: ReviewPage,
 });
+
+function SessionError({ reset }: ErrorComponentProps) {
+  const router = useRouter();
+  const { online, items, outbox } = useRecovery();
+  const pending = items.length + outbox.length;
+  const wasOffline = useRef(!online);
+
+  useEffect(() => {
+    if (!online) {
+      wasOffline.current = true;
+      return;
+    }
+    if (wasOffline.current) {
+      wasOffline.current = false;
+      void router.invalidate();
+      reset();
+    }
+  }, [online, reset, router]);
+
+  return (
+    <>
+      <AppHeader />
+      <main className="mx-auto max-w-5xl px-4 py-16 sm:px-6">
+        <h1 className="text-3xl font-semibold tracking-tight">
+          {online ? "This session couldn't load" : "This session needs a connection"}
+        </h1>
+        <p className="mt-3 max-w-xl text-muted-foreground">
+          {online
+            ? "The session couldn't be loaded right now. Please try again."
+            : "Review is online-only. Reconnect to load this session's recording, transcript and issues."}
+        </p>
+        <p className="mt-2 max-w-xl text-sm text-muted-foreground">
+          Anything saved on this device is safe in this browser
+          {pending > 0 ? ` (${pending} ${pending === 1 ? "item" : "items"} pending)` : ""}. Pending
+          recordings and changes stay visible in the band above and sync automatically when you are
+          online.
+        </p>
+        <div className="mt-6 flex flex-wrap gap-2">
+          <Button
+            onClick={() => {
+              void router.invalidate();
+              reset();
+            }}
+          >
+            Try again
+          </Button>
+          <Button asChild variant="outline">
+            <Link to="/sessions">All sessions</Link>
+          </Button>
+          <Button asChild variant="outline">
+            <Link to="/record">New recording</Link>
+          </Button>
+        </div>
+      </main>
+    </>
+  );
+}
 
 function MissingSession() {
   return (
@@ -252,6 +324,11 @@ function Review({ data }: { data: SessionBundle }) {
       after?.();
     } catch (error) {
       console.error(error);
+      if (isUnauthorizedError(error)) {
+        notifyAuthExpired();
+        toast.error("Sign in again to continue. Everything saved on this device stays here.");
+        return;
+      }
       toast.error(failure);
     }
   }
@@ -277,6 +354,10 @@ function Review({ data }: { data: SessionBundle }) {
           credentials: "same-origin",
           body: draft.shot,
         });
+        if (uploaded.status === 401 || uploaded.status === 403) {
+          notifyAuthExpired();
+          throw new Error("Sign in again to add the issue.");
+        }
         if (!uploaded.ok) throw new Error("The screenshot could not be uploaded");
       }
       await createIssue({
@@ -323,10 +404,9 @@ function Review({ data }: { data: SessionBundle }) {
     }, "The issues could not be merged. Please try again.");
 
   const answer = (question: Question, verdict: "yes" | "no") =>
-    attempt(
-      () => answerQuestion({ data: { questionId: question.id, verdict } }),
-      "Your answer could not be saved. Please try again.",
-    );
+    attempt(async () => {
+      await answerQuestion({ data: { questionId: question.id, verdict } });
+    }, "Your answer could not be saved. Please try again.");
 
   return (
     <>
@@ -572,44 +652,150 @@ function Review({ data }: { data: SessionBundle }) {
 
 /** Checks that could not run while recording start by themselves; the button is for what still fails. */
 function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () => Promise<void> }) {
+  const recovery = useRecovery();
+  const { online } = recovery;
   const { data: count = 0, refetch } = useQuery({
     queryKey: ["waiting-checks", sessionId],
     queryFn: () => countJobs(sessionId),
   });
   const [left, setLeft] = useState<number | null>(null);
-  const started = useRef(false);
+  const [problem, setProblem] = useState<AiProblem | null>(null);
+  const [detail, setDetail] = useState<string | null>(null);
+  const [permanent, setPermanent] = useState(0);
+  const [retryable, setRetryable] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [scheduled, setScheduled] = useState(false);
+  const [ownerBlocked, setOwnerBlocked] = useState(false);
+  const resumer = useRef<AiJobResumer | null>(null);
+  const summarised = useRef(false);
+  const active = count > 0;
 
-  const run = useCallback(async () => {
-    setLeft(await countJobs(sessionId));
-    const result = await finishWaitingJobs(sessionId, setLeft);
-    if (result.left === 0) await summarise({ data: { sessionId } });
-    else if (result.problem) toast.error(PROBLEM_TEXT[result.problem].split(".")[0]);
-    setLeft(null);
-    await Promise.all([refetch(), onDone()]);
-  }, [sessionId, refetch, onDone]);
+  // Recovery-band actions (and sync messages from other tabs) publish new recovery
+  // state; refresh the waiting-check count so this panel follows along.
+  useEffect(() => {
+    void refetch();
+  }, [recovery.items, recovery.outbox, refetch]);
 
   useEffect(() => {
-    if (count === 0 || started.current) return;
-    started.current = true;
-    run().catch((error: unknown) => {
+    if (!active) return;
+    summarised.current = false;
+    setLeft(null);
+    setProblem(null);
+    setDetail(null);
+    setPermanent(0);
+    setRetryable(0);
+    setBusy(false);
+    setScheduled(false);
+    setOwnerBlocked(false);
+    const runner = createAiJobResumer(sessionId, {
+      onProgress: (remaining) => setLeft(remaining),
+      onState: (state) => {
+        const view = waitingChecksView(state);
+        setProblem(view.problem);
+        setDetail(view.detail);
+        setPermanent(view.permanent);
+        setRetryable(view.retryable);
+        setBusy(view.busy);
+        setScheduled(view.scheduled);
+        setLeft(view.left);
+        setOwnerBlocked(view.ownerBlocked);
+      },
+      onFinished: async () => {
+        if (!summarised.current) {
+          summarised.current = true;
+          let clientKey: string | undefined;
+          try {
+            clientKey = await getOrCreateSummaryKey(sessionId);
+            const result = await summarise({
+              data: { sessionId, ...(clientKey ? { clientKey } : {}) },
+            });
+            if (result.ok) {
+              await clearSummaryKey(sessionId).catch(() => undefined);
+            } else if (result.problem === "auth") {
+              notifyAuthExpired();
+              setProblem("auth");
+              toast.error("Sign in again to write the summary.");
+            }
+          } catch (error) {
+            console.error(error);
+            if (isUnauthorizedError(error)) {
+              notifyAuthExpired();
+              setProblem("auth");
+              toast.error("Sign in again to write the summary.");
+            } else {
+              toast.error("DeepSeek could not write the summary. Please try again later.");
+            }
+          }
+        }
+        await Promise.all([refetch(), onDone()]);
+      },
+    });
+    resumer.current = runner;
+    void runner.kick().catch((error: unknown) => {
       console.error(error);
       setLeft(null);
     });
-  }, [count, run]);
+    return () => {
+      runner.stop();
+      resumer.current = null;
+    };
+  }, [sessionId, active, refetch, onDone]);
 
   if (count === 0) return null;
+  const waiting = left === null;
+  const canRetry = waitingChecksCanRetry({ left, permanent, busy, retryable, ownerBlocked });
+  const message = waitingChecksMessage({
+    online,
+    problem,
+    detail,
+    busy,
+    scheduled,
+    waiting,
+    ownerBlocked,
+  });
+  async function retryNow() {
+    if (ownerBlocked) return;
+    await resetAiJobsForRetry(sessionId).catch(() => undefined);
+    setPermanent(0);
+    setDetail(null);
+    setProblem(null);
+    setOwnerBlocked(false);
+    await resumer.current?.kick().catch(() => setLeft(null));
+  }
+  async function discardFailed() {
+    await discardFailedAiJobs(sessionId);
+    setPermanent(0);
+    setDetail(null);
+    setProblem(null);
+    await Promise.all([refetch(), onDone()]).catch(() => undefined);
+  }
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-accent px-4 py-3">
-      <p role="status">
-        {left === null
-          ? `${count} AI ${count === 1 ? "check" : "checks"} couldn't be done yet.`
-          : `Finishing AI checks, ${left} to go…`}
-      </p>
-      {left === null && (
-        <Button size="sm" onClick={() => void run()}>
-          Try again
-        </Button>
-      )}
+      <div>
+        <p role="status">
+          {waiting
+            ? `${count} AI ${count === 1 ? "check" : "checks"} waiting to run.`
+            : `Finishing AI checks, ${left} to go…`}
+        </p>
+        <p className="text-xs text-muted-foreground">{message}</p>
+      </div>
+      <div className="flex items-center gap-2">
+        {canRetry && (
+          <Button
+            size="sm"
+            disabled={!online}
+            title={!online ? "Try again when you are back online" : undefined}
+            onClick={() => void retryNow()}
+          >
+            Try again
+          </Button>
+        )}
+        {permanent > 0 && (
+          <Button size="sm" variant="ghost" onClick={() => void discardFailed()}>
+            Discard
+          </Button>
+        )}
+      </div>
     </div>
   );
 }
@@ -632,8 +818,32 @@ function Summary({
   const logsContextAvailable = logsAiEnabled && hasAlignedLogs;
   async function write() {
     setBusy(true);
-    const result = await summarise({ data: { sessionId: session.id } }).catch(() => null);
-    if (!result?.ok) toast.error("DeepSeek could not write the summary. Please try again later.");
+    const clientKey = await getOrCreateSummaryKey(session.id).catch(() => undefined);
+    let result: Awaited<ReturnType<typeof summarise>> | null = null;
+    try {
+      result = await summarise({
+        data: { sessionId: session.id, ...(clientKey ? { clientKey } : {}) },
+      });
+    } catch (error) {
+      console.error(error);
+      if (isUnauthorizedError(error)) {
+        notifyAuthExpired();
+        toast.error("Sign in again to write the summary.");
+      } else {
+        toast.error("DeepSeek could not write the summary. Please try again later.");
+      }
+      await onDone();
+      setBusy(false);
+      return;
+    }
+    if (result.ok) {
+      if (clientKey) await clearSummaryKey(session.id).catch(() => undefined);
+    } else if (result.problem === "auth") {
+      notifyAuthExpired();
+      toast.error("Sign in again to write the summary.");
+    } else {
+      toast.error("DeepSeek could not write the summary. Please try again later.");
+    }
     await onDone();
     setBusy(false);
   }

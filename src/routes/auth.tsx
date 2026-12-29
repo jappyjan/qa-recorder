@@ -1,16 +1,18 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Brand } from "@/components/brand";
 import { Button } from "@/components/ui/button";
-import { normalizeAuthSearch } from "@/lib/auth-search";
-import { getViewer } from "@/lib/auth.functions";
+import { decideAuthRoute } from "@/lib/auth-routing";
+import { normalizeAuthSearch, signInNotice } from "@/lib/auth-search";
+import { resolveViewer } from "@/lib/viewer-resolver";
 
 export const Route = createFileRoute("/auth")({
   ssr: false,
   validateSearch: (search) => normalizeAuthSearch(search as Record<string, unknown>),
   beforeLoad: async () => {
-    const viewer = await getViewer();
-    if (viewer) throw redirect({ to: "/sessions" });
+    const resolution = await resolveViewer();
+    const decision = decideAuthRoute(resolution);
+    if (decision.redirect) throw redirect({ to: "/sessions" });
   },
   head: () => ({
     meta: [
@@ -26,14 +28,33 @@ export const Route = createFileRoute("/auth")({
 });
 
 function SignIn() {
-  const { problem } = Route.useSearch();
+  const { problem, expired, offline } = Route.useSearch();
+  void offline;
   const embedded = window.self !== window.top;
+  const [online, setOnline] = useState(
+    typeof navigator === "undefined" ? true : navigator.onLine !== false,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(
     problem ? "Your sign-in provider didn't complete the sign-in. Please try again." : null,
   );
 
+  useEffect(() => {
+    const up = () => setOnline(true);
+    const down = () => setOnline(false);
+    window.addEventListener("online", up);
+    window.addEventListener("offline", down);
+    return () => {
+      window.removeEventListener("online", up);
+      window.removeEventListener("offline", down);
+    };
+  }, []);
+
+  const notice = signInNotice({ online, expired, offline });
+
   function signIn() {
+    // Keep any pending-logout marker until the callback confirms a fresh session:
+    // if the provider flow fails or is cancelled, the old cookie must not sign us back in.
     setBusy(true);
     setError(null);
     // Full-page navigation: /auth/login answers with a redirect to the OIDC provider.
@@ -69,15 +90,28 @@ function SignIn() {
               </Button>
             </>
           ) : (
-            <Button size="lg" className="w-full" disabled={busy} onClick={signIn}>
-              {busy ? "Opening your sign-in page…" : "Sign in"}
+            <Button size="lg" className="w-full" disabled={busy || !online} onClick={signIn}>
+              {!online
+                ? "Offline — connect to sign in"
+                : busy
+                  ? "Opening your sign-in page…"
+                  : "Sign in"}
             </Button>
+          )}
+          {notice && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {notice}
+            </p>
           )}
           {error && (
             <p role="alert" className="text-sm text-destructive">
               {error}
             </p>
           )}
+          <p className="text-xs text-muted-foreground">
+            Recordings and queued changes saved in this browser stay here and sync after you sign in
+            again with the same account.
+          </p>
         </div>
       </section>
     </main>

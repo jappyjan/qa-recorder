@@ -6,6 +6,7 @@ import { issueFieldsSchema, issueRegionSchema } from "./issue-schema";
 
 const sessionId = z.uuid();
 const issueId = z.uuid();
+const clientUuid = z.uuid().transform((value) => value.toLowerCase());
 
 const folder = z.enum(["parts", "media", "shots"]);
 
@@ -42,6 +43,7 @@ export const createIssue = createServerFn({ method: "POST" })
         atMs: z.number().int().min(0),
         region: issueRegionSchema,
         screenshotPath: z.string().max(300).nullable().optional(),
+        clientKey: clientUuid.optional(),
       })
       .parse(input),
   )
@@ -61,6 +63,7 @@ export const createIssue = createServerFn({ method: "POST" })
       atMs: data.atMs,
       region: (data.region ?? null) as Json | null,
       screenshotPath: data.screenshotPath ?? null,
+      clientKey: data.clientKey ?? null,
     });
     return { id: issue.id };
   });
@@ -128,6 +131,7 @@ export const createSession = createServerFn({ method: "POST" })
   .inputValidator((input) =>
     z
       .object({
+        id: clientUuid.optional(),
         title: z.string().trim().min(1).max(500),
         brief: z.string().max(10_000).default(""),
         language: z.string().max(40).default("en"),
@@ -138,6 +142,7 @@ export const createSession = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { createSessionRecord } = await import("./data.server");
     const id = await createSessionRecord(context.user.id, {
+      id: data.id ?? null,
       title: data.title,
       brief: data.brief,
       language: data.language,
@@ -148,10 +153,20 @@ export const createSession = createServerFn({ method: "POST" })
 
 export const addMarker = createServerFn({ method: "POST" })
   .middleware([requireUser])
-  .inputValidator((input) => z.object({ sessionId, atMs: z.number().int().min(0) }).parse(input))
+  .inputValidator((input) =>
+    z
+      .object({ sessionId, atMs: z.number().int().min(0), clientKey: clientUuid.optional() })
+      .parse(input),
+  )
   .handler(async ({ data, context }) => {
     const { addMarkerRecord } = await import("./data.server");
-    await addMarkerRecord(context.user.id, data.sessionId, data.atMs);
+    const id = await addMarkerRecord(
+      context.user.id,
+      data.sessionId,
+      data.atMs,
+      data.clientKey ?? null,
+    );
+    return { id };
   });
 
 export const setSessionStatus = createServerFn({ method: "POST" })

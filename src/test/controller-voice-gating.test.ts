@@ -57,6 +57,8 @@ vi.mock("@/lib/recorder/speech", () => ({
 vi.mock("@/lib/recorder/local-store", () => ({
   savePiece: vi.fn(),
   saveRecording: vi.fn(),
+  enqueueOutbox: vi.fn(async () => undefined),
+  pendingAnsweredQuestionIds: vi.fn(async () => new Set<string>()),
 }));
 
 vi.mock("@/lib/recorder/finalise", () => ({

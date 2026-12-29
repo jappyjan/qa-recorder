@@ -17,7 +17,7 @@ import {
   viewerFromCookieHeader,
   viewerFromRequest,
 } from "@/lib/auth.server";
-import { normalizeAuthSearch } from "@/lib/auth-search";
+import { SIGNED_IN_COOKIE, SIGNED_IN_COOKIE_PATH, normalizeAuthSearch } from "@/lib/auth-search";
 
 const SECRET = "unit-test-session-secret-0123456789abcdef";
 const ENV = [
@@ -65,7 +65,8 @@ describe("signed session cookie", () => {
       userId: "user-123",
       email: "owner@example.com",
     });
-    await expect(verifySessionToken(`${token.replace(/.$/, "x")}`)).resolves.toBeNull();
+    const tampered = `${token.slice(0, -1)}${token.endsWith("x") ? "y" : "x"}`;
+    await expect(verifySessionToken(tampered)).resolves.toBeNull();
     process.env["SESSION_SECRET"] = "another-secret-that-is-long-enough-for-hs256";
     await expect(verifySessionToken(token)).resolves.toBeNull();
   });
@@ -152,6 +153,9 @@ describe("auth routing and sign-in failure search", () => {
     expect(normalizeAuthSearch({ problem: true })).toEqual({ problem: true });
     expect(normalizeAuthSearch({})).toEqual({});
     expect(normalizeAuthSearch({ problem: "false" })).toEqual({});
+    expect(normalizeAuthSearch({ expired: "1" })).toEqual({ expired: true });
+    expect(normalizeAuthSearch({ offline: "true" })).toEqual({ offline: true });
+    expect(normalizeAuthSearch({ expired: "false" })).toEqual({});
   });
 });
 
@@ -393,27 +397,29 @@ describe("OIDC authorization code + PKCE flow", () => {
   async function runFlow(options: {
     method: "post" | "basic";
     override: string | null;
+    secure?: boolean;
     next?: string;
     expectedLocation?: string;
   }) {
     state.challenge = "";
     state.nonce = "";
     state.tokenRequests = 0;
-    const expectedRedirect = options.override ?? "http://127.0.0.1:3000/auth/callback";
+    const origin = options.secure ? "https://qa.example.com" : "http://127.0.0.1:3000";
+    const expectedRedirect = options.override ?? `${origin}/auth/callback`;
     const base = await startMockIdp(
       options.method,
       "snag-secret",
       expectedRedirect,
       async () => ({}),
     );
-    process.env["APP_URL"] = "http://127.0.0.1:3000";
+    process.env["APP_URL"] = origin;
     process.env["OIDC_ISSUER_URL"] = base;
     process.env["OIDC_CLIENT_ID"] = "snag-client";
     process.env["OIDC_CLIENT_SECRET"] = "snag-secret";
     if (options.method === "basic") process.env["OIDC_CLIENT_AUTH_METHOD"] = "client_secret_basic";
     if (options.override) process.env["OIDC_REDIRECT_URI"] = options.override;
 
-    const loginUrl = `http://127.0.0.1:3000/auth/login${
+    const loginUrl = `${origin}/auth/login${
       options.next !== undefined ? `?next=${encodeURIComponent(options.next)}` : ""
     }`;
     const login = await handleAuthRequest(new Request(loginUrl), new URL(loginUrl));
@@ -459,7 +465,14 @@ describe("OIDC authorization code + PKCE flow", () => {
       .find((v) => v.startsWith(`${SESSION_COOKIE}=`));
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("SameSite=Lax");
-    expect(setCookie).not.toContain("Secure");
+    if (options.secure) expect(setCookie).toContain("Secure");
+    else expect(setCookie).not.toContain("Secure");
+    const markerSetCookie = callback.headers
+      .getSetCookie()
+      .find((v) => v.startsWith(`${SIGNED_IN_COOKIE}=`));
+    expect(markerSetCookie).toBe(
+      `${SIGNED_IN_COOKIE}=1; Path=${SIGNED_IN_COOKIE_PATH}; Max-Age=60; SameSite=Lax${options.secure ? "; Secure" : ""}`,
+    );
     await expect(verifySessionToken(decodeURIComponent(sessionValue!))).resolves.toEqual({
       userId: "oidc-sub-42",
       email: "owner@example.com",
@@ -473,10 +486,17 @@ describe("OIDC authorization code + PKCE flow", () => {
     expect(bad.status).toBe(302);
     expect(bad.headers.get("location")).toBe("/auth?problem=true");
     expect(bad.headers.getSetCookie().some((v) => v.startsWith(`${SESSION_COOKIE}=`))).toBe(false);
+    expect(bad.headers.getSetCookie().some((v) => v.startsWith(`${SIGNED_IN_COOKIE}=`))).toBe(
+      false,
+    );
   }
 
   it("works with client_secret_post and the default callback path", async () => {
     await runFlow({ method: "post", override: null });
+  });
+
+  it("sets a Secure short-lived sign-in marker on an https public origin", async () => {
+    await runFlow({ method: "post", override: null, secure: true });
   });
 
   it("honours an OIDC_REDIRECT_URI override path and client_secret_basic", async () => {

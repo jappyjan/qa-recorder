@@ -10,7 +10,14 @@ import {
 import type { SessionClockData } from "../log-clock";
 import { saveSessionClock } from "../log.functions";
 import { getSessionMedia, markSessionReady, upsertMediaFile } from "../session.functions";
-import { clearRecording, getRecording, readPieces, type TrackInfo } from "./local-store";
+import { isUnauthorizedError, notifyAuthExpired } from "../auth-errors";
+import {
+  clearRecording,
+  getRecording,
+  readPieces,
+  updateRecording,
+  type TrackInfo,
+} from "./local-store";
 import { safeTrackId } from "./track-id";
 import { listFiles, removeFiles, uploadResumable } from "./upload";
 
@@ -25,28 +32,39 @@ export async function makeSeekable(
   name: string,
 ): Promise<{ file: File; durationMs: number; discard: () => Promise<void> }> {
   const folder = await navigator.storage.getDirectory();
-  const handle = await folder.getFileHandle(name, { create: true });
-  const writable = await handle.createWritable();
-  const input = new Input({ source: new BlobSource(source), formats: ALL_FORMATS });
-  const output = new Output({
-    format: new WebMOutputFormat(),
-    target: new StreamTarget(writable, { chunked: true }),
-  });
-  const conversion = await Conversion.init({ input, output, showWarnings: false });
-  if (!conversion.isValid) throw new Error("The recording could not be read");
-  await conversion.execute();
-  return {
-    file: await handle.getFile(),
-    durationMs: Math.round((await input.computeDuration()) * 1000),
-    discard: () => folder.removeEntry(name).catch(() => undefined),
-  };
+  const discard = () => folder.removeEntry(name).catch(() => undefined);
+  try {
+    const handle = await folder.getFileHandle(name, { create: true });
+    const writable = await handle.createWritable();
+    const input = new Input({ source: new BlobSource(source), formats: ALL_FORMATS });
+    const output = new Output({
+      format: new WebMOutputFormat(),
+      target: new StreamTarget(writable, { chunked: true }),
+    });
+    const conversion = await Conversion.init({ input, output, showWarnings: false });
+    if (!conversion.isValid) throw new Error("The recording could not be read");
+    await conversion.execute();
+    return {
+      file: await handle.getFile(),
+      durationMs: Math.round((await input.computeDuration()) * 1000),
+      discard,
+    };
+  } catch (error) {
+    // Do not leave a half-written temporary file in browser storage.
+    await discard();
+    throw error;
+  }
 }
 
 async function backupPieces(sessionId: string): Promise<Blob[]> {
   const pieces: Blob[] = [];
   for (const path of await listFiles(sessionId, "parts")) {
     const response = await fetch(`/api/files/${path}`, { credentials: "same-origin" });
-    if (!response.ok) throw new Error("A saved piece of the recording is missing");
+    if (!response.ok) {
+      throw Object.assign(new Error("A saved piece of the recording is missing"), {
+        status: response.status,
+      });
+    }
     pieces.push(await response.blob());
   }
   return pieces;
@@ -105,27 +123,57 @@ export async function finaliseRecording(
       new Blob(pieces, { type: mimeType }),
       `${sessionId}-${trackId}.webm`,
     );
-    const path = `${sessionId}/media/${trackId}.webm`;
-    await uploadResumable(result.file, path, mimeType, (fraction) =>
-      onProgress({ label, fraction }),
-    );
-    await upsertMediaFile({
-      data: {
-        sessionId,
-        track: trackId,
-        kind: track.kind,
-        label: track.label,
-        path,
-        mimeType,
-        sizeBytes: result.file.size,
-        durationMs: result.durationMs,
-      },
-    });
-    if (track.kind === "video") duration = result.durationMs;
-    await result.discard();
+    try {
+      const path = `${sessionId}/media/${trackId}.webm`;
+      await uploadResumable(result.file, path, mimeType, (fraction) =>
+        onProgress({ label, fraction }),
+      );
+      await upsertMediaFile({
+        data: {
+          sessionId,
+          track: trackId,
+          kind: track.kind,
+          label: track.label,
+          path,
+          mimeType,
+          sizeBytes: result.file.size,
+          durationMs: result.durationMs,
+        },
+      });
+      if (track.kind === "video") duration = result.durationMs;
+    } finally {
+      await result.discard();
+    }
   }
 
   await markSessionReady({ data: { sessionId, durationMs: duration } });
-  await clearRecording(sessionId);
-  await removeFiles(sessionId, await listFiles(sessionId, "parts"));
+  // Remember that the server already has the finished recording so lingering local
+  // data waiting for cleanup does not block the pending AI checks.
+  try {
+    await updateRecording(sessionId, (current) => ({ ...current, serverReady: true }));
+  } catch (error) {
+    console.error("Could not record that the recording is ready on the server", error);
+  }
+  // Cleanup is retried by recovery if it fails: a lingering local record is
+  // finalised again (finding every track done) and cleaned up then.
+  await cleanupAfterReady(sessionId);
+}
+
+async function cleanupAfterReady(sessionId: string): Promise<void> {
+  // Clean up server parts before dropping the local record: if the server cleanup
+  // fails due to a network/auth error, the lingering local record retries it.
+  let serverCleaned = true;
+  try {
+    await removeFiles(sessionId, await listFiles(sessionId, "parts"));
+  } catch (error) {
+    serverCleaned = false;
+    if (isUnauthorizedError(error)) notifyAuthExpired();
+    console.error("The backup pieces could not be cleaned up after saving", error);
+  }
+  if (!serverCleaned) return;
+  try {
+    await clearRecording(sessionId);
+  } catch (error) {
+    console.error("The local copy could not be cleaned up after saving", error);
+  }
 }
