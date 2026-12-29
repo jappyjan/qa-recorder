@@ -46,16 +46,17 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 - `GET <callback>` (default `/auth/callback`, path from `OIDC_REDIRECT_URI`) → checks state cookie,
   exchanges code (PKCE + expected state/nonce, ID token required), sets session cookie and a
   short-lived non-HttpOnly sign-in marker cookie (`snag_signed_in=1; Path=/sessions; Max-Age=60;
-SameSite=Lax`, plus `Secure` on https), 302 to `/sessions`. The protected route checks for that
+  SameSite=Lax`, plus `Secure` on https), 302 to `/sessions`. The protected route checks for that
   marker cookie before resolving the viewer; when present it clears any pending-logout marker and
   expires the cookie (a forged `?signedIn=1` query flag or lookalike cookie has no effect). Any
   failure (bad/missing state, IdP error) → 302 **`/auth?problem=true`** (the `/auth` page accepts
   `problem=true`, `problem=1`, numeric 1), sets no marker and keeps any pending-logout marker.
 - `POST /auth/logout` only → same-origin check (`Origin`, else `Sec-Fetch-Site: same-origin`, else
-  `Referer`; cross-site or header-less requests get 403), clears both `snag_session` and
-  `snag_oidc` cookies, 303 to `/auth`. `GET /auth/logout` → 405. `src/lib/sign-out.ts` uses POST.
+  `Referer`; cross-site or header-less requests get 403), clears `snag_session`, `snag_oidc` and
+  the `snag_signed_in` marker cookie (Path `/sessions`), 303 to `/auth`. `GET /auth/logout` → 405.
+  `src/lib/sign-out.ts` uses POST.
 - Session cookie: `snag_session`, HS256 JWT signed with `SESSION_SECRET`, `HttpOnly; SameSite=Lax;
-Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with `https://`.
+  Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with `https://`.
 - Server functions use the `requireUser` function middleware (`src/lib/auth-middleware.ts`) and
   take the user id from the verified cookie only. `getViewer` is the route guard helper.
 - Server-function error boundary (`src/lib/server-fn-errors.ts`, registered globally in
