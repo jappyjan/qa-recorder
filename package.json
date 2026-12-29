@@ -13,7 +13,6 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "start": "node .output/server/index.mjs",
-    "mcp:stdio": "node src/mcp/stdio.mjs",
     "test:integration": "vitest run src/test/db.integration.test.ts src/test/mcp.integration.test.ts"
   },
   "overrides": {

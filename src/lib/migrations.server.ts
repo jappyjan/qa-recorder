@@ -166,20 +166,61 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
 `,
   },
   {
-    id: "0002_mcp_tokens",
+    id: "0002_mcp_oauth",
     sql: `
-CREATE TABLE mcp_tokens (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id text NOT NULL,
-  name text NOT NULL,
-  token_hash text NOT NULL UNIQUE,
-  token_hint text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  last_used_at timestamptz,
-  expires_at timestamptz,
-  revoked_at timestamptz
+CREATE TABLE oauth_clients (
+  client_id text PRIMARY KEY,
+  client_name text NOT NULL,
+  redirect_uris jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX mcp_tokens_user_created_idx ON mcp_tokens (user_id, created_at DESC);
+
+CREATE TABLE oauth_authorization_codes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  code_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  redirect_uri text NOT NULL,
+  code_challenge text NOT NULL,
+  scope text NOT NULL,
+  resource text,
+  expires_at timestamptz NOT NULL,
+  used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_authorization_codes_expires_idx ON oauth_authorization_codes (expires_at);
+
+CREATE TABLE oauth_access_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  scope text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  last_used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_access_tokens_user_client_idx ON oauth_access_tokens (user_id, client_id);
+
+CREATE TABLE oauth_refresh_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  scope text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  authorized_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_refresh_tokens_user_client_idx ON oauth_refresh_tokens (user_id, client_id);
+`,
+  },
+  {
+    id: "0003_drop_mcp_tokens",
+    sql: `
+DROP TABLE IF EXISTS mcp_tokens;
 `,
   },
 ];

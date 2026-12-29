@@ -1,7 +1,7 @@
 import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { Copy, TriangleAlert } from "lucide-react";
+import { Copy } from "lucide-react";
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { AppHeader } from "@/components/app-header";
@@ -16,19 +16,11 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { mcpTokensQuery, type McpTokenSummary } from "@/lib/mcp-tokens";
-import { createMcpToken, revokeMcpToken } from "@/lib/mcp-tokens.functions";
+import { mcpConnectionsQuery, type McpConnection } from "@/lib/mcp-oauth";
+import { revokeMcpConnection } from "@/lib/mcp-oauth.functions";
 import {
   TARGETS,
   TRACKERS,
@@ -43,7 +35,7 @@ export const Route = createFileRoute("/_authenticated/settings")({
   loader: async ({ context }) => {
     await Promise.all([
       context.queryClient.ensureQueryData(trackersQuery),
-      context.queryClient.ensureQueryData(mcpTokensQuery),
+      context.queryClient.ensureQueryData(mcpConnectionsQuery),
     ]);
   },
   head: () => ({ meta: [{ title: "Settings — Snag" }] }),
@@ -271,27 +263,11 @@ function KeyForm({
   );
 }
 
-const EXPIRY_OPTIONS = [
-  { value: "90", label: "90 days" },
-  { value: "30", label: "30 days" },
-  { value: "365", label: "1 year" },
-  { value: "never", label: "Never" },
-] as const;
-
-const DEFAULT_EXPIRY = "90";
-
-type TokenProblem = "name" | "limit";
-
-const TOKEN_PROBLEMS: Record<TokenProblem, string> = {
-  name: "Enter a name for this token.",
-  limit: "You already have the maximum number of tokens. Revoke one first.",
-};
+const DATE_FORMAT = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" });
 
 function formatDate(value: string) {
   const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "Unknown"
-    : date.toLocaleDateString(undefined, { dateStyle: "medium" });
+  return Number.isNaN(date.getTime()) ? "Unknown" : DATE_FORMAT.format(date);
 }
 
 async function copyToClipboard(value: string, label: string) {
@@ -304,19 +280,11 @@ async function copyToClipboard(value: string, label: string) {
 }
 
 function McpAccess() {
-  const { data: tokens } = useSuspenseQuery(mcpTokensQuery);
+  const { data: connections } = useSuspenseQuery(mcpConnectionsQuery);
   const queryClient = useQueryClient();
-  const nameId = useId();
-  const expiryId = useId();
   const endpointId = useId();
-  const errorId = useId();
   const [endpoint, setEndpoint] = useState("/mcp");
-  const [name, setName] = useState("");
-  const [expiry, setExpiry] = useState<string>(DEFAULT_EXPIRY);
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<TokenProblem | null>(null);
-  const [issued, setIssued] = useState<{ id: string; token: string; name: string } | null>(null);
-  const [confirming, setConfirming] = useState<McpTokenSummary | null>(null);
+  const [confirming, setConfirming] = useState<McpConnection | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -324,59 +292,22 @@ function McpAccess() {
     setEndpoint(`${window.location.origin}/mcp`);
   }, []);
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    const trimmed = name.trim();
-    if (trimmed === "") {
-      setProblem("name");
-      return;
-    }
-    setBusy(true);
-    setProblem(null);
-    try {
-      try {
-        const result = await createMcpToken({
-          data: { name: trimmed, expiresInDays: expiry === "never" ? null : Number(expiry) },
-        });
-        if (!result.ok) {
-          setProblem(result.problem);
-          return;
-        }
-        setIssued({ id: result.record.id, token: result.token, name: result.record.name });
-        setName("");
-        setExpiry(DEFAULT_EXPIRY);
-        toast.success("Token created");
-      } catch (error) {
-        console.error(error);
-        toast.error("The token could not be created. Please try again.");
-        return;
-      }
-      await queryClient
-        .invalidateQueries({ queryKey: ["mcp-tokens"] })
-        .catch((error) => console.error(error));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function revoke(token: McpTokenSummary) {
+  async function revoke(connection: McpConnection) {
     setConfirming(null);
-    setRevokingId(token.id);
+    setRevokingId(connection.client_id);
     try {
-      const result = await revokeMcpToken({ data: { id: token.id } });
+      const result = await revokeMcpConnection({ data: { client_id: connection.client_id } });
       if (result.ok) {
-        setProblem((current) => (current === "limit" ? null : current));
-        setIssued((current) => (current?.id === token.id ? null : current));
-        toast.success("Token revoked");
+        toast.success("Access revoked");
       } else {
-        toast.error("That token could not be revoked. Please try again.");
+        toast.error("That app could not be disconnected. Please try again.");
       }
     } catch (error) {
       console.error(error);
-      toast.error("That token could not be revoked. Please try again.");
+      toast.error("That app could not be disconnected. Please try again.");
     } finally {
       await queryClient
-        .invalidateQueries({ queryKey: ["mcp-tokens"] })
+        .invalidateQueries({ queryKey: ["mcp-connections"] })
         .catch((error) => console.error(error));
       setRevokingId(null);
     }
@@ -389,9 +320,10 @@ function McpAccess() {
           MCP access
         </h2>
         <p className="text-sm text-muted-foreground">
-          Let AI agents and tools such as Claude, OpenCode or other MCP clients read your QA
-          sessions, issues, transcripts, screenshots and recordings through the MCP server. Tokens
-          are read-only, shown only once and stored hashed. Revoke any token here.
+          Connect MCP clients such as Claude, OpenCode or other MCP tools to the Snag MCP server to
+          read your QA sessions, issues, transcripts, screenshots and recordings. No token to copy:
+          your MCP client opens Snag in your browser to sign in and approve read-only access.
+          Connected apps can be revoked here at any time.
         </p>
       </div>
 
@@ -409,6 +341,7 @@ function McpAccess() {
           <Button
             type="button"
             variant="outline"
+            aria-label="Copy server URL"
             onClick={() => void copyToClipboard(endpoint, "Server URL")}
           >
             <Copy /> Copy
@@ -416,122 +349,43 @@ function McpAccess() {
         </div>
       </div>
 
-      {issued && (
-        <div className="space-y-3 rounded-lg border border-primary/30 bg-card p-4 shadow-sm">
-          <div className="flex items-start gap-2">
-            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-primary" />
-            <div className="min-w-0">
-              <p className="font-medium">Token “{issued.name}” created</p>
-              <p className="text-sm text-muted-foreground">
-                Copy this token now — it won't be shown again.
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <Input
-              readOnly
-              aria-label="New MCP token"
-              value={issued.token}
-              spellCheck={false}
-              autoComplete="off"
-              className="font-mono text-xs sm:text-sm"
-              onFocus={(event) => event.currentTarget.select()}
-            />
-            <div className="flex gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                className="flex-1 sm:flex-none"
-                onClick={() => void copyToClipboard(issued.token, "Token")}
-              >
-                <Copy /> Copy
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                className="flex-1 sm:flex-none"
-                onClick={() => setIssued(null)}
-              >
-                Dismiss
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <form noValidate onSubmit={submit} className="space-y-3">
-        <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem_auto] sm:items-end">
-          <div className="space-y-1.5">
-            <Label htmlFor={nameId}>Token name</Label>
-            <Input
-              id={nameId}
-              required
-              maxLength={100}
-              placeholder="e.g. OpenCode"
-              autoComplete="off"
-              value={name}
-              disabled={busy}
-              aria-invalid={problem === "name"}
-              aria-describedby={problem === "name" ? errorId : undefined}
-              onChange={(event) => {
-                setName(event.target.value);
-                if (problem === "name") setProblem(null);
-              }}
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor={expiryId}>Expires</Label>
-            <Select value={expiry} onValueChange={setExpiry} disabled={busy}>
-              <SelectTrigger id={expiryId}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {EXPIRY_OPTIONS.map((option) => (
-                  <SelectItem key={option.value} value={option.value}>
-                    {option.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <Button type="submit" disabled={busy}>
-            {busy ? "Creating…" : "Create token"}
-          </Button>
-        </div>
-        {problem && (
-          <p id={errorId} role="alert" className="text-sm text-destructive">
-            {TOKEN_PROBLEMS[problem]}
-          </p>
-        )}
-      </form>
+      <ol className="list-decimal space-y-1 pl-5 text-sm text-muted-foreground">
+        <li>Add the server URL above as a remote MCP server in your client.</li>
+        <li>
+          Your client opens Snag in your browser — sign in and click Allow to give it read-only
+          access.
+        </li>
+      </ol>
 
       <div className="space-y-2">
-        <h3 className="text-sm font-medium">Your tokens</h3>
-        {tokens.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No tokens yet. Create one to connect an MCP client.
-          </p>
+        <h3 className="text-sm font-medium">Connected apps</h3>
+        {connections.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No apps connected yet.</p>
         ) : (
           <ul className="divide-y rounded-md border">
-            {tokens.map((token) => (
+            {connections.map((connection) => (
               <li
-                key={token.id}
+                key={connection.client_id}
                 className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
               >
                 <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium break-words">{token.name}</span>
-                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-                      {token.token_hint}
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span className="font-medium break-words">{connection.client_name}</span>
+                    <code className="font-mono text-xs break-all text-muted-foreground">
+                      {connection.client_id}
                     </code>
-                    {token.expired && <Badge variant="destructive">Expired</Badge>}
                   </div>
                   <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-                    <span>Created {formatDate(token.created_at)}</span>
+                    <span>Authorized {formatDate(connection.authorized_at)}</span>
                     <span>
-                      Last used {token.last_used_at ? formatDate(token.last_used_at) : "Never"}
+                      Last used{" "}
+                      {connection.last_used_at ? formatDate(connection.last_used_at) : "Never"}
                     </span>
-                    <span>Expires {token.expires_at ? formatDate(token.expires_at) : "Never"}</span>
+                    <span>
+                      {connection.expires_at
+                        ? `Access until ${formatDate(connection.expires_at)}`
+                        : "Access until revoked"}
+                    </span>
                   </p>
                 </div>
                 <Button
@@ -539,9 +393,9 @@ function McpAccess() {
                   variant="outline"
                   size="sm"
                   disabled={revokingId !== null}
-                  onClick={() => setConfirming(token)}
+                  onClick={() => setConfirming(connection)}
                 >
-                  {revokingId === token.id ? "Revoking…" : "Revoke"}
+                  {revokingId === connection.client_id ? "Revoking…" : "Revoke access"}
                 </Button>
               </li>
             ))}
@@ -552,15 +406,15 @@ function McpAccess() {
       <AlertDialog open={confirming !== null} onOpenChange={(open) => !open && setConfirming(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Revoke “{confirming?.name}”?</AlertDialogTitle>
+            <AlertDialogTitle>Revoke access to “{confirming?.client_name}”?</AlertDialogTitle>
             <AlertDialogDescription>
-              Any MCP client using this token stops working right away. This can't be undone.
+              The app loses access immediately. It can ask to connect again later.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Keep token</AlertDialogCancel>
+            <AlertDialogCancel>Keep access</AlertDialogCancel>
             <AlertDialogAction onClick={() => confirming && void revoke(confirming)}>
-              Revoke token
+              Revoke access
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

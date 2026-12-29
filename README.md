@@ -14,8 +14,9 @@ volume + DeepSeek.
 - OIDC sign-in through your own provider (`openid-client`, PKCE), with a signed session cookie
 - DeepSeek for picture/speech checks, transcripts, summaries and text-to-speech
 - GitHub / Linear connections using each user's own key, stored encrypted with `APP_ENCRYPTION_KEY`
-- Read-only MCP server (`/mcp`, Streamable HTTP + stdio bridge) for AI agents, with per-user bearer
-  tokens created in Settings → MCP access (`docs/self-hosting/09-mcp.md`)
+- Read-only MCP server (`/mcp`, Streamable HTTP) for AI agents with interactive OAuth (Snag's OIDC
+  sign-in + consent page, no API tokens to copy); connected apps are revoked in Settings → MCP
+  access (`docs/self-hosting/09-mcp.md`)
 
 ## Run locally
 
@@ -59,8 +60,7 @@ bun run dev        # http://localhost:3000; the schema is created/migrated on bo
 ```sh
 bun run test                                     # unit tests (integration files are skipped without TEST_DATABASE_URL)
 TEST_DATABASE_URL=postgresql://user:pw@localhost:5432/snag_test bun run test:integration
-                                                 # opt-in DB/TUS/file-scoping/MCP integration tests; needs a disposable Postgres
-bun run mcp:stdio                                # stdio MCP bridge for local clients (SNAG_MCP_URL, SNAG_MCP_TOKEN)
+                                                 # opt-in DB/TUS/file-scoping/OAuth-MCP integration tests; needs a disposable Postgres
 bun run lint
 bun run build                                    # Nitro node-server build into .output/
 bun run start                                    # node .output/server/index.mjs

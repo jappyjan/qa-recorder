@@ -16,7 +16,13 @@ import {
   getTranscriptForMcp,
   listSessionsForMcp,
 } from "./mcp-data.server";
-import { authenticateMcpToken, parseBearerHeader } from "./mcp-tokens.server";
+import {
+  OAUTH_SCOPE,
+  authenticateOAuthAccessToken,
+  bearerChallenge,
+  parseBearerHeader,
+  publicBaseUrl,
+} from "./oauth.server";
 
 export const MAX_MCP_BODY_BYTES = 1024 * 1024;
 
@@ -138,7 +144,7 @@ const READ_ONLY = {
 } as const;
 
 const COMMON_NOTE =
-  "Read-only. All data is scoped to the user who owns the Bearer token. IDs are UUIDs. Fields ending in _ms are milliseconds; created_at/updated_at are ISO 8601 strings.";
+  "Read-only. All data is scoped to the user who authorized this MCP connection. IDs are UUIDs. Fields ending in _ms are milliseconds; created_at/updated_at are ISO 8601 strings.";
 
 function toolError(message: string): CallToolResult {
   return { isError: true, content: [{ type: "text", text: message }] };
@@ -174,7 +180,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "list_sessions",
     {
       title: "List QA sessions",
-      description: `List sessions owned by the token's user, newest first by default. Search title, brief and summary, filter by status, and page with limit/offset. Returns total plus sessions with id, title, brief, status, surface, language, duration_ms, summary, open_issues, issue_count, created_at and updated_at. ${COMMON_NOTE}`,
+      description: `List sessions owned by the connected user, newest first by default. Search title, brief and summary, filter by status, and page with limit/offset. Returns total plus sessions with id, title, brief, status, surface, language, duration_ms, summary, open_issues, issue_count, created_at and updated_at. ${COMMON_NOTE}`,
       inputSchema: listSessionsInput,
       annotations: READ_ONLY,
     },
@@ -196,7 +202,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "get_session",
     {
       title: "Get one session",
-      description: `Get one session owned by the token's user: metadata, summary, AI usage (ai_checks, ai_input_tokens, ai_output_tokens, ai_speech_ms, ai_cost_usd) and counts of issues, open issues, sightings, questions, markers, transcript segments and media. Returns a tool error "Session not found" when missing or owned by someone else. ${COMMON_NOTE}`,
+      description: `Get one session owned by the connected user: metadata, summary, AI usage (ai_checks, ai_input_tokens, ai_output_tokens, ai_speech_ms, ai_cost_usd) and counts of issues, open issues, sightings, questions, markers, transcript segments and media. Returns a tool error "Session not found" when missing or owned by someone else. ${COMMON_NOTE}`,
       inputSchema: getSessionInput,
       annotations: READ_ONLY,
     },
@@ -210,7 +216,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "get_issues",
     {
       title: "List issues",
-      description: `List issues across the token owner's sessions, or in one session when session_id is given. Filter by status (open/dismissed/merged), type, severity or a literal text query. Returns total and issues with session_title, description, steps, expected, actual, notes, source, confidence, at_ms, region, screenshot_path, quote and nested sightings. ${COMMON_NOTE}`,
+      description: `List issues across the connected user's sessions, or in one session when session_id is given. Filter by status (open/dismissed/merged), type, severity or a literal text query. Returns total and issues with session_title, description, steps, expected, actual, notes, source, confidence, at_ms, region, screenshot_path, quote and nested sightings. ${COMMON_NOTE}`,
       inputSchema: getIssuesInput,
       annotations: READ_ONLY,
     },
@@ -234,7 +240,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "get_sightings",
     {
       title: "List issue sightings",
-      description: `List sightings (moments where an issue was mentioned or seen) across the token owner's sessions, or filtered by session_id / issue_id / source. Returns total and sightings with id, session_id, issue_id, source, at_ms, quote, note, region, screenshot_path and created_at. Non-owned session_id/issue_id returns a safe "not found" tool error. ${COMMON_NOTE}`,
+      description: `List sightings (moments where an issue was mentioned or seen) across the connected user's sessions, or filtered by session_id / issue_id / source. Returns total and sightings with id, session_id, issue_id, source, at_ms, quote, note, region, screenshot_path and created_at. Non-owned session_id/issue_id returns a safe "not found" tool error. ${COMMON_NOTE}`,
       inputSchema: getSightingsInput,
       annotations: READ_ONLY,
     },
@@ -256,7 +262,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "get_questions",
     {
       title: "List session questions",
-      description: `List AI confirmation questions for one session owned by the token's user, optionally filtered by status (open/skipped/yes/no). Returns total and questions with question, candidate, at_ms, region, screenshot_path, status, answer, issue_id and created_at. ${COMMON_NOTE}`,
+      description: `List AI confirmation questions for one session owned by the connected user, optionally filtered by status (open/skipped/yes/no). Returns total and questions with question, candidate, at_ms, region, screenshot_path, status, answer, issue_id and created_at. ${COMMON_NOTE}`,
       inputSchema: getQuestionsInput,
       annotations: READ_ONLY,
     },
@@ -277,7 +283,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "get_markers",
     {
       title: "List session markers",
-      description: `List timeline markers for one session owned by the token's user. Returns total and markers with id, session_id, at_ms, note and created_at. ${COMMON_NOTE}`,
+      description: `List timeline markers for one session owned by the connected user. Returns total and markers with id, session_id, at_ms, note and created_at. ${COMMON_NOTE}`,
       inputSchema: getMarkersInput,
       annotations: READ_ONLY,
     },
@@ -297,7 +303,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "get_transcript",
     {
       title: "Read or search a transcript",
-      description: `Read, search (literal query) or page the transcript segments of one session owned by the token's user. start_ms/end_ms select segments overlapping that millisecond range. Returns total, segments (id, session_id, start_ms, end_ms, text, created_at) and truncated (true when more segments exist). ${COMMON_NOTE}`,
+      description: `Read, search (literal query) or page the transcript segments of one session owned by the connected user. start_ms/end_ms select segments overlapping that millisecond range. Returns total, segments (id, session_id, start_ms, end_ms, text, created_at) and truncated (true when more segments exist). ${COMMON_NOTE}`,
       inputSchema: getTranscriptInput,
       annotations: READ_ONLY,
     },
@@ -320,7 +326,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "get_media",
     {
       title: "List session media",
-      description: `List media files for one session owned by the token's user. Each item has id, track, kind, label, storage-relative path (<sessionId>/media/<name>), authenticated absolute url (<baseUrl>/api/files/<path>), mime_type, size_bytes, duration_ms and created_at. Recordings are not inlined: fetch the url with GET or HEAD and the same Authorization: Bearer token. ${COMMON_NOTE}`,
+      description: `List media files for one session owned by the connected user. Each item has id, track, kind, label, storage-relative path (<sessionId>/media/<name>), short-lived signed absolute url (<baseUrl>/api/files/<path>?expires=...&sig=...), mime_type, size_bytes, duration_ms and created_at. Recordings are not inlined: fetch the url with GET or HEAD while the signed URL is valid (1 hour); the OAuth Bearer token is also accepted. ${COMMON_NOTE}`,
       inputSchema: getMediaInput,
       annotations: READ_ONLY,
     },
@@ -335,7 +341,7 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
     "get_screenshot",
     {
       title: "Read a screenshot image",
-      description: `Return a screenshot stored in the shots folder of a session owned by the token's user as MCP image content plus a short description. path must look like <sessionId>/shots/<filename> (take it from an issue, sighting or question screenshot_path). Read-only. Images over 4 MiB are not inlined; the tool then returns a message with an authenticated /api/files URL to fetch with the Bearer token. Missing, non-owned or non-shot paths return "Not found". ${COMMON_NOTE}`,
+      description: `Return a screenshot stored in the shots folder of a session owned by the connected user as MCP image content plus a short description. path must look like <sessionId>/shots/<filename> (take it from an issue, sighting or question screenshot_path). Read-only. Images over 4 MiB are not inlined; the tool then returns a message with a short-lived signed /api/files URL (1 hour) to fetch directly. Missing, non-owned or non-shot paths return "Not found". ${COMMON_NOTE}`,
       inputSchema: getScreenshotInput,
       annotations: READ_ONLY,
     },
@@ -352,11 +358,11 @@ export function createMcpServerForUser(userId: string, baseUrl: string): McpServ
             };
           case "too-large":
             return toolError(
-              `Screenshot is ${result.size} bytes, above the 4 MiB inline limit. Fetch it with GET ${result.url} using the same Authorization: Bearer token.`,
+              `Screenshot is ${result.size} bytes, above the 4 MiB inline limit. Fetch it with GET ${result.url} (short-lived signed URL, valid for 1 hour).`,
             );
           case "unsupported":
             return toolError(
-              `File type ${result.mimeType} cannot be returned as an image. Fetch it with GET ${result.url} using the same Authorization: Bearer token.`,
+              `File type ${result.mimeType} cannot be returned as an image. Fetch it with GET ${result.url} (short-lived signed URL, valid for 1 hour).`,
             );
           case "not-found":
             throw new ToolError("Not found");
@@ -385,8 +391,10 @@ function rpcError(code: number, message: string) {
   return { jsonrpc: "2.0", error: { code, message }, id: null };
 }
 
-function unauthorized(): Response {
-  return jsonResponse(401, rpcError(-32001, "Unauthorized"), { "WWW-Authenticate": "Bearer" });
+function unauthorized(baseUrl: string): Response {
+  return jsonResponse(401, rpcError(-32001, "Unauthorized"), {
+    "WWW-Authenticate": bearerChallenge(baseUrl),
+  });
 }
 
 /** An absent Origin is allowed; a present Origin must match the app/request origin. */
@@ -402,14 +410,6 @@ export function isAllowedMcpOrigin(originHeader: string | null, expectedOrigin: 
 function expectedOrigin(url: URL): string {
   try {
     return new URL(appUrl()).origin;
-  } catch {
-    return url.origin;
-  }
-}
-
-function publicBaseUrl(url: URL): string {
-  try {
-    return appUrl();
   } catch {
     return url.origin;
   }
@@ -468,6 +468,7 @@ async function readBodyLimited(
  */
 export async function handleMcpRequest(request: Request, url?: URL): Promise<Response> {
   const currentUrl = url ?? new URL(request.url);
+  const baseUrl = publicBaseUrl(currentUrl);
   try {
     if (request.method !== "POST") {
       return jsonResponse(405, rpcError(-32000, "Method not allowed"), { Allow: "POST" });
@@ -476,9 +477,9 @@ export async function handleMcpRequest(request: Request, url?: URL): Promise<Res
       return jsonResponse(403, rpcError(-32000, "Forbidden"));
     }
     const token = parseBearerHeader(request.headers.get("authorization"));
-    if (!token) return unauthorized();
-    const auth = await authenticateMcpToken(token);
-    if (!auth) return unauthorized();
+    if (!token) return unauthorized(baseUrl);
+    const auth = await authenticateOAuthAccessToken(token);
+    if (!auth || !auth.scope.split(/\s+/).includes(OAUTH_SCOPE)) return unauthorized(baseUrl);
 
     const body = await readBodyLimited(request, MAX_MCP_BODY_BYTES);
     if (body.tooLarge) return jsonResponse(413, rpcError(-32000, "Request body too large"));
@@ -489,7 +490,7 @@ export async function handleMcpRequest(request: Request, url?: URL): Promise<Res
       return jsonResponse(400, rpcError(-32700, "Parse error"));
     }
 
-    const server = createMcpServerForUser(auth.userId, publicBaseUrl(currentUrl));
+    const server = createMcpServerForUser(auth.userId, baseUrl);
     // No sessionIdGenerator = stateless Streamable HTTP (a fresh transport per request).
     const transport = new WebStandardStreamableHTTPServerTransport({
       enableJsonResponse: true,

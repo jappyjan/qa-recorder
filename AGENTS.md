@@ -42,26 +42,47 @@ Lovable-managed secrets apply.
   through the app's authenticated routes. `src/lib/storage.server.ts` validates paths strictly
   (UUID/folder/name regex, resolved path under `RECORDINGS_DIR`, `lstat` rejects symlinks) and
   every route checks session ownership before read, write or delete. `/api/files/...` accepts the
-  session cookie for all methods; an MCP bearer token is accepted only for `GET`/`HEAD` (read-only,
-  scoped to the token's user, missing/non-owned → 404, invalid/revoked/expired → 401, token on
-  PUT/DELETE → 403). TUS `/files` is cookie-only. Never commit recordings, database dumps or local
-  `data/` directories.
+  session cookie for all methods; an OAuth access token (`Authorization: Bearer <access token>`, or
+  a short-lived signed URL `?expires=&sig=` issued by the MCP media/screenshot tools) is accepted
+  only for `GET`/`HEAD` (read-only, scoped to the token's user, missing/non-owned → 404,
+  invalid/revoked/expired → 401 with `WWW-Authenticate: Bearer resource_metadata=…`, token or signed
+  URL on PUT/DELETE → 403). TUS `/files` is cookie-only. Never commit recordings, database dumps or
+  local `data/` directories.
 - **MCP:** raw HTTP endpoint `/mcp` (`src/lib/mcp.server.ts`, mounted in `src/server.ts` before
   SSR) implements stateless Streamable HTTP via the official `@modelcontextprotocol/sdk`
   (`McpServer` + `WebStandardStreamableHTTPServerTransport`, POST only, JSON responses). Auth is
-  `Authorization: Bearer snag_mcp_…` against SHA-256 hashes in `mcp_tokens` (migration
-  `0002_mcp_tokens`; max 20 active (non-revoked, unexpired) tokens per user, optional expiry,
-  `last_used_at`, revocable; raw token shown once). Tokens are created/listed/revoked from Settings
-  → MCP access through
-  `src/lib/mcp-tokens.functions.ts` / `src/lib/mcp-tokens.server.ts` (never import server-only token
-  code into client code). Origin header must match `APP_URL` (or request origin), bodies are capped
-  at 1 MiB, errors are safe (no stack/DB/secrets; never log tokens or Authorization headers). All
-  tools are read-only v1 (`list_sessions`, `get_session`, `get_issues`, `get_sightings`,
+  interactive **OAuth** for Snag's own resource, using the existing Snag OIDC session cookie as the
+  login step: metadata at `/.well-known/oauth-protected-resource[/mcp]` and
+  `/.well-known/oauth-authorization-server[/mcp]`, dynamic public client registration
+  (`POST /oauth/register`, no client secrets), authorization + escaped HTML consent
+  (`GET`/`POST /oauth/authorize`, signed consent JWT with `SESSION_SECRET`, unauthenticated
+  redirects to `/auth/login?next=<safe /oauth/authorize path>`), token exchange/refresh rotation
+  (`POST /oauth/token`, public clients + mandatory S256 PKCE, codes 5 min single-use, access tokens
+  1 h, refresh tokens 30 d), and revocation (`POST /oauth/revoke`). All codes/tokens are opaque
+  `snag_oa_*` values stored only as SHA-256 hashes in `oauth_clients`,
+  `oauth_authorization_codes`, `oauth_access_tokens`, `oauth_refresh_tokens` (migration
+  `0002_mcp_oauth`, plus `0003_drop_mcp_tokens` cleanup for old unmerged dev DBs); there are **no
+  static personal MCP tokens** and no built-in stdio bridge (stdio-only clients use an external
+  OAuth bridge such as `npx mcp-remote https://<domain>/mcp`). DCR is capped at 200 clients with
+  unused-client pruning, `429 temporarily_unavailable` + `Retry-After`, and a boot+hourly
+  `pruneOAuthData()` sweep (codes >1 day expired, tokens >30 days expired/revoked, unused clients
+  >1 day without codes/tokens via NOT EXISTS). Token mutations/revocations serialize per
+  `(user_id, client_id)` with an advisory lock; refresh rotation preserves `authorized_at`;
+  replaying a revoked refresh token revokes the active token family; revoking a refresh token
+  revokes the grant's access+refresh pair (access-only revokes one token); `resource` must equal
+  `<base>/mcp` on authorize and token grants. Settings → MCP access lists users' clients with any
+  active refresh or access token and idempotently revokes them via
+  `src/lib/mcp-oauth.functions.ts` / `src/lib/oauth.server.ts` (never import server-only OAuth code
+  into client code; UI query wrapper `src/lib/mcp-oauth.ts` is client-safe). Origin header must
+  match `APP_URL` (or request origin), bodies are capped (1 MiB `/mcp`, 16 KiB DCR/authorize, 32 KiB
+  token/revoke), 401s carry `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource"`,
+  errors are safe (no stack/DB/secrets; never log tokens, consent JWTs or Authorization headers).
+  All tools are read-only v1 (`list_sessions`, `get_session`, `get_issues`, `get_sightings`,
   `get_questions`, `get_markers`, `get_transcript`, `get_media`, `get_screenshot`), take the user
-  id only from the token (never from tool args; inputs never accept `user_id`), and scope every SQL
-  query through `sessions.user_id`. Never expose `tracker_connections`, encrypted keys, env vars,
-  raw filesystem paths or token hashes. `src/mcp/stdio.mjs` is the stdio bridge for local clients
-  (`bun run mcp:stdio`, env `SNAG_MCP_URL` / `SNAG_MCP_TOKEN`). Docs:
+  id only from the OAuth access token (never from tool args; inputs never accept `user_id`), and
+  scope every SQL query through `sessions.user_id`. Media/screenshot URLs are short-lived signed
+  URLs (HMAC-SHA256 with `SESSION_SECRET`, 1 h), never raw filesystem paths. Never expose
+  `tracker_connections`, encrypted keys, env vars, raw filesystem paths or token hashes. Docs:
   `docs/self-hosting/09-mcp.md`.
 - **Health:** `GET /healthz` is the readiness route (`src/server.ts`): it requires `DATABASE_URL`,
   awaits `ensureSchema()` + `SELECT 1`, and returns `200 {"ok":true}` or `503 {"ok":false}`. The
@@ -78,9 +99,9 @@ Lovable-managed secrets apply.
 
 - Bun is the toolchain (`bun.lock`): `bun install`, `bun run dev` (schema applied on boot; local
   data in `./data/recordings` unless `RECORDINGS_DIR` is set), `bun run build`, `bun run start`
-  (`node .output/server/index.mjs`), `bun run mcp:stdio` (`node src/mcp/stdio.mjs`), `bun run test`,
-  `bun run test:integration` (`TEST_DATABASE_URL=postgresql://...`; needs a disposable Postgres,
-  runs `db.integration.test.ts` + `mcp.integration.test.ts`, skipped without it), `bun run lint`.
+  (`node .output/server/index.mjs`), `bun run test`, `bun run test:integration`
+  (`TEST_DATABASE_URL=postgresql://...`; needs a disposable Postgres, runs
+  `db.integration.test.ts` + `mcp.integration.test.ts`, skipped without it), `bun run lint`.
 - The self-hosted production build targets Nitro `node-server` (`vite.config.ts` defaults to it and
   honours `NITRO_PRESET`; the Dockerfile sets `NITRO_PRESET=node-server`) and starts
   `.output/server/index.mjs`; do not make the build depend on Cloudflare/Workers-only APIs.

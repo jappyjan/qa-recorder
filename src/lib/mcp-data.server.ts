@@ -1,6 +1,7 @@
 import { lstat, readFile } from "node:fs/promises";
 import { getSql, jsonValue, toNumber, toNumberOrNull, toText } from "./db.server";
 import { sessionBelongsTo } from "./data.server";
+import { buildSignedFileUrl } from "./oauth.server";
 import {
   contentTypeFor,
   ensureNoSymlink,
@@ -468,7 +469,7 @@ export async function getMediaForMcp(userId: string, sessionId: string, baseUrl:
         kind: str(row["kind"], "video"),
         label: str(row["label"]),
         path,
-        url: path ? `${baseUrl}/api/files/${path}` : null,
+        url: path ? buildSignedFileUrl(baseUrl, path) : null,
         mime_type: str(row["mime_type"]),
         size_bytes: toNumber(row["size_bytes"]),
         duration_ms: toNumber(row["duration_ms"]),
@@ -500,7 +501,7 @@ export async function getScreenshotForMcp(
   if (!(await sessionBelongsTo(userId, parsed.sessionId))) return { kind: "not-found" };
   const target = resolveRecordingPath(path);
   if (!target) return { kind: "not-found" };
-  const url = `${baseUrl}/api/files/${parsed.sessionId}/${parsed.folder}/${parsed.name}`;
+  const url = buildSignedFileUrl(baseUrl, `${parsed.sessionId}/${parsed.folder}/${parsed.name}`);
   const mimeType = contentTypeFor(parsed.name);
   let size: number;
   try {

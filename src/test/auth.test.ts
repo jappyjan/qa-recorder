@@ -12,6 +12,7 @@ import {
   isAuthRoute,
   readCookie,
   redirectUri,
+  safeAuthNext,
   verifySessionToken,
   viewerFromCookieHeader,
   viewerFromRequest,
@@ -105,6 +106,20 @@ describe("signed session cookie", () => {
     expect(header).toContain("Secure");
     process.env["APP_URL"] = "http://localhost:3000";
     expect(clearCookieHeader(SESSION_COOKIE)).not.toContain("Secure");
+  });
+
+  it("accepts only a same-origin /oauth/authorize path as the post-login next target", () => {
+    expect(safeAuthNext("/oauth/authorize?client_id=abc&state=1")).toBe(
+      "/oauth/authorize?client_id=abc&state=1",
+    );
+    expect(safeAuthNext("/oauth/authorize")).toBe("/oauth/authorize");
+    expect(safeAuthNext("/sessions")).toBeNull();
+    expect(safeAuthNext("/oauth/authorize/../sessions")).toBeNull();
+    expect(safeAuthNext("//evil.example/oauth/authorize")).toBeNull();
+    expect(safeAuthNext("https://evil.example/oauth/authorize")).toBeNull();
+    expect(safeAuthNext("/oauth/authorize\\evil")).toBeNull();
+    expect(safeAuthNext(null)).toBeNull();
+    expect(safeAuthNext("")).toBeNull();
   });
 
   it("derives the callback URL from APP_URL with an OIDC_REDIRECT_URI override", () => {
@@ -375,7 +390,12 @@ describe("OIDC authorization code + PKCE flow", () => {
     await stopServer();
   });
 
-  async function runFlow(options: { method: "post" | "basic"; override: string | null }) {
+  async function runFlow(options: {
+    method: "post" | "basic";
+    override: string | null;
+    next?: string;
+    expectedLocation?: string;
+  }) {
     state.challenge = "";
     state.nonce = "";
     state.tokenRequests = 0;
@@ -393,7 +413,9 @@ describe("OIDC authorization code + PKCE flow", () => {
     if (options.method === "basic") process.env["OIDC_CLIENT_AUTH_METHOD"] = "client_secret_basic";
     if (options.override) process.env["OIDC_REDIRECT_URI"] = options.override;
 
-    const loginUrl = "http://127.0.0.1:3000/auth/login";
+    const loginUrl = `http://127.0.0.1:3000/auth/login${
+      options.next !== undefined ? `?next=${encodeURIComponent(options.next)}` : ""
+    }`;
     const login = await handleAuthRequest(new Request(loginUrl), new URL(loginUrl));
     expect(login.status).toBe(302);
     const location = new URL(login.headers.get("location") ?? "");
@@ -426,7 +448,9 @@ describe("OIDC authorization code + PKCE flow", () => {
       new URL(callbackUrl),
     );
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("location")).toBe("/sessions");
+    expect(callback.headers.get("location")).toBe(
+      options.expectedLocation ?? options.next ?? "/sessions",
+    );
     expect(state.tokenRequests).toBe(1);
     const sessionValue = cookieFrom(callback, SESSION_COOKIE);
     expect(sessionValue).toBeTruthy();
@@ -457,5 +481,22 @@ describe("OIDC authorization code + PKCE flow", () => {
 
   it("honours an OIDC_REDIRECT_URI override path and client_secret_basic", async () => {
     await runFlow({ method: "basic", override: "http://127.0.0.1:3000/custom/callback" });
+  });
+
+  it("returns to a safe OAuth authorize next path after sign-in", async () => {
+    await runFlow({
+      method: "post",
+      override: null,
+      next: "/oauth/authorize?client_id=snag_oauth_abc&state=xyz",
+    });
+  });
+
+  it("ignores an unsafe next target and keeps the default landing page", async () => {
+    await runFlow({
+      method: "post",
+      override: null,
+      next: "https://evil.example/oauth/authorize",
+      expectedLocation: "/sessions",
+    });
   });
 });
