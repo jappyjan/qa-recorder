@@ -49,6 +49,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       "issue_sightings",
       "issues",
       "markers",
+      "mcp_tokens",
       "media_files",
       "questions",
       "schema_migrations",
@@ -58,6 +59,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     ]);
     const migrations = await sql<{ id: string }[]>`SELECT id FROM schema_migrations`;
     expect(migrations.map((m) => m.id)).toContain("0001_initial_schema");
+    expect(migrations.map((m) => m.id)).toContain("0002_mcp_tokens");
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
       WHERE relname IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'public')

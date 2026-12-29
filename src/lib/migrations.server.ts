@@ -165,4 +165,21 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
   FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
 `,
   },
+  {
+    id: "0002_mcp_tokens",
+    sql: `
+CREATE TABLE mcp_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id text NOT NULL,
+  name text NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  token_hint text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  last_used_at timestamptz,
+  expires_at timestamptz,
+  revoked_at timestamptz
+);
+CREATE INDEX mcp_tokens_user_created_idx ON mcp_tokens (user_id, created_at DESC);
+`,
+  },
 ];

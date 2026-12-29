@@ -97,6 +97,10 @@ async function handleRaw(request: Request): Promise<Response | null> {
     const { handleFileApi } = await import("./lib/files.server");
     return handleFileApi(request, url);
   }
+  if (path === "/mcp" || path === "/mcp/") {
+    const { handleMcpRequest } = await import("./lib/mcp.server");
+    return handleMcpRequest(request, url);
+  }
   return null;
 }
 

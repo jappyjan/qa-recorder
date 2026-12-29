@@ -5,6 +5,7 @@ import { FileStore } from "@tus/file-store";
 import { Server } from "@tus/server";
 import { viewerFromCookieHeader, viewerFromRequest, appUrl } from "./auth.server";
 import { sessionBelongsTo } from "./data.server";
+import { authenticateMcpToken, parseBearerHeader } from "./mcp-tokens.server";
 import {
   ensureNoSymlink,
   parseRecordingPath,
@@ -158,10 +159,36 @@ function decodeSegments(raw: string): string[] | null {
   }
 }
 
-/** GET/HEAD/DELETE/PUT for `<sessionId>/(parts|media|shots)/<name>`, cookie-authenticated. */
+/**
+ * GET/HEAD/DELETE/PUT for `<sessionId>/(parts|media|shots)/<name>`.
+ * Signed-in users use the session cookie; an MCP bearer token may only GET/HEAD (read-only).
+ */
 export async function handleFileApi(request: Request, url: URL): Promise<Response> {
   const viewer = await viewerFromRequest(request);
-  if (!viewer) return new Response("Unauthorized", { status: 401 });
+  let userId: string | null = viewer?.userId ?? null;
+  if (!userId) {
+    const token = parseBearerHeader(request.headers.get("authorization"));
+    if (!token) {
+      return new Response("Unauthorized", {
+        status: 401,
+        headers: { "WWW-Authenticate": "Bearer" },
+      });
+    }
+    const auth = await authenticateMcpToken(token);
+    if (!auth) {
+      return new Response("Unauthorized", {
+        status: 401,
+        headers: { "WWW-Authenticate": "Bearer" },
+      });
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Bearer tokens are read-only", {
+        status: 403,
+        headers: { Allow: "GET, HEAD", "Cache-Control": "no-store" },
+      });
+    }
+    userId = auth.userId;
+  }
 
   const prefix = "/api/files/";
   if (!url.pathname.startsWith(prefix)) return new Response("Not found", { status: 404 });
@@ -172,7 +199,7 @@ export async function handleFileApi(request: Request, url: URL): Promise<Respons
   const parsed = parseRecordingPath(path);
   if (!parsed) return new Response("Bad path", { status: 400 });
 
-  const owned = await sessionBelongsTo(viewer.userId, parsed.sessionId);
+  const owned = await sessionBelongsTo(userId, parsed.sessionId);
   if (!owned) return new Response("Not found", { status: 404 });
 
   try {

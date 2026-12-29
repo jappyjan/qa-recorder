@@ -14,6 +14,8 @@ volume + DeepSeek.
 - OIDC sign-in through your own provider (`openid-client`, PKCE), with a signed session cookie
 - DeepSeek for picture/speech checks, transcripts, summaries and text-to-speech
 - GitHub / Linear connections using each user's own key, stored encrypted with `APP_ENCRYPTION_KEY`
+- Read-only MCP server (`/mcp`, Streamable HTTP + stdio bridge) for AI agents, with per-user bearer
+  tokens created in Settings → MCP access (`docs/self-hosting/09-mcp.md`)
 
 ## Run locally
 
@@ -55,9 +57,10 @@ bun run dev        # http://localhost:3000; the schema is created/migrated on bo
 ## Tests and build
 
 ```sh
-bun run test                                     # unit tests (DB integration file is skipped without TEST_DATABASE_URL)
+bun run test                                     # unit tests (integration files are skipped without TEST_DATABASE_URL)
 TEST_DATABASE_URL=postgresql://user:pw@localhost:5432/snag_test bun run test:integration
-                                                 # opt-in DB/TUS/file-scoping integration tests; needs a disposable Postgres
+                                                 # opt-in DB/TUS/file-scoping/MCP integration tests; needs a disposable Postgres
+bun run mcp:stdio                                # stdio MCP bridge for local clients (SNAG_MCP_URL, SNAG_MCP_TOKEN)
 bun run lint
 bun run build                                    # Nitro node-server build into .output/
 bun run start                                    # node .output/server/index.mjs
@@ -76,6 +79,7 @@ secrets from `SERVICE_*` magic variables.
 - DeepSeek integration: [`docs/self-hosting/03-deepseek.md`](docs/self-hosting/03-deepseek.md)
 - Architecture and data decision: [`docs/self-hosting/04-database-decision.md`](docs/self-hosting/04-database-decision.md)
 - Supabase-free rewrite notes: [`docs/self-hosting/08-rewrite-notes.md`](docs/self-hosting/08-rewrite-notes.md)
+- MCP server (read-only QA access for AI agents): [`docs/self-hosting/09-mcp.md`](docs/self-hosting/09-mcp.md)
 
 Local container run: `cp .env.example .env`, fill in the blank values, generate
 `SESSION_SECRET` / `APP_ENCRYPTION_KEY` with `openssl rand -hex 32`, set `SERVICE_PASSWORD_DB` to a
@@ -84,4 +88,5 @@ throwaway `compose.override.yml` with `ports: ["3000:3000"]`, then `docker compo
 
 ## Built with
 
-TanStack Start, TypeScript, React, Tailwind CSS, Postgres, openid-client, @tus/server, DeepSeek.
+TanStack Start, TypeScript, React, Tailwind CSS, Postgres, openid-client, @tus/server, DeepSeek,
+@modelcontextprotocol/sdk.
