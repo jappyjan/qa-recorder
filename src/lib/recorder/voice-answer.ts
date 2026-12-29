@@ -89,7 +89,7 @@ const SKIP_PATTERNS = [
 ];
 
 const CORRECTION_CUE =
-  /\b(?:let me correct that|scratch that|make that|correction|i meant|i mean|actually|sorry|wait)\b/;
+  /\b(?:let me correct that|scratch that|make that|change my last answer to|change my answer to|change that to|correction|i meant|i mean|change that|change my last answer|change my answer|actually|sorry|wait)\b/;
 const CORRECTION_ALL = new RegExp(CORRECTION_CUE.source, "g");
 
 const EXPLICIT_CORRECTION =
