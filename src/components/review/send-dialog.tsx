@@ -158,6 +158,7 @@ export function SendDialog({
                   linearTeamId &&
                   (metadataQuery.data?.status === "ok" ? (
                     <LinearIssueFieldsEditor
+                      key={`${linearTeamId}:${issue.id}`}
                       issue={issue}
                       teamId={linearTeamId}
                       metadata={metadataQuery.data.metadata}
