@@ -1,11 +1,12 @@
 import { answerQuestion, speakQuestion, summarise, type AiProblem } from "../ai.functions";
 import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
+import { saveSessionClock } from "../log.functions";
 import { addMarker, createSession, getLiveState, setSessionStatus } from "../session.functions";
 import { AiPipeline, finishWaitingJobs, type AiPipelineHooks } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
-import { savePiece, saveRecording, type TrackInfo } from "./local-store";
+import { savePiece, saveRecording, updateRecordingClock, type TrackInfo } from "./local-store";
 import { SpeechDetector, toWav, type SpeechClip } from "./speech";
 import { deviceTrackId } from "./track-id";
 import type { VoiceVerdict } from "./voice-answer";
@@ -105,6 +106,7 @@ export class RecorderController {
   private recorders: MediaRecorder[] = [];
   private writes: Promise<unknown> = Promise.resolve();
   private backups: Promise<unknown> = Promise.resolve();
+  private clockWrites: Promise<void> = Promise.resolve();
   private writeFailed = false;
   private worker: Worker | null = null;
   private grabs = new Map<number, (full: Blob | null) => void>();
@@ -275,19 +277,23 @@ export class RecorderController {
         stream: source.output.stream,
       })),
     ];
+    const wallStart = Date.now();
+    this.clock.start(performance.now(), wallStart);
+    const clock = this.clock.snapshot();
     await saveRecording({
       sessionId: session.id,
       title: details.title,
-      startedAt: Date.now(),
+      startedAt: wallStart,
+      ...(clock ? { clock, clockRevision: this.clock.clockRevision() } : {}),
       tracks: tracks.map((track) => track.info),
     });
+    void this.persistClock(session.id);
 
     this.language = details.language;
     if (details.language === OTHER_LANGUAGE) this.detector = null;
     else this.detector = new SpeechDetector(audio.sampleRate);
     this.startWatching(picture);
     this.recorders = tracks.map((track) => this.record(session.id, track.info, track.stream));
-    this.clock.start(performance.now());
     this.recorders.forEach((recorder) => recorder.start(PIECE_MS));
     this.set({
       phase: "recording",
@@ -304,7 +310,8 @@ export class RecorderController {
   pause(): void {
     if (this.state.phase !== "recording") return;
     void this.finishSpeech();
-    this.clock.pause(performance.now());
+    this.clock.pause(performance.now(), Date.now());
+    if (this.state.sessionId) void this.persistClock(this.state.sessionId);
     this.recorders.forEach((recorder) => recorder.pause());
     this.command({ type: "watch", on: false });
     this.set({ phase: "paused", answerCheck: null });
@@ -313,7 +320,8 @@ export class RecorderController {
   resume(): void {
     if (this.state.phase !== "paused") return;
     this.recorders.forEach((recorder) => recorder.resume());
-    this.clock.resume(performance.now());
+    this.clock.resume(performance.now(), Date.now());
+    if (this.state.sessionId) void this.persistClock(this.state.sessionId);
     this.command({ type: "watch", on: true });
     this.set({ phase: "recording" });
   }
@@ -343,10 +351,13 @@ export class RecorderController {
     const { sessionId } = this.state;
     if (!sessionId || !this.isActive()) return;
     const lastWords = this.state.phase === "recording" ? this.finishSpeech() : null;
-    this.clock.pause(performance.now());
+    this.clock.stop(performance.now(), Date.now());
     const duration = this.position();
     this.command({ type: "watch", on: false });
     this.set({ phase: "saving", progress: { label: "Finishing the recording", fraction: 0 } });
+    // Persist the stopped clock before slow recorder/finalise/status work so
+    // events arriving around stop get the final clock boundaries.
+    await this.persistClock(sessionId);
     await lastWords;
     await Promise.all(
       this.recorders.map(
@@ -368,6 +379,28 @@ export class RecorderController {
       console.error("Could not update the session", error);
     }
     await this.save();
+  }
+
+  /**
+   * Best-effort persistence of the wall-clock alignment (local IndexedDB and
+   * server), serialized in call order; each write carries its monotonic
+   * revision so the server ignores any stale overwrite.
+   */
+  private persistClock(sessionId: string): Promise<void> {
+    const clock = this.clock.snapshot();
+    const revision = this.clock.clockRevision();
+    if (!clock) return Promise.resolve();
+    this.clockWrites = this.clockWrites.then(async () => {
+      await Promise.all([
+        updateRecordingClock(sessionId, clock, revision).catch((error: unknown) =>
+          console.error("Could not store the recording clock locally", error),
+        ),
+        saveSessionClock({ data: { sessionId, clock, revision } }).catch((error: unknown) =>
+          console.error("Could not save the recording clock", error),
+        ),
+      ]);
+    });
+    return this.clockWrites;
   }
 
   /** Stores the recording; can be called again when an earlier attempt failed. */

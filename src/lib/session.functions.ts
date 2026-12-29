@@ -116,6 +116,9 @@ export const deleteSessionFn = createServerFn({ method: "POST" })
     await removeSessionDirectory(data.sessionId);
     await removeTusUploadsForSession(data.sessionId);
     await deleteSessionRecord(context.user.id, data.sessionId);
+    // Remove anything an in-flight ingest recreated before it observed the
+    // deleted session; such a request cleans up its own file on session-missing.
+    await removeSessionDirectory(data.sessionId).catch(() => undefined);
   });
 
 /* ---------- recorder ---------- */
@@ -248,7 +251,7 @@ export const removeRecordingFiles = createServerFn({ method: "POST" })
     await assertSessionOwned(context.user.id, data.sessionId);
     for (const path of data.paths) {
       const parsed = parseRecordingPath(path);
-      if (!parsed || parsed.sessionId !== data.sessionId) {
+      if (!parsed || parsed.sessionId !== data.sessionId || parsed.folder === "logs") {
         throw Object.assign(new Error("Invalid path"), { statusCode: 400 });
       }
     }

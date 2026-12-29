@@ -232,16 +232,90 @@ COMMENT ON COLUMN tracker_connections.linear_settings IS 'Per-user Linear AI tog
 `,
   },
   {
-    id: "0004_voice_answer_revisions",
+    id: "0004_session_logs",
+    sql: `
+CREATE TABLE ingest_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  label text NOT NULL DEFAULT '',
+  token_hash text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  last_used_at timestamptz,
+  revoked_at timestamptz
+);
+CREATE INDEX ingest_tokens_session_idx ON ingest_tokens (session_id, created_at DESC, id);
+
+CREATE TABLE log_chunks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  source text NOT NULL,
+  path text NOT NULL,
+  received_at timestamptz NOT NULL DEFAULT now(),
+  first_ts timestamptz,
+  last_ts timestamptz,
+  first_at_ms integer,
+  last_at_ms integer,
+  bytes integer NOT NULL,
+  event_count integer NOT NULL,
+  error_count integer NOT NULL DEFAULT 0
+);
+CREATE INDEX log_chunks_session_idx ON log_chunks (session_id, received_at DESC, id);
+
+CREATE TABLE session_clock (
+  session_id uuid PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  started_at timestamptz NOT NULL,
+  stopped_at timestamptz,
+  pauses jsonb NOT NULL DEFAULT '[]'::jsonb,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TRIGGER session_clock_touch BEFORE UPDATE ON session_clock
+  FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
+COMMENT ON COLUMN session_clock.pauses IS 'Array of {"pausedAt": ISO-8601 wall time, "resumedAt": ISO-8601 wall time or null}.';
+`,
+  },
+  {
+    id: "0005_log_issue_links",
+    sql: `
+CREATE TABLE log_issue_links (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  issue_id uuid NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+  event_ref text NOT NULL,
+  at_ms integer,
+  source text NOT NULL,
+  level text NOT NULL,
+  excerpt text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (issue_id, event_ref)
+);
+CREATE INDEX log_issue_links_session_idx ON log_issue_links (session_id, created_at DESC, id);
+CREATE INDEX log_issue_links_issue_idx ON log_issue_links (issue_id, created_at, id);
+`,
+  },
+  {
+    id: "0006_session_logs_ai_opt_in",
+    sql: `
+ALTER TABLE sessions ADD COLUMN logs_ai_enabled boolean NOT NULL DEFAULT false;
+`,
+  },
+  {
+    id: "0007_session_clock_revision",
+    sql: `
+ALTER TABLE session_clock ADD COLUMN revision integer NOT NULL DEFAULT 0;
+`,
+  },
+  {
+    id: "0008_voice_answer_revisions",
     sql: `
 ALTER TABLE questions
-  ADD COLUMN answered_by text NOT NULL DEFAULT 'user'
+  ADD COLUMN IF NOT EXISTS answered_by text NOT NULL DEFAULT 'user'
     CHECK (answered_by IN ('user','voice','ai')),
-  ADD COLUMN issue_created boolean NOT NULL DEFAULT false;
+  ADD COLUMN IF NOT EXISTS issue_created boolean NOT NULL DEFAULT false;
 
 ALTER TABLE issue_sightings
-  ADD COLUMN question_id uuid REFERENCES questions(id) ON DELETE SET NULL;
-CREATE INDEX issue_sightings_question_idx ON issue_sightings (question_id);
+  ADD COLUMN IF NOT EXISTS question_id uuid REFERENCES questions(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS issue_sightings_question_idx ON issue_sightings (question_id);
 `,
   },
 ];

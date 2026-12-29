@@ -189,7 +189,7 @@ export async function handleFileApi(request: Request, url: URL): Promise<Respons
   if (!segments) return new Response("Bad path", { status: 400 });
   const path = segments.join("/");
   const parsed = parseRecordingPath(path);
-  if (!parsed) return new Response("Bad path", { status: 400 });
+  if (!parsed || parsed.folder === "logs") return new Response("Bad path", { status: 400 });
 
   const viewer = await viewerFromRequest(request);
   let userId: string | null = viewer?.userId ?? null;

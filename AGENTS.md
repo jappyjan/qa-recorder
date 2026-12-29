@@ -38,8 +38,10 @@ Lovable-managed secrets apply.
   requests.
 - **Files:** recordings and screenshots live under `RECORDINGS_DIR` (code default
   `./data/recordings`, gitignored; compose sets `/data/recordings` on `snag-data`), laid out as
-  `<sessionId>/(parts|media|shots)/<name>`; in-flight TUS uploads use `.tus/`. They are served only
-  through the app's authenticated routes. `src/lib/storage.server.ts` validates paths strictly
+  `<sessionId>/(parts|media|shots|logs)/<name>`; in-flight TUS uploads use `.tus/`. Session log
+  chunks (`logs/<source>-<chunkId>.ndjson`) are written only through the token-authenticated raw
+  ingest endpoint (`POST /api/ingest*`), never through `/api/files`, and are deleted with the
+  session. They are served only through the app's authenticated routes. `src/lib/storage.server.ts` validates paths strictly
   (UUID/folder/name regex, resolved path under `RECORDINGS_DIR`, `lstat` rejects symlinks) and
   every route checks session ownership before read, write or delete. `/api/files/...` accepts the
   session cookie for all methods; an OAuth access token (`Authorization: Bearer <access token>`, or
