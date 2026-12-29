@@ -10,6 +10,7 @@ import {
   checkAgain,
   discardFailedAiChecks,
   discardOutboxItem,
+  isOwnerBlocked,
   recoveryTitle,
   retryAiJobs,
   retryOutboxItem,
@@ -125,10 +126,6 @@ function phaseDetail(item: RecoveryItem): string {
   }
   if (item.phase === "owned") return "Only one tab handles a recording at a time.";
   return "Try again when you are ready.";
-}
-
-function isOwnerBlocked(item: RecoveryItem): boolean {
-  return item.problem === "owner" || item.message === OWNER_MISMATCH_ERROR;
 }
 
 function ItemActions({ item, online }: { item: RecoveryItem; online: boolean }) {

@@ -21,9 +21,11 @@ import { isUnauthorizedError, notifyAuthExpired } from "@/lib/auth-errors";
 import { useRecovery } from "@/lib/recorder/use-recovery";
 import { formatTime, type SessionSummary } from "@/lib/domain";
 import { clearJobs, clearOutbox, clearRecording } from "@/lib/recorder/local-store";
+import { OWNER_MISMATCH_ERROR } from "@/lib/recorder/outbox";
 import {
   checkAgain,
   discardFailedAiChecks,
+  isOwnerBlocked,
   recoverSession,
   recoveryTitle,
   requestOutboxFlush,
@@ -221,64 +223,76 @@ function LocalPending({
         {!online && <span className="text-sm text-muted-foreground">Offline</span>}
       </div>
       <ul className="border-t">
-        {items.map((item) => (
-          <li
-            key={item.sessionId}
-            className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-4 border-b py-3"
-          >
-            <div className="min-w-0">
-              <p className="truncate font-medium">
-                {item.title}{" "}
-                <span className="font-normal text-muted-foreground">— {recoveryTitle(item)}</span>
-              </p>
-              <p className="mt-0.5 text-sm text-muted-foreground">
-                {item.message ||
-                  (item.phase === "local"
-                    ? "Local only — saved in this browser."
-                    : item.phase === "syncing"
-                      ? "Uploading to the server."
-                      : item.phase === "waiting-ai"
-                        ? "Saved on the server; AI checks still to run."
-                        : item.phase === "owned"
-                          ? "Only one tab handles a recording at a time."
-                          : "Needs a retry.")}
-              </p>
-              {item.phase === "syncing" && (
-                <Progress className="mt-2 h-1.5" value={(item.progress?.fraction ?? 0) * 100} />
-              )}
-            </div>
-            {item.phase === "waiting-ai" ? (
-              <div className="flex items-center gap-2">
+        {items.map((item) => {
+          const ownerBlocked = isOwnerBlocked(item);
+          const disabledTitle = ownerBlocked
+            ? OWNER_MISMATCH_ERROR
+            : !online
+              ? "Try again when you are back online"
+              : undefined;
+          return (
+            <li
+              key={item.sessionId}
+              className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-4 border-b py-3"
+            >
+              <div className="min-w-0">
+                <p className="truncate font-medium">
+                  {item.title}{" "}
+                  <span className="font-normal text-muted-foreground">— {recoveryTitle(item)}</span>
+                </p>
+                <p className="mt-0.5 text-sm text-muted-foreground">
+                  {ownerBlocked
+                    ? OWNER_MISMATCH_ERROR
+                    : item.message ||
+                      (item.phase === "local"
+                        ? "Local only — saved in this browser."
+                        : item.phase === "syncing"
+                          ? "Uploading to the server."
+                          : item.phase === "waiting-ai"
+                            ? "Saved on the server; AI checks still to run."
+                            : item.phase === "owned"
+                              ? "Only one tab handles a recording at a time."
+                              : "Needs a retry.")}
+                </p>
+                {item.phase === "syncing" && (
+                  <Progress className="mt-2 h-1.5" value={(item.progress?.fraction ?? 0) * 100} />
+                )}
+              </div>
+              {item.phase === "waiting-ai" ? (
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!online || ownerBlocked}
+                    title={disabledTitle}
+                    onClick={() => void retryAiJobs(item.sessionId)}
+                  >
+                    {item.permanentJobs > 0 ? "Retry" : "Try AI checks"}
+                  </Button>
+                  {item.permanentJobs > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => void discardFailedAiChecks(item.sessionId)}
+                    >
+                      Discard
+                    </Button>
+                  )}
+                </div>
+              ) : item.phase === "local" || item.phase === "failed" ? (
                 <Button
                   variant="outline"
                   size="sm"
-                  disabled={!online}
-                  onClick={() => void retryAiJobs(item.sessionId)}
+                  disabled={!online || ownerBlocked}
+                  title={disabledTitle}
+                  onClick={() => void retryRecording(item.sessionId)}
                 >
-                  {item.permanentJobs > 0 ? "Retry" : "Try AI checks"}
+                  Try again
                 </Button>
-                {item.permanentJobs > 0 && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void discardFailedAiChecks(item.sessionId)}
-                  >
-                    Discard
-                  </Button>
-                )}
-              </div>
-            ) : item.phase === "local" || item.phase === "failed" ? (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!online}
-                onClick={() => void retryRecording(item.sessionId)}
-              >
-                Try again
-              </Button>
-            ) : null}
-          </li>
-        ))}
+              ) : null}
+            </li>
+          );
+        })}
       </ul>
     </section>
   );
@@ -313,19 +327,21 @@ function SessionItem({ session, onDelete }: { session: SessionRow; onDelete: () 
           </span>
           {session.status !== "ready" && (
             <span className="ml-3">
-              {local?.phase === "syncing"
-                ? "Uploading…"
-                : local?.phase === "waiting-ai"
-                  ? "Waiting for AI"
-                  : local?.phase === "owned"
-                    ? local.owner === "other-tab"
-                      ? "In progress elsewhere"
-                      : "In progress here"
-                    : local?.phase === "failed"
-                      ? local.quotaError
-                        ? "Storage full"
-                        : "Waiting to retry"
-                      : "Not saved yet"}
+              {local && isOwnerBlocked(local)
+                ? "Saved under another account"
+                : local?.phase === "syncing"
+                  ? "Uploading…"
+                  : local?.phase === "waiting-ai"
+                    ? "Waiting for AI"
+                    : local?.phase === "owned"
+                      ? local.owner === "other-tab"
+                        ? "In progress elsewhere"
+                        : "In progress here"
+                      : local?.phase === "failed"
+                        ? local.quotaError
+                          ? "Storage full"
+                          : "Waiting to retry"
+                        : "Not saved yet"}
             </span>
           )}
         </p>
@@ -354,6 +370,7 @@ function Recover({ session }: { session: SessionRow }) {
   const local = items.find((item) => item.sessionId === session.id);
   const [progress, setProgress] = useState<{ label: string; fraction: number } | null>(null);
   const busyElsewhere = local?.phase === "owned" && local.owner === "other-tab";
+  const ownerBlocked = local ? isOwnerBlocked(local) : false;
   const activeProgress = progress ?? (local?.phase === "syncing" ? local.progress : null) ?? null;
 
   useEffect(() => {
@@ -364,6 +381,7 @@ function Recover({ session }: { session: SessionRow }) {
   }, [activeProgress]);
 
   async function recover() {
+    if (ownerBlocked) return;
     setProgress({ label: "Looking for the recording", fraction: 0 });
     try {
       const outcome = await recoverSession(session.id, { onProgress: setProgress });
@@ -407,7 +425,19 @@ function Recover({ session }: { session: SessionRow }) {
     );
   }
   return (
-    <Button variant="outline" size="sm" onClick={recover} disabled={!online}>
+    <Button
+      variant="outline"
+      size="sm"
+      onClick={recover}
+      disabled={!online || ownerBlocked}
+      title={
+        ownerBlocked
+          ? OWNER_MISMATCH_ERROR
+          : !online
+            ? "Finish saving when you are back online"
+            : undefined
+      }
+    >
       Finish saving
     </Button>
   );

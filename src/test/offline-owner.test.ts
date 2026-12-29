@@ -22,7 +22,7 @@ import {
   saveRecording,
   type LocalRecording,
 } from "@/lib/recorder/local-store";
-import { getRecoveryState, runRecovery } from "@/lib/recorder/recovery";
+import { getRecoveryState, isOwnerBlocked, runRecovery } from "@/lib/recorder/recovery";
 import { writeCachedViewer } from "@/lib/viewer-cache";
 
 const SESSION = "11111111-2222-4333-8444-555555555555";
@@ -96,6 +96,13 @@ afterEach(async () => {
 });
 
 describe("local work ownership", () => {
+  it("shares the owner-blocked predicate across coordinator, sessions list and review panel", () => {
+    expect(isOwnerBlocked({ problem: "owner", message: "" })).toBe(true);
+    expect(isOwnerBlocked({ problem: null, message: OWNER_MISMATCH_ERROR })).toBe(true);
+    expect(isOwnerBlocked({ problem: null, message: "Waiting to retry" })).toBe(false);
+    expect(isOwnerBlocked({ problem: "failed", message: "" })).toBe(false);
+  });
+
   it("pauses queued changes saved under another account until that account signs in", async () => {
     writeCachedViewer({ userId: "user-a", email: "a@example.com" }, storage, Date.now());
     await enqueueOutbox({

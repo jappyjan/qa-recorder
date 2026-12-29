@@ -430,7 +430,7 @@ describe("OIDC authorization code + PKCE flow", () => {
       new URL(callbackUrl),
     );
     expect(callback.status).toBe(302);
-    expect(callback.headers.get("location")).toBe("/sessions");
+    expect(callback.headers.get("location")).toBe("/sessions?signedIn=1");
     expect(state.tokenRequests).toBe(1);
     const sessionValue = cookieFrom(callback, SESSION_COOKIE);
     expect(sessionValue).toBeTruthy();

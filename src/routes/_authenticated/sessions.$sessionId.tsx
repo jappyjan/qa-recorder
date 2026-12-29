@@ -38,10 +38,15 @@ import {
   type Question,
   type Region,
 } from "@/lib/domain";
-import { PROBLEM_TEXT, discardFailedAiJobs, resetAiJobsForRetry } from "@/lib/recorder/ai-pipeline";
+import { discardFailedAiJobs, resetAiJobsForRetry } from "@/lib/recorder/ai-pipeline";
 import { createAiJobResumer, type AiJobResumer } from "@/lib/recorder/ai-resume";
 import { clearSummaryKey, countJobs, getOrCreateSummaryKey } from "@/lib/recorder/local-store";
 import { useRecovery } from "@/lib/recorder/use-recovery";
+import {
+  waitingChecksCanRetry,
+  waitingChecksMessage,
+  waitingChecksView,
+} from "@/lib/recorder/waiting-checks";
 import { downloadBlob } from "@/lib/report/download";
 import { markdownReport } from "@/lib/report/issue-text";
 import {
@@ -503,6 +508,7 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
   const [retryable, setRetryable] = useState(0);
   const [busy, setBusy] = useState(false);
   const [scheduled, setScheduled] = useState(false);
+  const [ownerBlocked, setOwnerBlocked] = useState(false);
   const resumer = useRef<AiJobResumer | null>(null);
   const summarised = useRef(false);
   const active = count > 0;
@@ -523,16 +529,19 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
     setRetryable(0);
     setBusy(false);
     setScheduled(false);
+    setOwnerBlocked(false);
     const runner = createAiJobResumer(sessionId, {
       onProgress: (remaining) => setLeft(remaining),
       onState: (state) => {
-        setProblem(state.problem);
-        setDetail(state.detail ?? null);
-        setPermanent(state.permanent ?? 0);
-        setRetryable(state.retryable ?? 0);
-        setBusy(state.busy === true);
-        setScheduled(state.nextRetryAt !== null);
-        setLeft(state.left > 0 ? state.left : null);
+        const view = waitingChecksView(state);
+        setProblem(view.problem);
+        setDetail(view.detail);
+        setPermanent(view.permanent);
+        setRetryable(view.retryable);
+        setBusy(view.busy);
+        setScheduled(view.scheduled);
+        setLeft(view.left);
+        setOwnerBlocked(view.ownerBlocked);
       },
       onFinished: async () => {
         if (!summarised.current) {
@@ -577,23 +586,23 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
 
   if (count === 0) return null;
   const waiting = left === null;
-  const canRetry = waiting || permanent > 0 || busy || retryable > 0;
-  const message = !online
-    ? "Waiting for a connection. The checks resume automatically when you are back online."
-    : problem
-      ? `${PROBLEM_TEXT[problem]}${detail ? ` ${detail}` : ""}`
-      : busy
-        ? scheduled
-          ? "AI checks are running in another tab. They are tried again shortly."
-          : "AI checks are running in another tab. Try again to continue."
-        : waiting || scheduled
-          ? "This will try again on its own."
-          : "The checks did not continue automatically. Try again.";
+  const canRetry = waitingChecksCanRetry({ left, permanent, busy, retryable, ownerBlocked });
+  const message = waitingChecksMessage({
+    online,
+    problem,
+    detail,
+    busy,
+    scheduled,
+    waiting,
+    ownerBlocked,
+  });
   async function retryNow() {
+    if (ownerBlocked) return;
     await resetAiJobsForRetry(sessionId).catch(() => undefined);
     setPermanent(0);
     setDetail(null);
     setProblem(null);
+    setOwnerBlocked(false);
     await resumer.current?.kick().catch(() => setLeft(null));
   }
   async function discardFailed() {

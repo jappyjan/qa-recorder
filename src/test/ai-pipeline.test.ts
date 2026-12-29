@@ -483,6 +483,21 @@ describe("AI job persistence and resume", () => {
     expect(after[0]?.lastProblem).toBe("failed");
   });
 
+  it("preserves a busy outage classification without incrementing later jobs", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    ai.checkMoment.mockResolvedValue({ ok: false, problem: "busy", outage: true });
+    await saveJob(pictureJob());
+    await saveJob({ ...pictureJob(), atMs: 2000 });
+    await saveJob({ ...pictureJob(), atMs: 3000 });
+    const during = await runWaitingJobs(SESSION);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    expect(during.left).toBe(3);
+    expect(during.problem).toBe("busy");
+    const after = await listJobs(SESSION);
+    expect(after.map((job) => job.attempts)).toEqual([1, 0, 0]);
+    expect(after[0]?.lastProblem).toBe("busy");
+  });
+
   it("waits for pending question answers to flush before running AI checks", async () => {
     const questionId = "44444444-4444-4444-8444-444444444444";
     await enqueueOutbox({

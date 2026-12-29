@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { decideAuthenticatedRoute, decideAuthRoute, decideIndexRoute } from "@/lib/auth-routing";
-import { normalizeAuthSearch, signInNotice } from "@/lib/auth-search";
+import { claimSignedInFlag, normalizeAuthSearch, signInNotice } from "@/lib/auth-search";
 import type { ViewerResolution } from "@/lib/viewer-resolver";
 
 const VIEWER = { userId: "user-1", email: "qa@example.com" };
@@ -89,6 +89,27 @@ describe("auth route decisions", () => {
       offline: true,
     });
     expect(normalizeAuthSearch({ expired: "false", offline: "0" })).toEqual({});
+  });
+
+  it("consumes only the one-time signedIn=1 callback flag and keeps other search params", () => {
+    expect(claimSignedInFlag("?signedIn=1")).toEqual({ signedIn: true, cleanSearch: "" });
+    expect(claimSignedInFlag("page=2&signedIn=1")).toEqual({
+      signedIn: true,
+      cleanSearch: "?page=2",
+    });
+    expect(claimSignedInFlag("?page=2&signedIn=1")).toEqual({
+      signedIn: true,
+      cleanSearch: "?page=2",
+    });
+    expect(claimSignedInFlag("?problem=true")).toEqual({
+      signedIn: false,
+      cleanSearch: "?problem=true",
+    });
+    expect(claimSignedInFlag("?signedIn=true")).toEqual({
+      signedIn: false,
+      cleanSearch: "?signedIn=true",
+    });
+    expect(claimSignedInFlag("")).toEqual({ signedIn: false, cleanSearch: "" });
   });
 
   it("ignores the stale offline notice once the browser is back online", () => {

@@ -5,7 +5,6 @@ import { Button } from "@/components/ui/button";
 import { decideAuthRoute } from "@/lib/auth-routing";
 import { normalizeAuthSearch, signInNotice } from "@/lib/auth-search";
 import { resolveViewer } from "@/lib/viewer-resolver";
-import { clearPendingLogout } from "@/lib/viewer-cache";
 
 export const Route = createFileRoute("/auth")({
   ssr: false,
@@ -54,8 +53,8 @@ function SignIn() {
   const notice = signInNotice({ online, expired, offline });
 
   function signIn() {
-    // A fresh sign-in supersedes any offline sign-out that still needs replaying.
-    clearPendingLogout();
+    // Keep any pending-logout marker until the callback confirms a fresh session:
+    // if the provider flow fails or is cancelled, the old cookie must not sign us back in.
     setBusy(true);
     setError(null);
     // Full-page navigation: /auth/login answers with a redirect to the OIDC provider.

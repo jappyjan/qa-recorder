@@ -2,6 +2,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import { errorStatus, isUnauthorizedError } from "@/lib/auth-errors";
+import { claimSignedInFlag } from "@/lib/auth-search";
 import { shouldRetryQuery } from "@/lib/query-retry";
 import { SIGN_OUT_STORAGE_KEY, announceSignOut, signOut, subscribeSignOut } from "@/lib/sign-out";
 import {
@@ -301,6 +302,35 @@ describe("resolveViewer", () => {
     expect(result).toEqual({ status: "signed-out", offline: false, expired: false });
     expect(isLogoutPending(storage)).toBe(false);
     expect(readCachedViewer(storage, NOW)).toBeNull();
+  });
+
+  it("keeps the pending logout on a failed sign-in and clears it only after the signed-in flag", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    setPendingLogout(storage, NOW);
+    // A cancelled/denied provider flow lands on /auth?problem=true without the flag.
+    const failed = claimSignedInFlag("?problem=true");
+    expect(failed.signedIn).toBe(false);
+    expect(isLogoutPending(storage)).toBe(true);
+    const failedLogout = vi.fn(async () => new Response(null, { status: 500 }));
+    const fetchViewer = vi.fn(async () => VIEWER);
+    await expect(
+      resolveViewer({ storage, isOnline: online, logout: failedLogout, fetchViewer }),
+    ).resolves.toEqual({ status: "signed-out", offline: false, expired: false });
+    expect(fetchViewer).not.toHaveBeenCalled();
+    expect(isLogoutPending(storage)).toBe(true);
+
+    // The callback's fresh sign-in flag clears the marker before resolving the new cookie.
+    const succeeded = claimSignedInFlag("?signedIn=1");
+    expect(succeeded).toEqual({ signedIn: true, cleanSearch: "" });
+    if (succeeded.signedIn) clearPendingLogout(storage);
+    expect(isLogoutPending(storage)).toBe(false);
+    await expect(resolveViewer({ storage, isOnline: online, fetchViewer })).resolves.toEqual({
+      status: "authenticated",
+      viewer: VIEWER,
+      source: "server",
+      offline: false,
+    });
+    expect(fetchViewer).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the pending logout while offline and on network failure", async () => {

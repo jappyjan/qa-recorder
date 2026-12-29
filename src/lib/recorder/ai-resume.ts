@@ -79,6 +79,7 @@ export function createAiJobResumer(
     clearTimer();
     running = (async (): Promise<AiResumeState> => {
       let state: Omit<AiResumeState, "nextRetryAt">;
+      let threw = false;
       try {
         const result = await runWaitingJobs(sessionId, handlers.onProgress);
         state = {
@@ -94,8 +95,12 @@ export function createAiJobResumer(
           permanent: result.permanent ?? 0,
         };
       } catch (error) {
+        threw = true;
         console.error("Waiting AI checks could not run", error);
-        const left = await countJobs(sessionId).catch(() => 0);
+        const counted = await countJobs(sessionId).catch(() => null);
+        // Unknown queue size stays non-zero so the UI keeps waiting/retrying instead of
+        // treating the failure as an empty queue.
+        const left = counted ?? 1;
         state = {
           left,
           problem: "failed",
@@ -105,12 +110,12 @@ export function createAiJobResumer(
           offline: false,
           owner: false,
           auth: false,
-          retryable: left,
+          retryable: counted ?? 1,
           permanent: 0,
         };
       }
       if (stopped) return { ...state, nextRetryAt: null };
-      if (state.left === 0) {
+      if (!threw && state.left === 0) {
         failures = 0;
         handlers.onState?.({ ...state, nextRetryAt: null });
         await handlers.onFinished?.();

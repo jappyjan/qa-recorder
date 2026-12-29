@@ -66,6 +66,11 @@ export interface RecoveryState {
   storageError: string | null;
 }
 
+/** Items saved under another account cannot be retried until that account signs in. */
+export function isOwnerBlocked(item: Pick<RecoveryItem, "problem" | "message">): boolean {
+  return item.problem === "owner" || item.message === OWNER_MISMATCH_ERROR;
+}
+
 export function recoveryTitle(item: RecoveryItem): string {
   if (item.phase === "waiting-ai") {
     if (item.permanentJobs > 0) {

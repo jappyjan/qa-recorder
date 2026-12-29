@@ -411,8 +411,14 @@ export async function runWaitingJobs(
         break;
       }
       if (result.transport || result.outage) {
-        await saveJob({ ...job, attempts, lastProblem: "failed" });
-        lastProblem = "failed";
+        await saveJob({
+          ...job,
+          attempts,
+          lastProblem: result.problem,
+          ...(result.detail ? { lastError: result.detail } : {}),
+        });
+        lastProblem = result.problem;
+        detail = result.detail ?? detail;
         // An outage stops the queue: later jobs keep their ordering and attempts.
         break;
       }

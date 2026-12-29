@@ -45,8 +45,10 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   for providers that require HTTP Basic.
 - `GET <callback>` (default `/auth/callback`, path from `OIDC_REDIRECT_URI`) → checks state cookie,
   exchanges code (PKCE + expected state/nonce, ID token required), sets session cookie, 302 to
-  `/sessions`. Any failure (bad/missing state, IdP error) → 302 **`/auth?problem=true`**
-  (the `/auth` page accepts `problem=true`, `problem=1`, numeric 1).
+  `/sessions?signedIn=1`. The protected route consumes that one-time flag (removes it with
+  `history.replaceState` and clears any pending-logout marker before resolving the viewer). Any
+  failure (bad/missing state, IdP error) → 302 **`/auth?problem=true`** (the `/auth` page accepts
+  `problem=true`, `problem=1`, numeric 1) and keeps any pending-logout marker.
 - `POST /auth/logout` only → same-origin check (`Origin`, else `Sec-Fetch-Site: same-origin`, else
   `Referer`; cross-site or header-less requests get 403), clears both `snag_session` and
   `snag_oidc` cookies, 303 to `/auth`. `GET /auth/logout` → 405. `src/lib/sign-out.ts` uses POST.
@@ -121,9 +123,11 @@ standalone`, 192/512 `any` icons and a 512 `maskable` icon) plus `public/icons/*
   `snag.logoutPending.v1` and clears the cached viewer/cache **before** announcing to other tabs
   and posting `/auth/logout` best-effort. A pending marker prevents other tabs from querying or
   caching the still-valid server viewer; in-flight `resolveViewer` results from before the epoch
-  bump are discarded. The marker is cleared only after a successful logout response or fresh
-  sign-in; offline or failed POSTs replay on the next online resolution (`flushPendingLogout`).
-  Local data stays in the browser and syncs after signing back in as the same account: new local
+  bump are discarded. The marker is cleared only after a successful logout response or a
+  server-confirmed fresh sign-in (`/sessions?signedIn=1` from the callback); clicking Sign in does
+  not clear it, so a cancelled or failed provider sign-in keeps the marker and the old cookie cannot
+  bounce back to `/sessions`. Offline or failed POSTs replay on the next online resolution
+  (`flushPendingLogout`). Local data stays in the browser and syncs after signing back in as the same account: new local
   recordings/outbox items store the owner's OIDC `sub` (`ownerId`) and are paused
   (`errorKind: "owner"`) while another account is signed in. Local data is not encrypted and is
   tied to this browser profile.

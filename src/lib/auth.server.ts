@@ -187,6 +187,7 @@ function sameOrigin(request: Request): boolean {
 /* ---------- OIDC (authorization code + PKCE, state, nonce) ---------- */
 
 const FAILED_SIGN_IN = "/auth?problem=true";
+const SIGNED_IN_REDIRECT = "/sessions?signedIn=1";
 
 let cached: { key: string; config: Promise<client.Configuration> } | undefined;
 
@@ -304,7 +305,7 @@ async function handleCallback(url: URL, cookieHeaderValue: string | null): Promi
       email: typeof claims["email"] === "string" ? claims["email"] : "",
     };
     const session = await createSessionToken(viewer);
-    return redirect("/sessions", [
+    return redirect(SIGNED_IN_REDIRECT, [
       clearState,
       cookieHeader(SESSION_COOKIE, session, SESSION_SECONDS),
     ]);
