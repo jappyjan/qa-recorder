@@ -41,6 +41,8 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   only as SHA-256 hex hashes; no FK to a users table (OIDC `sub`). `0003_drop_mcp_tokens` runs
   `DROP TABLE IF EXISTS mcp_tokens` so dev DBs that applied the earlier unmerged migration clean up
   (fresh DBs no-op).
+- `0004_voice_answer_revisions` adds `questions.answered_by`, `questions.issue_created` and
+  `issue_sightings.question_id` for reversible voice answers.
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first
   request) and every query awaits the same idempotent promise, so a briefly unavailable DB at boot

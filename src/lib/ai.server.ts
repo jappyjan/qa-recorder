@@ -27,6 +27,7 @@ import {
   addUsageRecord,
   assertSessionOwned,
   claimQuestion,
+  claimVoiceAnswer,
   createIssueRecord,
   getSessionBundle,
   linkQuestionToIssue,
@@ -105,6 +106,7 @@ interface SettleOptions {
   issueId?: string;
   /** The moment that confirmed the question (AI speech/picture check), if any. */
   confirmation?: ConfirmationMoment;
+  answeredBy?: "user" | "voice" | "ai";
 }
 
 function sameMoment(a: MomentPlace, b: MomentPlace): boolean {
@@ -117,17 +119,22 @@ function sameMoment(a: MomentPlace, b: MomentPlace): boolean {
   );
 }
 
-/** Closes a question and returns the issue it belongs to, if it turned out to be a defect. */
-export async function settleQuestion(
+/** Applies a claimed question's issue side effects; reopens it if they fail. */
+async function applySettledQuestion(
   userId: string,
-  questionId: string,
+  question: {
+    id: string;
+    candidate: Json;
+    at_ms: number;
+    session_id: string;
+    region: Json | null;
+    screenshot_path: string | null;
+  },
   verdict: "yes" | "no" | "skipped",
   options: SettleOptions = {},
 ): Promise<string | null> {
-  // Claiming the row first keeps a click and a spoken answer from both creating an issue.
-  const question = await claimQuestion(userId, questionId, verdict, options.answer ?? "");
-  if (!question || verdict !== "yes") return null;
-
+  if (verdict !== "yes") return null;
+  const questionId = question.id;
   try {
     const candidate = question.candidate as Candidate;
     const finding = findingSchema.parse(candidate);
@@ -144,6 +151,7 @@ export async function settleQuestion(
     const sessionId = question.session_id;
     let issueId =
       options.issueId ?? (await findSameIssue(userId, sessionId, finding, questionMoment.atMs));
+    const createdIssue = !issueId;
     if (issueId) {
       const sightings: Parameters<typeof addSightingRecords>[1] = [];
       if (confirmation && sameMoment(questionMoment, confirmation)) {
@@ -157,6 +165,7 @@ export async function settleQuestion(
           note: confirmation.note || findingNote,
           region: confirmation.region as Json | null,
           screenshotPath: confirmation.screenshotPath,
+          questionId,
         });
       } else {
         sightings.push({
@@ -168,6 +177,7 @@ export async function settleQuestion(
           note: findingNote,
           region: questionMoment.region as Json | null,
           screenshotPath: questionMoment.screenshotPath,
+          questionId,
         });
         if (confirmation) {
           sightings.push({
@@ -179,6 +189,7 @@ export async function settleQuestion(
             note: confirmation.note || findingNote,
             region: confirmation.region as Json | null,
             screenshotPath: confirmation.screenshotPath,
+            questionId,
           });
         }
       }
@@ -205,16 +216,79 @@ export async function settleQuestion(
             note: confirmation.note || findingNote,
             region: confirmation.region as Json | null,
             screenshotPath: confirmation.screenshotPath,
+            questionId,
           },
         ]);
       }
     }
-    await linkQuestionToIssue(userId, questionId, issueId);
+    await linkQuestionToIssue(userId, questionId, issueId, createdIssue, true);
     return issueId;
   } catch (failure) {
     await reopenQuestion(userId, questionId);
     throw failure;
   }
+}
+
+/** Closes a question and returns the issue it belongs to, if it turned out to be a defect. */
+export async function settleQuestion(
+  userId: string,
+  questionId: string,
+  verdict: "yes" | "no" | "skipped",
+  options: SettleOptions = {},
+): Promise<string | null> {
+  // Claiming the row first keeps a click and a spoken answer from both creating an issue.
+  const question = await claimQuestion(
+    userId,
+    questionId,
+    verdict,
+    options.answer ?? "",
+    options.answeredBy ?? "user",
+  );
+  if (!question) return null;
+  return applySettledQuestion(userId, question, verdict, options);
+}
+
+export type VoiceAnswerOutcome = "answered" | "revised" | "unchanged" | "already-answered";
+
+export interface VoiceAnswerResult {
+  outcome: VoiceAnswerOutcome;
+  verdict: "yes" | "no" | "skipped";
+}
+
+// One in-process lock per question so claim/reverse and issue side effects cannot interleave.
+const questionAnswerLocks = new Map<string, Promise<unknown>>();
+
+async function withQuestionAnswerLock<T>(questionId: string, work: () => Promise<T>): Promise<T> {
+  const previous = questionAnswerLocks.get(questionId) ?? Promise.resolve();
+  const run = previous.then(() => work());
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  questionAnswerLocks.set(questionId, tail);
+  try {
+    return await run;
+  } finally {
+    if (questionAnswerLocks.get(questionId) === tail) questionAnswerLocks.delete(questionId);
+  }
+}
+
+/** Applies a spoken verdict, revising a previous voice answer when needed. */
+export async function answerVoiceQuestion(
+  userId: string,
+  questionId: string,
+  verdict: "yes" | "no" | "skipped",
+): Promise<VoiceAnswerResult> {
+  return withQuestionAnswerLock(questionId, async () => {
+    const claim = await claimVoiceAnswer(userId, questionId, verdict);
+    if (claim.outcome === "already-answered") {
+      const current = claim.status && claim.status !== "open" ? claim.status : verdict;
+      return { outcome: "already-answered", verdict: current };
+    }
+    if (claim.outcome === "unchanged") return { outcome: "unchanged", verdict };
+    await applySettledQuestion(userId, claim.question, verdict, { answeredBy: "voice" });
+    return { outcome: claim.outcome, verdict };
+  });
 }
 
 function issueFields(finding: Finding) {
@@ -419,6 +493,7 @@ export async function analyseMoment(userId: string, moment: Moment) {
     const where = await place(region);
     await settleQuestion(userId, entry.id, "yes", {
       answer: note,
+      answeredBy: "ai",
       confirmation: {
         source: where.source,
         atMs: where.atMs,
@@ -437,7 +512,10 @@ export async function analyseMoment(userId: string, moment: Moment) {
       if (answer.verdict === "yes") await confirm(entry, answer.note, null);
       else {
         settled.add(entry.ref);
-        await settleQuestion(userId, entry.id, "no", { answer: answer.note });
+        await settleQuestion(userId, entry.id, "no", {
+          answer: answer.note,
+          answeredBy: "ai",
+        });
       }
     }
   }

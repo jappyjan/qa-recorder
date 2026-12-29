@@ -1,16 +1,18 @@
 import { answerQuestion, speakQuestion, summarise, type AiProblem } from "../ai.functions";
 import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
 import { addMarker, createSession, getLiveState, setSessionStatus } from "../session.functions";
-import { AiPipeline, finishWaitingJobs } from "./ai-pipeline";
+import { AiPipeline, finishWaitingJobs, type AiPipelineHooks } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
 import { savePiece, saveRecording, type TrackInfo } from "./local-store";
 import { SpeechDetector, toWav, type SpeechClip } from "./speech";
 import { deviceTrackId } from "./track-id";
+import type { VoiceVerdict } from "./voice-answer";
 
 export const WARNING_AT_MS = 55 * 60_000;
 export const LIMIT_MS = 60 * 60_000;
+export const VOICE_CORRECTION_WINDOW_MS = 20_000;
 const PIECE_MS = 5000;
 const VIDEO_BITS_PER_SECOND = 2_500_000;
 
@@ -30,6 +32,18 @@ export interface SessionDetails {
 
 export type Phase = "setup" | "recording" | "paused" | "saving" | "saved" | "save-failed";
 
+export interface VoiceAnswerCheck {
+  questionId: string;
+  status: "checking" | "unclear";
+}
+
+export interface LastVoiceAnswer {
+  questionId: string;
+  verdict: VoiceVerdict;
+  at: number;
+  revised?: boolean;
+}
+
 export interface RecorderState {
   phase: Phase;
   sessionId: string | null;
@@ -41,6 +55,11 @@ export interface RecorderState {
   spokenQuestions: boolean;
   problem: AiProblem | null;
   progress: FinaliseProgress | null;
+  /** A voice source is on, the language is English, and speech can be transcribed. */
+  voiceAnswers: boolean;
+  readingQuestion: boolean;
+  answerCheck: VoiceAnswerCheck | null;
+  lastVoiceAnswer: LastVoiceAnswer | null;
 }
 
 interface Source {
@@ -62,6 +81,10 @@ const INITIAL: RecorderState = {
   spokenQuestions: false,
   problem: null,
   progress: null,
+  voiceAnswers: false,
+  readingQuestion: false,
+  answerCheck: null,
+  lastVoiceAnswer: null,
 };
 
 export function canRecord(): boolean {
@@ -87,18 +110,51 @@ export class RecorderController {
   private grabs = new Map<number, (full: Blob | null) => void>();
   private grabId = 0;
   private detector: SpeechDetector | null = null;
+  private language: string | null = null;
   private watched: MediaStreamVideoTrack | null = null;
   private playingQuestion = false;
   private asking = false;
   private readonly asked = new Set<string>();
   private wakeLock: WakeLockSentinel | null = null;
   private pipeline: AiPipeline;
+  private readonly hooks: AiPipelineHooks;
 
   constructor(private readonly onWriteProblem: (message: string) => void) {
+    this.hooks = {
+      onVoiceUnclear: (questionId) => this.setAnswerCheck(questionId, "unclear"),
+      onVoiceAnswered: ({ questionId, verdict, revised }) => {
+        if (!this.isActive()) return;
+        this.set({
+          answerCheck: null,
+          lastVoiceAnswer: { questionId, verdict, at: Date.now(), revised },
+        });
+      },
+      onVoiceAlreadyAnswered: (questionId) => {
+        if (!this.isActive()) return;
+        const change: Partial<RecorderState> = {};
+        if (this.state.lastVoiceAnswer?.questionId === questionId) change.lastVoiceAnswer = null;
+        if (this.state.answerCheck?.questionId === questionId) change.answerCheck = null;
+        if (Object.keys(change).length > 0) this.set(change);
+      },
+    };
     this.pipeline = new AiPipeline(
-      () => void this.refresh(),
-      (problem) => this.set({ problem }),
+      () => {
+        if (this.state.answerCheck?.status === "checking") this.set({ answerCheck: null });
+        void this.refresh();
+      },
+      (problem) => this.set({ problem, ...(problem ? { answerCheck: null } : {}) }),
+      this.hooks,
     );
+  }
+
+  private voiceReady(): boolean {
+    return this.language === "en" && this.detector !== null && !!this.sources.get("voice")?.info.on;
+  }
+
+  private setAnswerCheck(questionId: string, status: VoiceAnswerCheck["status"]) {
+    if (this.state.phase !== "recording") return;
+    if (this.state.questions[0]?.id !== questionId) return;
+    this.set({ answerCheck: { questionId, status } });
   }
 
   readonly subscribe = (listener: () => void) => {
@@ -226,6 +282,7 @@ export class RecorderController {
       tracks: tracks.map((track) => track.info),
     });
 
+    this.language = details.language;
     if (details.language === OTHER_LANGUAGE) this.detector = null;
     else this.detector = new SpeechDetector(audio.sampleRate);
     this.startWatching(picture);
@@ -236,6 +293,9 @@ export class RecorderController {
       phase: "recording",
       sessionId: session.id,
       spokenQuestions: details.spokenQuestions,
+      voiceAnswers: this.voiceReady(),
+      answerCheck: null,
+      lastVoiceAnswer: null,
     });
     this.command({ type: "watch", on: true });
     void this.keepAwake();
@@ -247,7 +307,7 @@ export class RecorderController {
     this.clock.pause(performance.now());
     this.recorders.forEach((recorder) => recorder.pause());
     this.command({ type: "watch", on: false });
-    this.set({ phase: "paused" });
+    this.set({ phase: "paused", answerCheck: null });
   }
 
   resume(): void {
@@ -272,6 +332,10 @@ export class RecorderController {
 
   async answer(questionId: string, verdict: "yes" | "no" | "skipped"): Promise<void> {
     await answerQuestion({ data: { questionId, verdict } });
+    this.set({
+      ...(this.state.answerCheck?.questionId === questionId ? { answerCheck: null } : {}),
+      ...(this.state.lastVoiceAnswer?.questionId === questionId ? { lastVoiceAnswer: null } : {}),
+    });
     await this.refresh();
   }
 
@@ -329,7 +393,7 @@ export class RecorderController {
   private async finishChecks(sessionId: string) {
     this.set({ progress: { label: "Finishing the AI checks", fraction: 1 } });
     await this.pipeline.finish();
-    const { left } = await finishWaitingJobs(sessionId);
+    const { left } = await finishWaitingJobs(sessionId, undefined, this.hooks);
     if (left > 0) return;
     this.set({ progress: { label: "Writing the summary", fraction: 1 } });
     await summarise({ data: { sessionId } });
@@ -343,6 +407,8 @@ export class RecorderController {
   release(): void {
     this.state.screen?.stream.getTracks().forEach((track) => track.stop());
     [...this.sources.keys()].forEach((id) => this.disconnect(id));
+    this.detector = null;
+    this.language = null;
     this.worker?.terminate();
     this.worker = null;
     this.watched?.stop();
@@ -354,7 +420,13 @@ export class RecorderController {
     this.mix = null;
     void this.wakeLock?.release();
     this.wakeLock = null;
-    this.set({ screen: null });
+    this.set({
+      screen: null,
+      voiceAnswers: false,
+      readingQuestion: false,
+      answerCheck: null,
+      lastVoiceAnswer: null,
+    });
   }
 
   private set(change: Partial<RecorderState>) {
@@ -395,7 +467,10 @@ export class RecorderController {
   }
 
   private publishSources() {
-    this.set({ sources: [...this.sources.values()].map((source) => source.info) });
+    this.set({
+      sources: [...this.sources.values()].map((source) => source.info),
+      voiceAnswers: this.voiceReady(),
+    });
   }
 
   private record(sessionId: string, info: TrackInfo, stream: MediaStream): MediaRecorder {
@@ -508,6 +583,16 @@ export class RecorderController {
     if (!sessionId) return;
     const now = this.position();
     const at = (ago: number) => Math.max(0, Math.round(now - ago));
+    const answerQuestionId = this.state.voiceAnswers ? this.state.questions[0]?.id : undefined;
+    const last = this.state.lastVoiceAnswer;
+    const reviseQuestionId =
+      this.state.voiceAnswers &&
+      last &&
+      last.questionId !== answerQuestionId &&
+      Date.now() - last.at <= VOICE_CORRECTION_WINDOW_MS
+        ? last.questionId
+        : undefined;
+    if (answerQuestionId) this.setAnswerCheck(answerQuestionId, "checking");
     const full = await this.grab();
     void this.pipeline.add({
       sessionId,
@@ -517,6 +602,8 @@ export class RecorderController {
       audio: toWav(clip.samples),
       full,
       transcribed: false,
+      ...(answerQuestionId ? { answerQuestionId } : {}),
+      ...(reviseQuestionId ? { reviseQuestionId } : {}),
     });
   }
 
@@ -525,7 +612,14 @@ export class RecorderController {
     if (!sessionId) return;
     try {
       const { issues, questions } = await getLiveState({ data: { sessionId } });
-      this.set({ issues, questions });
+      const current = this.state.answerCheck;
+      const answerCheck = current && current.questionId === questions[0]?.id ? current : null;
+      const lastAnswer = this.state.lastVoiceAnswer;
+      const lastVoiceAnswer =
+        lastAnswer && questions.some((question) => question.id === lastAnswer.questionId)
+          ? null
+          : lastAnswer;
+      this.set({ issues, questions, answerCheck, lastVoiceAnswer });
       void this.askAloud();
     } catch (error) {
       console.error("Could not refresh the live issues", error);
@@ -545,6 +639,7 @@ export class RecorderController {
       if (!stillOpen || !this.isActive()) return;
       const player = new Audio(`data:audio/wav;base64,${result.audio}`);
       this.playingQuestion = true;
+      this.set({ readingQuestion: true });
       await player.play();
       await new Promise((resolve) => {
         player.onended = player.onerror = resolve;
@@ -554,6 +649,7 @@ export class RecorderController {
     } finally {
       this.playingQuestion = false;
       this.asking = false;
+      this.set({ readingQuestion: false });
     }
   }
 
