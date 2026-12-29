@@ -50,6 +50,10 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       "issues",
       "markers",
       "media_files",
+      "oauth_access_tokens",
+      "oauth_authorization_codes",
+      "oauth_clients",
+      "oauth_refresh_tokens",
       "questions",
       "schema_migrations",
       "sessions",
@@ -58,7 +62,9 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     ]);
     const migrations = await sql<{ id: string }[]>`SELECT id FROM schema_migrations`;
     expect(migrations.map((m) => m.id)).toContain("0001_initial_schema");
+    expect(migrations.map((m) => m.id)).toContain("0002_mcp_oauth");
     expect(migrations.map((m) => m.id)).toContain("0002_linear_settings");
+    expect(migrations.map((m) => m.id)).toContain("0003_drop_mcp_tokens");
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
       WHERE relname IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'public')
