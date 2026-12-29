@@ -248,7 +248,7 @@ export const removeRecordingFiles = createServerFn({ method: "POST" })
     await assertSessionOwned(context.user.id, data.sessionId);
     for (const path of data.paths) {
       const parsed = parseRecordingPath(path);
-      if (!parsed || parsed.sessionId !== data.sessionId) {
+      if (!parsed || parsed.sessionId !== data.sessionId || parsed.folder === "logs") {
         throw Object.assign(new Error("Invalid path"), { statusCode: 400 });
       }
     }

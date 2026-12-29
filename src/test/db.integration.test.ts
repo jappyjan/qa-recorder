@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { mkdtemp, rm } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -7,6 +8,10 @@ import { createSessionCookieForTest } from "./test-helpers";
 import * as data from "@/lib/data.server";
 import { closeDb, ensureSchema, getSql } from "@/lib/db.server";
 import { handleFileApi, handleTusRequest } from "@/lib/files.server";
+import { handleIngestRequest, resetIngestRateLimitsForTest } from "@/lib/ingest.server";
+import * as logs from "@/lib/logs.server";
+import { MAX_SESSION_LOG_BYTES } from "@/lib/log-schema";
+import { logChunkPath, removeSessionDirectory } from "@/lib/storage.server";
 
 const TEST_URL = process.env["TEST_DATABASE_URL"];
 const run = TEST_URL ? describe : describe.skip;
@@ -45,19 +50,23 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       WHERE table_schema = 'public' ORDER BY table_name
     `;
     expect(tables.map((t) => t.table_name)).toEqual([
+      "ingest_tokens",
       "issue_exports",
       "issue_sightings",
       "issues",
+      "log_chunks",
       "markers",
       "media_files",
       "questions",
       "schema_migrations",
+      "session_clock",
       "sessions",
       "tracker_connections",
       "transcript_segments",
     ]);
     const migrations = await sql<{ id: string }[]>`SELECT id FROM schema_migrations`;
     expect(migrations.map((m) => m.id)).toContain("0001_initial_schema");
+    expect(migrations.map((m) => m.id)).toContain("0002_session_logs");
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
       WHERE relname IN (SELECT table_name FROM information_schema.tables WHERE table_schema = 'public')
@@ -506,5 +515,461 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       vi.unstubAllGlobals();
       delete process.env["DEEPSEEK_API_KEY"];
     }
+  });
+
+  it("creates single-session ingest tokens stored as hashes only", async () => {
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Secret log session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const sessionB = await data.createSessionRecord(USER_B, {
+      title: "Other user session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    await expect(logs.createIngestTokenRecord(USER_B, sessionA, "intrusion")).rejects.toMatchObject(
+      { statusCode: 404 },
+    );
+
+    const created = await logs.createIngestTokenRecord(USER_A, sessionA, "browser");
+    expect(created.token.startsWith("snag_ing_")).toBe(true);
+    expect(created.label).toBe("browser");
+    const sql = await getSql();
+    const rows = await sql<Record<string, unknown>[]>`
+      SELECT * FROM ingest_tokens WHERE id = ${created.id}::uuid
+    `;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.["token_hash"]).toBe(logs.hashIngestToken(created.token));
+    expect(JSON.stringify(rows[0])).not.toContain(created.token);
+    expect(rows[0]?.["user_id"]).toBe(USER_A);
+    expect(rows[0]?.["last_used_at"]).toBeNull();
+
+    const listed = await logs.listIngestTokensRecord(USER_A, sessionA);
+    expect(listed).toEqual([
+      expect.objectContaining({
+        id: created.id,
+        session_id: sessionA,
+        label: "browser",
+        last_used_at: null,
+        revoked_at: null,
+      }),
+    ]);
+    expect(Object.keys(listed[0]!).sort()).toEqual([
+      "created_at",
+      "id",
+      "label",
+      "last_used_at",
+      "revoked_at",
+      "session_id",
+    ]);
+    await expect(logs.listIngestTokensRecord(USER_B, sessionA)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+
+    const second = await logs.createIngestTokenRecord(USER_A, sessionA, "server");
+    expect(second.token).not.toBe(created.token);
+    expect(await logs.authenticateIngestToken(created.token)).toMatchObject({
+      tokenId: created.id,
+      sessionId: sessionA,
+      userId: USER_A,
+    });
+    expect(await logs.authenticateIngestToken("snag_ing_unknown")).toBeNull();
+    expect(await logs.authenticateIngestToken("")).toBeNull();
+
+    const touched = await sql<{ last_used_at: string | null }[]>`
+      SELECT last_used_at FROM ingest_tokens WHERE id = ${created.id}::uuid
+    `;
+    expect(touched[0]?.last_used_at).not.toBeNull();
+
+    await expect(logs.revokeIngestTokenRecord(USER_B, sessionA, created.id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await expect(logs.revokeIngestTokenRecord(USER_A, sessionB, created.id)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await logs.revokeIngestTokenRecord(USER_A, sessionA, created.id);
+    const firstRevoke = await sql<{ revoked_at: string | null }[]>`
+      SELECT revoked_at FROM ingest_tokens WHERE id = ${created.id}::uuid
+    `;
+    expect(firstRevoke[0]?.revoked_at).not.toBeNull();
+    await logs.revokeIngestTokenRecord(USER_A, sessionA, created.id); // idempotent
+    expect(await logs.authenticateIngestToken(created.token)).toBeNull();
+    expect(await logs.authenticateIngestToken(second.token)).not.toBeNull();
+
+    await expect(
+      logs.revokeIngestTokenRecord(USER_A, sessionA, "00000000-0000-4000-8000-000000000000"),
+    ).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it("persists the session clock and validates it per owner", async () => {
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Clock session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const clock = {
+      startedAt: "2026-12-29T10:00:00.000Z",
+      stoppedAt: "2026-12-29T10:01:00.000Z",
+      pauses: [{ pausedAt: "2026-12-29T10:00:10.000Z", resumedAt: "2026-12-29T10:00:20.000Z" }],
+    };
+    expect(await logs.getSessionClockRecord(USER_A, sessionA)).toBeNull();
+    await expect(logs.saveSessionClockRecord(USER_B, sessionA, clock)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    await logs.saveSessionClockRecord(USER_A, sessionA, clock);
+    expect(await logs.getSessionClockRecord(USER_A, sessionA)).toEqual(clock);
+    await expect(logs.getSessionClockRecord(USER_B, sessionA)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    // Upsert replaces the clock.
+    const updated = { ...clock, stoppedAt: null };
+    await logs.saveSessionClockRecord(USER_A, sessionA, updated);
+    expect(await logs.getSessionClockRecord(USER_A, sessionA)).toEqual(updated);
+    await expect(
+      logs.saveSessionClockRecord(USER_A, sessionA, {
+        startedAt: "not-a-date",
+        stoppedAt: null,
+        pauses: [],
+      }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it("ingests redacted NDJSON/JSON/gzip chunks, maps at_ms and enforces limits", async () => {
+    resetIngestRateLimitsForTest();
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Logs integration secret title",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const token = await logs.createIngestTokenRecord(USER_A, sessionA, "collector");
+    const T0 = Date.parse("2026-12-29T10:00:00.000Z");
+    const iso = (offset: number) => new Date(T0 + offset).toISOString();
+    const clock = {
+      startedAt: iso(0),
+      stoppedAt: iso(60_000),
+      pauses: [{ pausedAt: iso(10_000), resumedAt: iso(20_000) }],
+    };
+    await logs.saveSessionClockRecord(USER_A, sessionA, clock);
+
+    const ingestUrl = new URL(`http://localhost:3000/api/ingest/${token.token}`);
+    const ndjson = [
+      JSON.stringify({
+        ts: iso(5000),
+        level: "warning",
+        source: "browser",
+        message: "auth failed Bearer supersecret123456 Authorization: Bearer topsecret999999",
+        attrs: {
+          password: "hunter2",
+          body: "request body should vanish",
+          headers: { authorization: "Bearer header-secret", "content-type": "application/json" },
+          email: "jane@example.com",
+        },
+      }),
+      JSON.stringify({ ts: iso(15_000), level: "info", message: "during pause", atMs: 123 }),
+      "not-json",
+      JSON.stringify({ ts: iso(70_000), level: "error", message: "after stop" }),
+    ].join("\n");
+    const response = await handleIngestRequest(
+      new Request(ingestUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson", "X-Snag-Source": "browser" },
+        body: ndjson,
+      }),
+      ingestUrl,
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
+    const result = (await response.json()) as Record<string, unknown>;
+    expect(result).toMatchObject({ ok: true, accepted: 3, rejected: 1 });
+    expect(typeof result["chunkId"]).toBe("string");
+
+    const chunkPath = logChunkPath(sessionA, "browser", String(result["chunkId"]));
+    expect(result["chunkPath"]).toBe(chunkPath);
+    const file = await readFile(join(recordings, chunkPath), "utf8");
+    expect(file.endsWith("\n")).toBe(true);
+    const stored = file
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(stored).toHaveLength(3);
+    expect(stored[0]).toMatchObject({
+      ts: iso(5000),
+      level: "warn",
+      source: "browser",
+      atMs: 5000,
+    });
+    expect(stored[0]?.["receivedAt"]).toEqual(expect.any(String));
+    const firstText = JSON.stringify(stored[0]);
+    expect(firstText).not.toContain("supersecret123456");
+    expect(firstText).not.toContain("topsecret999999");
+    expect(firstText).not.toContain("hunter2");
+    expect(firstText).not.toContain("request body should vanish");
+    expect(firstText).not.toContain("header-secret");
+    expect(firstText).not.toContain("jane@example.com");
+    expect(firstText).toContain("[REDACTED]");
+    expect(firstText).toContain("application/json");
+    expect((stored[0]?.["attrs"] as Record<string, unknown>)["email"]).toBe("[REDACTED_EMAIL]");
+    expect(stored[1]).toMatchObject({ atMs: null, message: "during pause" });
+    expect(stored[2]).toMatchObject({ atMs: null, message: "after stop" });
+
+    const chunks = await logs.listLogChunksRecord(USER_A, sessionA);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]).toMatchObject({
+      session_id: sessionA,
+      source: "browser",
+      path: chunkPath,
+      first_ts: iso(5000),
+      last_ts: iso(70_000),
+      first_at_ms: 5000,
+      last_at_ms: null,
+      event_count: 3,
+      error_count: 1,
+    });
+    expect(chunks[0]!.bytes).toBe(new TextEncoder().encode(file).byteLength);
+    await expect(logs.listLogChunksRecord(USER_B, sessionA)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+
+    // Token clock endpoint exposes only clock info, with no-store and CORS.
+    const clockUrl = new URL(`http://localhost:3000/api/ingest/${token.token}/clock`);
+    const clockResponse = await handleIngestRequest(new Request(clockUrl), clockUrl);
+    expect(clockResponse.status).toBe(200);
+    expect(clockResponse.headers.get("cache-control")).toBe("no-store");
+    const clockBody = (await clockResponse.json()) as Record<string, unknown>;
+    expect(clockBody).toMatchObject({ ok: true, hasClock: true, clock });
+    expect(JSON.stringify(clockBody)).not.toContain("Logs integration secret title");
+
+    // Header auth + JSON body + path source default.
+    const headerUrl = new URL("http://localhost:3000/api/ingest");
+    const headerResponse = await handleIngestRequest(
+      new Request(headerUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token.token}`,
+          "Content-Type": "application/json",
+          "X-Snag-Source": "server",
+        },
+        body: JSON.stringify({ ts: iso(25_000), level: "info", message: "header auth" }),
+      }),
+      headerUrl,
+    );
+    expect(headerResponse.status).toBe(200);
+    const headerResult = (await headerResponse.json()) as Record<string, unknown>;
+    expect(headerResult["accepted"]).toBe(1);
+    const headerPath = logChunkPath(sessionA, "server", String(headerResult["chunkId"]));
+    expect(await readFile(join(recordings, headerPath), "utf8")).toContain('"atMs":15000');
+
+    // gzip NDJSON with the token in the X-Snag-Ingest-Key header and source header.
+    const gzipUrl = new URL("http://localhost:3000/api/ingest");
+    const gzipBody = gzipSync(
+      [
+        JSON.stringify({ ts: iso(30_000), level: "debug", message: "gzip one" }),
+        JSON.stringify({ ts: iso(30_500), level: "info", message: "gzip two" }),
+      ].join("\n"),
+    );
+    const gzipResponse = await handleIngestRequest(
+      new Request(gzipUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-ndjson",
+          "Content-Encoding": "gzip",
+          "X-Snag-Ingest-Key": token.token,
+          "X-Snag-Source": "server",
+        },
+        body: new Uint8Array(gzipBody),
+      }),
+      gzipUrl,
+    );
+    expect(gzipResponse.status).toBe(200);
+    expect(((await gzipResponse.json()) as Record<string, unknown>)["accepted"]).toBe(2);
+
+    // All-rejected request stores nothing.
+    const before = await logs.listLogChunksRecord(USER_A, sessionA);
+    const rejectedResponse = await handleIngestRequest(
+      new Request(ingestUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: '{"ts":"bad","message":"x"}\nnot-json\n',
+      }),
+      ingestUrl,
+    );
+    expect(rejectedResponse.status).toBe(200);
+    expect(await rejectedResponse.json()).toMatchObject({
+      accepted: 0,
+      rejected: 2,
+      chunkId: null,
+    });
+    expect(await logs.listLogChunksRecord(USER_A, sessionA)).toHaveLength(before.length);
+
+    // Bad content type / bad JSON / oversized decompression / oversized body / quota.
+    const badType = await handleIngestRequest(
+      new Request(ingestUrl, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: "hi",
+      }),
+      ingestUrl,
+    );
+    expect(badType.status).toBe(415);
+    const badJson = await handleIngestRequest(
+      new Request(ingestUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{oops",
+      }),
+      ingestUrl,
+    );
+    expect(badJson.status).toBe(400);
+
+    const bomb = gzipSync(Buffer.alloc(1.5 * 1024 * 1024, "a"));
+    const bombResponse = await handleIngestRequest(
+      new Request(ingestUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-ndjson",
+          "Content-Encoding": "gzip",
+        },
+        body: new Uint8Array(bomb),
+      }),
+      ingestUrl,
+    );
+    expect(bombResponse.status).toBe(413);
+    expect(await bombResponse.json()).toMatchObject({ code: "body_too_large" });
+
+    const hugeBody = await handleIngestRequest(
+      new Request(ingestUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: "x".repeat(300 * 1024),
+      }),
+      ingestUrl,
+    );
+    expect(hugeBody.status).toBe(413);
+
+    const sql = await getSql();
+    await sql`
+      UPDATE log_chunks SET bytes = ${MAX_SESSION_LOG_BYTES}
+      WHERE session_id = ${sessionA}::uuid
+    `;
+    const quotaResponse = await handleIngestRequest(
+      new Request(ingestUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: JSON.stringify({ ts: iso(40_000), message: "over quota" }),
+      }),
+      ingestUrl,
+    );
+    expect(quotaResponse.status).toBe(413);
+    expect(await quotaResponse.json()).toMatchObject({ code: "quota_exceeded" });
+    for (const chunk of before) {
+      await sql`UPDATE log_chunks SET bytes = ${chunk.bytes} WHERE id = ${chunk.id}::uuid`;
+    }
+  });
+
+  it("rejects revoked and unknown tokens and rate limits per token", async () => {
+    resetIngestRateLimitsForTest();
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Revoked token session",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const created = await logs.createIngestTokenRecord(USER_A, sessionA, "temp");
+    const url = new URL(`http://localhost:3000/api/ingest/${created.token}/server`);
+    await logs.revokeIngestTokenRecord(USER_A, sessionA, created.id);
+    const revoked = await handleIngestRequest(
+      new Request(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: JSON.stringify({ ts: Date.now(), message: "nope" }),
+      }),
+      url,
+    );
+    expect(revoked.status).toBe(401);
+    const clockRevoked = await handleIngestRequest(
+      new Request(new URL(`http://localhost:3000/api/ingest/${created.token}/clock`)),
+      new URL(`http://localhost:3000/api/ingest/${created.token}/clock`),
+    );
+    expect(clockRevoked.status).toBe(401);
+    const unknownUrl = new URL("http://localhost:3000/api/ingest/snag_ing_does_not_exist/server");
+    const unknown = await handleIngestRequest(
+      new Request(unknownUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: JSON.stringify({ ts: Date.now(), message: "nope" }),
+      }),
+      unknownUrl,
+    );
+    expect(unknown.status).toBe(401);
+
+    // Rate limit: 60 requests per window per token.
+    resetIngestRateLimitsForTest();
+    const limited = await logs.createIngestTokenRecord(USER_A, sessionA, "limited");
+    const limitedUrl = new URL(`http://localhost:3000/api/ingest/${limited.token}/server`);
+    const send = () =>
+      handleIngestRequest(
+        new Request(limitedUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-ndjson" },
+          body: '{"ts":"bad"}\n',
+        }),
+        limitedUrl,
+      );
+    for (let i = 0; i < 60; i++) {
+      const res = await send();
+      expect(res.status, `request ${i + 1}`).toBe(200);
+    }
+    const blocked = await send();
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("retry-after")).toBeTruthy();
+    expect(await blocked.json()).toMatchObject({ code: "rate_limited" });
+    resetIngestRateLimitsForTest();
+  });
+
+  it("deletes a session's log files, tokens, chunks and clock with the session", async () => {
+    const sessionA = await data.createSessionRecord(USER_A, {
+      title: "Logs to delete",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const token = await logs.createIngestTokenRecord(USER_A, sessionA, "doomed");
+    const T0 = Date.parse("2026-12-29T11:00:00.000Z");
+    await logs.saveSessionClockRecord(USER_A, sessionA, {
+      startedAt: new Date(T0).toISOString(),
+      stoppedAt: null,
+      pauses: [],
+    });
+    const url = new URL(`http://localhost:3000/api/ingest/${token.token}/server`);
+    const response = await handleIngestRequest(
+      new Request(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: JSON.stringify({ ts: T0 + 1000, message: "delete me" }),
+      }),
+      url,
+    );
+    expect(response.status).toBe(200);
+    const result = (await response.json()) as Record<string, unknown>;
+    const filePath = join(recordings, logChunkPath(sessionA, "server", String(result["chunkId"])));
+    await expect(access(filePath)).resolves.toBeUndefined();
+
+    await removeSessionDirectory(sessionA);
+    await data.deleteSessionRecord(USER_A, sessionA);
+    await expect(access(filePath)).rejects.toThrow();
+    const sql = await getSql();
+    const counts = await sql<{ chunks: number; tokens: number; clocks: number }[]>`
+      SELECT
+        (SELECT count(*)::int FROM log_chunks WHERE session_id = ${sessionA}::uuid) AS chunks,
+        (SELECT count(*)::int FROM ingest_tokens WHERE session_id = ${sessionA}::uuid) AS tokens,
+        (SELECT count(*)::int FROM session_clock WHERE session_id = ${sessionA}::uuid) AS clocks
+    `;
+    expect(counts[0]).toEqual({ chunks: 0, tokens: 0, clocks: 0 });
+    expect(await logs.authenticateIngestToken(token.token)).toBeNull();
   });
 });

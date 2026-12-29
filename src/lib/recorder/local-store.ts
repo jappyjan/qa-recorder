@@ -1,4 +1,5 @@
 /** Recording pieces and unfinished AI checks, kept in this browser until they are safely stored. */
+import type { SessionClockData } from "../log-clock";
 
 export interface TrackInfo {
   id: string;
@@ -10,6 +11,8 @@ export interface LocalRecording {
   sessionId: string;
   title: string;
   startedAt: number;
+  /** Wall-clock start, stop and pause intervals for aligning logs to the recording. */
+  clock?: SessionClockData;
   tracks: TrackInfo[];
 }
 
@@ -87,6 +90,16 @@ export const saveRecording = (recording: LocalRecording) =>
 
 export const getRecording = (sessionId: string): Promise<LocalRecording | undefined> =>
   run("recordings", "readonly", (store) => store.get(sessionId));
+
+/** Updates the persisted clock of an existing local recording (used on pause/resume/stop). */
+export async function updateRecordingClock(
+  sessionId: string,
+  clock: SessionClockData,
+): Promise<void> {
+  const existing = await getRecording(sessionId);
+  if (!existing) return;
+  await saveRecording({ ...existing, clock });
+}
 
 export const listRecordings = (): Promise<LocalRecording[]> =>
   run("recordings", "readonly", (store) => store.getAll());

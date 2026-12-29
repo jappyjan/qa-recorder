@@ -97,6 +97,10 @@ async function handleRaw(request: Request): Promise<Response | null> {
     const { handleFileApi } = await import("./lib/files.server");
     return handleFileApi(request, url);
   }
+  if (path === "/api/ingest" || path.startsWith("/api/ingest/")) {
+    const { handleIngestRequest } = await import("./lib/ingest.server");
+    return handleIngestRequest(request, url);
+  }
   return null;
 }
 

@@ -1,11 +1,12 @@
 import { answerQuestion, speakQuestion, summarise, type AiProblem } from "../ai.functions";
 import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
+import { saveSessionClock } from "../log.functions";
 import { addMarker, createSession, getLiveState, setSessionStatus } from "../session.functions";
 import { AiPipeline, finishWaitingJobs } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
-import { savePiece, saveRecording, type TrackInfo } from "./local-store";
+import { savePiece, saveRecording, updateRecordingClock, type TrackInfo } from "./local-store";
 import { SpeechDetector, toWav, type SpeechClip } from "./speech";
 import { deviceTrackId } from "./track-id";
 
@@ -219,18 +220,22 @@ export class RecorderController {
         stream: source.output.stream,
       })),
     ];
+    const wallStart = Date.now();
+    this.clock.start(performance.now(), wallStart);
+    const clock = this.clock.snapshot();
     await saveRecording({
       sessionId: session.id,
       title: details.title,
-      startedAt: Date.now(),
+      startedAt: wallStart,
+      ...(clock ? { clock } : {}),
       tracks: tracks.map((track) => track.info),
     });
+    void this.persistClock(session.id);
 
     if (details.language === OTHER_LANGUAGE) this.detector = null;
     else this.detector = new SpeechDetector(audio.sampleRate);
     this.startWatching(picture);
     this.recorders = tracks.map((track) => this.record(session.id, track.info, track.stream));
-    this.clock.start(performance.now());
     this.recorders.forEach((recorder) => recorder.start(PIECE_MS));
     this.set({
       phase: "recording",
@@ -244,7 +249,8 @@ export class RecorderController {
   pause(): void {
     if (this.state.phase !== "recording") return;
     void this.finishSpeech();
-    this.clock.pause(performance.now());
+    this.clock.pause(performance.now(), Date.now());
+    if (this.state.sessionId) void this.persistClock(this.state.sessionId);
     this.recorders.forEach((recorder) => recorder.pause());
     this.command({ type: "watch", on: false });
     this.set({ phase: "paused" });
@@ -253,7 +259,8 @@ export class RecorderController {
   resume(): void {
     if (this.state.phase !== "paused") return;
     this.recorders.forEach((recorder) => recorder.resume());
-    this.clock.resume(performance.now());
+    this.clock.resume(performance.now(), Date.now());
+    if (this.state.sessionId) void this.persistClock(this.state.sessionId);
     this.command({ type: "watch", on: true });
     this.set({ phase: "recording" });
   }
@@ -279,7 +286,7 @@ export class RecorderController {
     const { sessionId } = this.state;
     if (!sessionId || !this.isActive()) return;
     const lastWords = this.state.phase === "recording" ? this.finishSpeech() : null;
-    this.clock.pause(performance.now());
+    this.clock.stop(performance.now(), Date.now());
     const duration = this.position();
     this.command({ type: "watch", on: false });
     this.set({ phase: "saving", progress: { label: "Finishing the recording", fraction: 0 } });
@@ -303,7 +310,22 @@ export class RecorderController {
     } catch (error) {
       console.error("Could not update the session", error);
     }
+    await this.persistClock(sessionId);
     await this.save();
+  }
+
+  /** Best-effort persistence of the wall-clock alignment (local IndexedDB and server). */
+  private async persistClock(sessionId: string): Promise<void> {
+    const clock = this.clock.snapshot();
+    if (!clock) return;
+    await Promise.all([
+      updateRecordingClock(sessionId, clock).catch((error: unknown) =>
+        console.error("Could not store the recording clock locally", error),
+      ),
+      saveSessionClock({ data: { sessionId, clock } }).catch((error: unknown) =>
+        console.error("Could not save the recording clock", error),
+      ),
+    ]);
   }
 
   /** Stores the recording; can be called again when an earlier attempt failed. */

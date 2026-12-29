@@ -9,8 +9,11 @@ volume + DeepSeek.
 - TanStack Start (React 19, SSR) on Node — Nitro `node-server` output
 - Postgres (`postgres` driver; schema and migrations live in `src/lib/migrations.server.ts` and are
   applied automatically at boot)
-- Recordings and screenshots on local disk under `RECORDINGS_DIR` (`./data/recordings` by default
-  when running the app directly; `/data/recordings` on the `snag-data` volume in Docker Compose)
+- Recordings, screenshots and session logs on local disk under `RECORDINGS_DIR` (`./data/recordings`
+  by default when running the app directly; `/data/recordings` on the `snag-data` volume in Docker
+  Compose)
+- Per-session write-only log ingest tokens + an `POST /api/ingest` raw endpoint (browser collector,
+  NDJSON/JSON/gzip, server shippers) — see [`docs/session-logs.md`](docs/session-logs.md)
 - OIDC sign-in through your own provider (`openid-client`, PKCE), with a signed session cookie
 - DeepSeek for picture/speech checks, transcripts, summaries and text-to-speech
 - GitHub / Linear connections using each user's own key, stored encrypted with `APP_ENCRYPTION_KEY`
@@ -49,8 +52,9 @@ bun run dev        # http://localhost:3000; the schema is created/migrated on bo
 - If your IdP requires HTTP Basic at the token endpoint instead of `client_secret_post` in the form
   body, set `OIDC_CLIENT_AUTH_METHOD=client_secret_basic`.
 - Local recordings/screenshots are written to `./data/recordings/<sessionId>/{parts,media,shots}/`
-  by default (and in-flight uploads to `./data/recordings/.tus/`); `data/` is gitignored. Set
-  `RECORDINGS_DIR` if you want another directory.
+  and logs to `./data/recordings/<sessionId>/logs/` by default (and in-flight uploads to
+  `./data/recordings/.tus/`); `data/` is gitignored. Set `RECORDINGS_DIR` if you want another
+  directory.
 
 ## Tests and build
 
@@ -76,6 +80,7 @@ secrets from `SERVICE_*` magic variables.
 - DeepSeek integration: [`docs/self-hosting/03-deepseek.md`](docs/self-hosting/03-deepseek.md)
 - Architecture and data decision: [`docs/self-hosting/04-database-decision.md`](docs/self-hosting/04-database-decision.md)
 - Supabase-free rewrite notes: [`docs/self-hosting/08-rewrite-notes.md`](docs/self-hosting/08-rewrite-notes.md)
+- Session logs (ingest API, collector, shippers, redaction, clock): [`docs/session-logs.md`](docs/session-logs.md)
 
 Local container run: `cp .env.example .env`, fill in the blank values, generate
 `SESSION_SECRET` / `APP_ENCRYPTION_KEY` with `openssl rand -hex 32`, set `SERVICE_PASSWORD_DB` to a

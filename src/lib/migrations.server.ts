@@ -165,4 +165,47 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
   FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
 `,
   },
+  {
+    id: "0002_session_logs",
+    sql: `
+CREATE TABLE ingest_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  label text NOT NULL DEFAULT '',
+  token_hash text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  last_used_at timestamptz,
+  revoked_at timestamptz
+);
+CREATE INDEX ingest_tokens_session_idx ON ingest_tokens (session_id, created_at DESC, id);
+
+CREATE TABLE log_chunks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  source text NOT NULL,
+  path text NOT NULL,
+  received_at timestamptz NOT NULL DEFAULT now(),
+  first_ts timestamptz,
+  last_ts timestamptz,
+  first_at_ms integer,
+  last_at_ms integer,
+  bytes integer NOT NULL,
+  event_count integer NOT NULL,
+  error_count integer NOT NULL DEFAULT 0
+);
+CREATE INDEX log_chunks_session_idx ON log_chunks (session_id, received_at DESC, id);
+
+CREATE TABLE session_clock (
+  session_id uuid PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  started_at timestamptz NOT NULL,
+  stopped_at timestamptz,
+  pauses jsonb NOT NULL DEFAULT '[]'::jsonb,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TRIGGER session_clock_touch BEFORE UPDATE ON session_clock
+  FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
+COMMENT ON COLUMN session_clock.pauses IS 'Array of {"pausedAt": ISO-8601 wall time, "resumedAt": ISO-8601 wall time or null}.';
+`,
+  },
 ];
