@@ -4,6 +4,7 @@ import viteReact from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import tsconfigPaths from "vite-tsconfig-paths";
 import { nitro } from "nitro/vite";
+import { snagPwaPlugin } from "./src/pwa/vite-plugin";
 
 export default defineConfig(({ command }) => ({
   plugins: [
@@ -20,9 +21,26 @@ export default defineConfig(({ command }) => ({
         },
       },
     }),
+    snagPwaPlugin(),
     // The self-hosted build is a long-running Node server; no Cloudflare/Workers target.
     ...(command === "build"
-      ? [nitro({ preset: process.env["NITRO_PRESET"]?.trim() || "node-server" })]
+      ? [
+          nitro({
+            preset: process.env["NITRO_PRESET"]?.trim() || "node-server",
+            routeRules: {
+              // The worker script must be revalidated so a deploy is noticed promptly.
+              "/sw.js": {
+                headers: { "cache-control": "no-cache, no-store, must-revalidate" },
+              },
+              "/manifest.webmanifest": {
+                headers: {
+                  "content-type": "application/manifest+json; charset=utf-8",
+                  "cache-control": "no-cache",
+                },
+              },
+            },
+          }),
+        ]
       : []),
     viteReact(),
   ],

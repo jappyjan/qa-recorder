@@ -171,6 +171,7 @@ prefers the baked `VITE_*` value, stale build env can leak into server-side clie
 
 On self-hosted Supabase/GoTrue, `custom:app-oidc` does not exist until an external OIDC provider
 with that identifier is configured. Without:
+
 - the provider’s issuer/discovery URL, client ID/secret, and scopes;
 - the callback URL registered at the OIDC provider
   (`https://<supabase-public-host>/auth/v1/callback`);
@@ -365,18 +366,18 @@ server-only secret.
 
 #### Environment variable inventory
 
-| Variable | Phase / side | Where used | Self-host status |
-| --- | --- | --- | --- |
-| `VITE_SUPABASE_URL` | Build-time, browser (+ SSR fallback) | `src/integrations/supabase/client.ts:52`, `src/lib/recorder/upload.ts:14` | **Must rebuild** with public HTTPS self-hosted Supabase URL; baked into client |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | Build-time, browser (+ SSR fallback) | `src/integrations/supabase/client.ts:53`, `src/lib/recorder/upload.ts:20` | **Must rebuild** with public publishable/anon key; public by design |
-| `SUPABASE_URL` | Runtime, server | `auth-middleware.ts:37`, `client.server.ts:34`, `client.ts:13,52` | **Required**; server-reachable Supabase URL (may differ from public URL if keys match) |
-| `SUPABASE_PUBLISHABLE_KEY` | Runtime, server | `auth-middleware.ts:38`, `client.server.ts:82`, `client.ts:14,53` | **Required**; same publishable/anon key as the build’s VITE value for server URL rewrite |
-| `SUPABASE_SERVICE_ROLE_KEY` | Runtime, server | `client.server.ts:88` (`supabaseAdmin`, unused) | Optional today; secret-only if ever used; never `VITE_*` |
-| `APP_ENCRYPTION_KEY` | Runtime, server | `src/lib/secret-box.server.ts:7` | **Required** for tracker save/read; persistent and backed up |
-| `DEEPSEEK_API_KEY` (and optional `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL_*`) | Runtime, server | `src/lib/deepseek.server.ts` (detached; see `03-deepseek.md`) | Required for AI features; server-only; legacy `UDC_DEEPSEEK_API_KEY` fallback can be removed after cutover |
-| `LOVABLE_DB_MIGRATION_URL` | Migration CLI only | `drizzle.config.ts:8` | Replace with self-hosted DB connection variable if Drizzle is kept |
-| `SUPABASE_PROJECT_ID`, `VITE_SUPABASE_PROJECT_ID` | — | `.env` only; no references in `src` | Unused by app; drop from runtime config |
-| `LOVABLE_CRON_SECRET`, `LOVABLE_CRON_SECRET_PREVIOUS` | Runtime, server (dead code) | `src/integrations/supabase/cron-auth.ts:5-6` | Unused; remove with dead file |
+| Variable                                                                  | Phase / side                         | Where used                                                                | Self-host status                                                                                           |
+| ------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `VITE_SUPABASE_URL`                                                       | Build-time, browser (+ SSR fallback) | `src/integrations/supabase/client.ts:52`, `src/lib/recorder/upload.ts:14` | **Must rebuild** with public HTTPS self-hosted Supabase URL; baked into client                             |
+| `VITE_SUPABASE_PUBLISHABLE_KEY`                                           | Build-time, browser (+ SSR fallback) | `src/integrations/supabase/client.ts:53`, `src/lib/recorder/upload.ts:20` | **Must rebuild** with public publishable/anon key; public by design                                        |
+| `SUPABASE_URL`                                                            | Runtime, server                      | `auth-middleware.ts:37`, `client.server.ts:34`, `client.ts:13,52`         | **Required**; server-reachable Supabase URL (may differ from public URL if keys match)                     |
+| `SUPABASE_PUBLISHABLE_KEY`                                                | Runtime, server                      | `auth-middleware.ts:38`, `client.server.ts:82`, `client.ts:14,53`         | **Required**; same publishable/anon key as the build’s VITE value for server URL rewrite                   |
+| `SUPABASE_SERVICE_ROLE_KEY`                                               | Runtime, server                      | `client.server.ts:88` (`supabaseAdmin`, unused)                           | Optional today; secret-only if ever used; never `VITE_*`                                                   |
+| `APP_ENCRYPTION_KEY`                                                      | Runtime, server                      | `src/lib/secret-box.server.ts:7`                                          | **Required** for tracker save/read; persistent and backed up                                               |
+| `DEEPSEEK_API_KEY` (and optional `DEEPSEEK_BASE_URL`, `DEEPSEEK_MODEL_*`) | Runtime, server                      | `src/lib/deepseek.server.ts` (detached; see `03-deepseek.md`)             | Required for AI features; server-only; legacy `UDC_DEEPSEEK_API_KEY` fallback can be removed after cutover |
+| `LOVABLE_DB_MIGRATION_URL`                                                | Migration CLI only                   | `drizzle.config.ts:8`                                                     | Replace with self-hosted DB connection variable if Drizzle is kept                                         |
+| `SUPABASE_PROJECT_ID`, `VITE_SUPABASE_PROJECT_ID`                         | —                                    | `.env` only; no references in `src`                                       | Unused by app; drop from runtime config                                                                    |
+| `LOVABLE_CRON_SECRET`, `LOVABLE_CRON_SECRET_PREVIOUS`                     | Runtime, server (dead code)          | `src/integrations/supabase/cron-auth.ts:5-6`                              | Unused; remove with dead file                                                                              |
 
 No server-only secret names appear in browser bundles by design; keep it that way (do not prefix
 server secrets with `VITE_`). Server env is read via `process.env` inside request/handler paths, so
@@ -606,8 +607,9 @@ secrets logs users out and invalidates signed links.
 - `public/robots.txt:1-14` allows Googlebot, Bingbot, Twitterbot, Facebook and all user agents.
   Root metadata sets `robots: noindex` (`src/routes/__root.tsx:99`), but `robots.txt` invites
   crawling of routes/assets and contradicts the private-tool intent.
-- `src/routes/__root.tsx:106-111` preconnects to and loads Google Fonts (`fonts.googleapis.com`,
-  `fonts.gstatic.com`). No analytics or other third-party trackers were found in source.
+- `src/routes/__root.tsx` previously preconnected to and loaded Google Fonts from external hosts;
+  that was removed in Phase 3 and both font families are now self-hosted under `public/fonts/`.
+  No analytics or other third-party trackers were found in source.
 - `src/lib/report/pdf.ts:39-42` loads PDF fonts locally from `/fonts/...`; those are self-hosted.
 
 **Why it matters self-hosted**
@@ -621,7 +623,9 @@ contact a third party, which may matter for a private QA tool handling internal 
 - Change `public/robots.txt` to `User-agent: *` / `Disallow: /` (unless public marketing exposure
   is wanted). Keep `noindex` meta.
 - Self-host the two display fonts or ask whether Google Fonts is acceptable; if self-hosted, remove
-  the Google preconnects/stylesheet from `__root.tsx`.
+  the Google preconnects/stylesheet from `__root.tsx`. **Done in Phase 3:** both font families are
+  now self-hosted under `public/fonts/` and declared with `@font-face` in `src/styles.css`; the
+  Google Fonts preconnects/stylesheet are gone.
 
 ### SH-16 — Recommended — Toolchain, scripts, and tests
 
@@ -782,11 +786,15 @@ the notes above.
   code (SH-19). AI retries run in the browser, not on a schedule.
 - **No analytics SDK** (PostHog, Plausible, Segment, Sentry, etc.) in `package.json` or source.
   Error reporting hooks are the Lovable-editor no-ops noted in SH-19.
-- **No service worker / PWA cache**; no cookie-based auth in app code. Supabase JS stores auth in
-  `localStorage` under a project-derived key (`previewAuthStorage.ts:53-70`, supabase-js default).
-  App does persist recording preferences in `localStorage` (`setup-form.tsx:22,35,128`), recording
-  pieces/jobs in IndexedDB (`local-store.ts:46-56`), and uses the origin-private File System API for
-  temporary WebM seek work (`finalise.ts:25-40`); these are browser-side only and require HTTPS.
+- **Historical audit note (updated after Phases 1–3):** at audit time there was no service worker /
+  PWA cache and no cookie-based auth. Since then the self-hosted rewrite uses signed HttpOnly cookie
+  sessions (`src/lib/auth.server.ts`), and Phase 3 adds an offline shell/service worker (cached
+  static assets and generic unauthenticated shell only; API/files/server functions are never
+  cached) plus IndexedDB-backed offline recordings/outbox/AI jobs. The signed cookie remains the
+  sole authorization. Supabase JS preview storage is removed; recording preferences still live in
+  `localStorage`, recordings/pieces/jobs/outbox in IndexedDB (`local-store.ts`), and temporary WebM
+  seek work uses the origin-private File System API (`finalise.ts`); these are browser-side only
+  and require HTTPS.
 - **No hard-coded application domain** in app code. Links use `window.location.origin`
   (`send-dialog.tsx:66`, `sessions.$sessionId.tsx:529`, `issue-text.ts:3-5`). The only Lovable hosts
   are in `.env` (ignored/untracked), `supabase/config.toml`, `previewAuthStorage.ts`, `README.md`,

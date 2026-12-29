@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { formatTime, parseRegion, type Question } from "@/lib/domain";
 import { PROBLEM_TEXT } from "@/lib/recorder/ai-pipeline";
+import { useRecovery } from "@/lib/recorder/use-recovery";
 import {
   VOICE_CORRECTION_WINDOW_MS,
   WARNING_AT_MS,
@@ -52,6 +53,8 @@ export function RecordingPanel({
 }) {
   const time = useRecordingTime(controller);
   const [marked, setMarked] = useState(false);
+  const { online, outbox, items } = useRecovery();
+  const waiting = outbox.length + items.length;
   const lastAnswer = state.lastVoiceAnswer;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -119,6 +122,13 @@ export function RecordingPanel({
         </Button>
       </div>
 
+      {(!online || waiting > 0) && (
+        <p role="status" className="border-b bg-secondary px-4 py-2 text-xs">
+          {!online && waiting === 0
+            ? "Offline — syncing resumes automatically when the connection returns."
+            : `${!online ? "Offline — " : ""}${waiting} ${waiting === 1 ? "change is" : "changes are"} saved here and will sync automatically.`}
+        </p>
+      )}
       {time >= WARNING_AT_MS && (
         <p role="status" className="border-b bg-secondary px-4 py-2 font-medium">
           The recording stops and saves itself at 60 minutes.
@@ -127,6 +137,11 @@ export function RecordingPanel({
       {state.problem && (
         <p role="status" className="border-b bg-secondary px-4 py-2">
           {PROBLEM_TEXT[state.problem]}
+        </p>
+      )}
+      {state.backupWarning && (
+        <p role="status" className="border-b bg-secondary px-4 py-2">
+          {state.backupWarning}
         </p>
       )}
       {lastAnswerNote && (

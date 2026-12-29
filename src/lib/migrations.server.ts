@@ -166,6 +166,42 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
 `,
   },
   {
+    id: "0002_offline_idempotency",
+    sql: `
+ALTER TABLE markers ADD COLUMN IF NOT EXISTS client_key uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS markers_session_client_key_idx ON markers (session_id, client_key)
+  WHERE client_key IS NOT NULL;
+
+ALTER TABLE issues ADD COLUMN IF NOT EXISTS client_key uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS issues_session_client_key_idx ON issues (session_id, client_key)
+  WHERE client_key IS NOT NULL;
+
+ALTER TABLE transcript_segments ADD COLUMN IF NOT EXISTS client_key uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS transcript_segments_session_client_key_idx ON transcript_segments (session_id, client_key)
+  WHERE client_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS ai_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  client_key uuid NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('transcribe','check','summary')),
+  status text NOT NULL DEFAULT 'running' CHECK (status IN ('running','done')),
+  claim_token uuid NOT NULL DEFAULT gen_random_uuid(),
+  result jsonb,
+  started_at timestamptz NOT NULL DEFAULT now(),
+  completed_at timestamptz,
+  UNIQUE (session_id, kind, client_key)
+);
+CREATE INDEX IF NOT EXISTS ai_requests_session_idx ON ai_requests (session_id);
+`,
+  },
+  {
+    id: "0003_ai_request_claim_token",
+    sql: `
+ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS claim_token uuid NOT NULL DEFAULT gen_random_uuid();
+`,
+  },
+  {
     id: "0002_mcp_oauth",
     sql: `
 CREATE TABLE oauth_clients (

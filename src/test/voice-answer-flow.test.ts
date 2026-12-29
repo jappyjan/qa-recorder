@@ -15,6 +15,15 @@ vi.mock("@/lib/recorder/local-store", () => ({
   deleteJob: vi.fn(),
   listJobs: vi.fn(),
   saveJob: vi.fn(),
+  LEASE_HEARTBEAT_MS: 5000,
+  LEASE_TTL_MS: 15000,
+  claimLockLease: vi.fn(async () => true),
+  getLockLease: vi.fn(async () => undefined),
+  refreshLockLease: vi.fn(async () => true),
+  releaseLockLease: vi.fn(async () => undefined),
+  takeRecordingLease: vi.fn(async () => undefined),
+  refreshRecordingLease: vi.fn(async () => true),
+  releaseRecordingLease: vi.fn(async () => undefined),
 }));
 
 type SpeechOverrides = Omit<Partial<Extract<AiJob, { kind: "speech" }>>, "answerQuestionId"> & {
@@ -293,7 +302,7 @@ describe("voice answers in the AI pipeline", () => {
     let saved: AiJob | undefined;
     vi.mocked(saveJob).mockImplementation(async (value) => {
       saved = value;
-      return 1;
+      return value;
     });
     vi.mocked(voiceAnswerQuestion)
       .mockRejectedValueOnce(new Error("offline"))
@@ -327,7 +336,7 @@ describe("voice answers in the AI pipeline", () => {
     let savedFirst: AiJob | undefined;
     vi.mocked(saveJob).mockImplementation(async (value) => {
       if (value.id === 1) savedFirst = value;
-      return 1;
+      return value;
     });
     vi.mocked(voiceAnswerQuestion).mockRejectedValueOnce(new Error("offline"));
 

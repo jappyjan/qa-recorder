@@ -24,10 +24,13 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 
 ## Schema and migrations
 
-- Schema lives in `src/lib/migrations.server.ts` (13 app tables: the initial 9 plus four OAuth
-  tables in `0002_mcp_oauth`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
-  `add_session_usage` RPC). `user_id` is `text`; the old `drizzle/` directory and Drizzle
+- Schema lives in `src/lib/migrations.server.ts` (14 app tables: the initial 9 plus `ai_requests`
+  and four OAuth tables in `0002_mcp_oauth`; no `app_owners`, no RLS, no `auth`/`storage` schemas,
+  no `add_session_usage` RPC). `user_id` is `text`; the old `drizzle/` directory and Drizzle
   dependencies were removed.
+- `0002_offline_idempotency` adds the `client_key` idempotency columns/indexes and `ai_requests`
+  with `claim_token`; `0003_ai_request_claim_token` adds `claim_token` idempotently for databases
+  that already applied the earlier `0002_offline_idempotency`.
 - `0002_linear_settings` adds `tracker_connections.linear_settings` (JSONB, default `{}`): the
   per-user Linear AI-suggestion toggle and per-team Linear field defaults
   (project/labels/assignee/state/priority policy), normalized when read and preserved when a key is
@@ -59,12 +62,18 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   JWT; anything else is ignored. `client_secret_post` is the default client auth method; set
   `OIDC_CLIENT_AUTH_METHOD=client_secret_basic` for providers that require HTTP Basic.
 - `GET <callback>` (default `/auth/callback`, path from `OIDC_REDIRECT_URI`) → checks state cookie,
-  exchanges code (PKCE + expected state/nonce, ID token required), sets session cookie, 302 to the
-  safe `next` target when present or `/sessions`. Any failure (bad/missing state, IdP error) → 302
-  **`/auth?problem=true`** (the `/auth` page accepts `problem=true`, `problem=1`, numeric 1).
+  exchanges code (PKCE + expected state/nonce, ID token required), sets session cookie and a
+  short-lived non-HttpOnly sign-in marker cookie (`snag_signed_in=1; Path=/sessions; Max-Age=60;
+  SameSite=Lax`, plus `Secure` on https), and 302s to the safe OAuth `next` target when present or
+  `/sessions`. The protected route checks for that marker cookie before resolving the viewer; when
+  present it clears any pending-logout marker and expires the cookie (a forged `?signedIn=1` query
+  flag or lookalike cookie has no effect). Any failure (bad/missing state, IdP error) → 302
+  **`/auth?problem=true`** (the `/auth` page accepts `problem=true`, `problem=1`, numeric 1), sets
+  no marker and keeps any pending-logout marker.
 - `POST /auth/logout` only → same-origin check (`Origin`, else `Sec-Fetch-Site: same-origin`, else
-  `Referer`; cross-site or header-less requests get 403), clears both `snag_session` and
-  `snag_oidc` cookies, 303 to `/auth`. `GET /auth/logout` → 405. `src/lib/sign-out.ts` uses POST.
+  `Referer`; cross-site or header-less requests get 403), clears `snag_session`, `snag_oidc` and
+  the `snag_signed_in` marker cookie (Path `/sessions`), 303 to `/auth`. `GET /auth/logout` → 405.
+  `src/lib/sign-out.ts` uses POST.
 - Session cookie: `snag_session`, HS256 JWT signed with `SESSION_SECRET`, `HttpOnly; SameSite=Lax;
   Path=/; Max-Age=2592000` (30 days), plus `Secure` whenever `APP_URL` starts with `https://`.
 - Server functions use the `requireUser` function middleware (`src/lib/auth-middleware.ts`) and
@@ -101,6 +110,91 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   validated normally (standard openid-client discovery/JWKS/ID-token validation). Not tested against
   a live provider in this environment; the mock-IdP test covers discovery, token exchange, PKCE,
   state/nonce and signature validation.
+
+## PWA, offline shell and tolerant auth (Phase 3)
+
+- **Manifest and icons:** `public/manifest.webmanifest` (`id`/`start_url`/`scope` `/`, `display:
+standalone`, 192/512 `any` icons and a 512 `maskable` icon) plus `public/icons/*.png` (including a
+  180 `apple-touch-icon`). `src/routes/__root.tsx` links the manifest, icon, apple touch icon and
+  `theme-color` meta. Installation and service workers require HTTPS (or localhost).
+- **Self-hosted fonts:** Hanken Grotesk (variable 400–700) and DM Mono (400/500) are WOFF2 files
+  under `public/fonts/` declared with `@font-face` in `src/styles.css`; there are no external font
+  requests. Server-only PDF fonts `public/fonts/report-*.ttf` are untouched and excluded from the
+  offline precache.
+- **Build and precache:** `src/pwa/vite-plugin.ts` (registered in `vite.config.ts`) runs during the
+  client build and emits `.output/public/sw.js` using `src/pwa/service-worker-template.ts`. The
+  precache list (`src/pwa/precache.ts`) is every hashed client `.js`/`.css` chunk plus an explicit
+  static allowlist (manifest, favicon, `pcm-tap.js`, icons, WOFF2 fonts). Source maps, `sw.js`,
+  `report-*.ttf` and any API/file/auth/server-fn/healthz paths are rejected (the build fails on a
+  forbidden entry). No PWA package or new dependency was added.
+- **Service worker caching:** caches are versioned (`snag-precache-<UTC timestamp>-<hash>` and
+  `snag-shell-<...>`). Install precaches allowlisted assets with `credentials: "omit"` and
+  `cache: "reload"`, then fetch-runs a generic **unauthenticated** HTML shell from `/` (never stored
+  if it sets a cookie or is not HTML). Activate prunes old `snag-*` caches, keeping the current plus
+  the most recent previous version. The worker never calls `skipWaiting` on its own; the page shows
+  “A new version of Snag is ready” with a manual **Reload to update** button that sends
+  `SKIP_WAITING` and reloads after `controllerchange` (never auto-reloading while recording).
+- **Fetch policy:** same-origin `GET` only. Always bypassed (network-only, never cached):
+  `/api`/`/api/*`, `/files`/`/files/*` (TUS), `/auth/*` raw login/logout/callback endpoints (`/auth`
+  itself is the SPA page and is allowed), `/_serverFn`/`/_serverFn/*`, `/healthz` and `/sw.js`.
+  Navigations are **network-first and never cached**; offline they fall back to the cached generic
+  shell, then a minimal inline offline page. Allowlisted static paths are cache-first with a
+  previous-version fallback. Everything else is network-only — no API, file, server-function or
+  private HTML response is ever stored. Navigation responses with `Set-Cookie` are never cached
+  because no navigation response is cached at all.
+- **Registration and headers:** `src/pwa/register.ts` registers `/sw.js` with scope `/` and
+  `updateViaCache: "none"` only in production builds; development unregisters a leftover worker.
+  Nitro `routeRules` in `vite.config.ts` send `Cache-Control: no-cache, no-store, must-revalidate`
+  for `/sw.js`, and `no-cache` + `Content-Type: application/manifest+json` for
+  `/manifest.webmanifest`; hashed `/assets/**` stays immutable.
+- **Offline-tolerant viewer:** `src/lib/viewer-cache.ts` stores only `{userId, email, cachedAt}` in
+  `localStorage["snag.viewer.v1"]` (30-day TTL matching the session cookie; never tokens or
+  cookies). `src/lib/viewer-resolver.ts` calls `getViewer()`: a non-null viewer refreshes the cache
+  and authenticates online; server `null` clears the cache and is a definitive sign-out (marks
+  `expired` if a cached viewer existed); thrown 401/403 clears the cache; network failure, offline
+  or 5xx falls back to a valid cached viewer (`source: "cache"`, offline) or `offline-no-viewer`.
+  The signed HttpOnly cookie remains the **sole authorization** for server functions and files.
+- **Route guards and auth watcher:** pure decisions in `src/lib/auth-routing.ts` are used by `/`,
+  `/auth` and `_authenticated`. `/` and protected routes redirect to `/auth` (`?expired=true` or
+  `?offline=true`) when no viewer exists; `/auth` accepts `problem`, `expired` and `offline` truthy
+  flags (`src/lib/auth-search.ts`), shows an offline/connect-to-sign-in notice, and never redirects
+  back for the same unauthenticated state (no loop). `src/components/offline/auth-watcher.tsx`
+  (mounted in `__root.tsx`) re-resolves the viewer on mount, `online`/`offline`, visibility and the
+  `snag:auth-expired` event. QueryCache/MutationCache `onError` dispatch that event for 401/403
+  (including serialized `Error("Unauthorized")`), and outbox auth failures do too. On definitive
+  sign-out it clears cached viewer + in-memory React Query data and routes to `/auth`; IndexedDB
+  recordings, pieces, AI jobs and outbox are never cleared.
+- **Sign-out:** `src/lib/sign-out.ts` bumps `snag.authEpoch.v1`, writes
+  `snag.logoutPending.v1` and clears the cached viewer/cache **before** announcing to other tabs
+  and posting `/auth/logout` best-effort. A pending marker prevents other tabs from querying or
+  caching the still-valid server viewer; in-flight `resolveViewer` results from before the epoch
+  bump are discarded. The marker is cleared only after a successful logout response or a
+  server-confirmed fresh sign-in (the callback's short-lived `snag_signed_in` marker cookie,
+  cleared on `/sessions` and on logout; also cleared on sign-out); clicking Sign in does
+  not clear it, so a cancelled or failed provider sign-in keeps the marker and the old cookie cannot
+  bounce back to `/sessions`. Offline or failed POSTs replay on the next online resolution
+  (`flushPendingLogout`). Local data stays in the browser and syncs after signing back in as the same account: new local
+  recordings/outbox items store the owner's OIDC `sub` (`ownerId`) and are paused
+  (`errorKind: "owner"`) while another account is signed in. Local data is not encrypted and is
+  tied to this browser profile.
+- **Online-only review and status UI:** `/sessions` and `/sessions/$sessionId` remain online-only
+  and show route error panels when offline/network requests fail (Try again + New recording / All
+  sessions), keeping not-found distinct. Queries use `networkMode: "always"` with fail-fast retry so
+  panels appear immediately offline. The app-wide recovery band shows offline state, pending counts,
+  syncing/uploading/waiting-AI/local-only phases, **Sync now** when online, and a sign-in-required
+  prompt if the session ends.
+- **Background Sync (best-effort, wake-only):** `src/pwa/background-sync.ts` and
+  `src/components/offline/sync-bridge.tsx` register tag `snag-sync` when pending recordings,
+  outbox changes or AI checks exist (unsupported browsers / permission errors are swallowed). The
+  worker's `sync` handler only messages open window clients with `{type: "snag:sync"}`; the page
+  calls the existing Phase 1/2 `syncNow()` coordinator (locks/single leader unchanged). No SW-driven
+  uploads, AI calls or mutations. Fallback triggers remain app open, `online`, visibility, the
+  coordinator's 30 s check and manual **Sync now** (Safari/Firefox/others). Periodic Sync is not
+  implemented; nothing syncs while all tabs are closed.
+- **No new environment variables or Docker/compose changes; Phase 3 adds no schema migrations**
+  (Phase 2 adds `0002_offline_idempotency` plus follow-up `0003_ai_request_claim_token`, including
+  the AI claim token) — the build output already ships `manifest.webmanifest`, icons, fonts and
+  `sw.js` inside `.output/public`.
 
 ## File routes
 

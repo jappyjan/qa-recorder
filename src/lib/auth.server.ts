@@ -1,5 +1,6 @@
 import * as client from "openid-client";
 import { jwtVerify, SignJWT } from "jose";
+import { SIGNED_IN_COOKIE, SIGNED_IN_COOKIE_PATH, SIGNED_IN_MARKER_MAX_AGE } from "./auth-search";
 
 export interface Viewer {
   userId: string;
@@ -87,20 +88,27 @@ export function readCookie(header: string | null, name: string): string | null {
   return null;
 }
 
-function cookieHeader(name: string, value: string, maxAge: number, path = "/"): string {
+function cookieHeader(
+  name: string,
+  value: string,
+  maxAge: number,
+  path = "/",
+  httpOnly = true,
+): string {
   const parts = [
     `${name}=${encodeURIComponent(value)}`,
     `Path=${path}`,
     `Max-Age=${maxAge}`,
-    "HttpOnly",
     "SameSite=Lax",
   ];
+  if (httpOnly) parts.push("HttpOnly");
   if (isSecure()) parts.push("Secure");
   return parts.join("; ");
 }
 
-export function clearCookieHeader(name: string, path = "/"): string {
-  const parts = [`${name}=`, `Path=${path}`, "Max-Age=0", "HttpOnly", "SameSite=Lax"];
+export function clearCookieHeader(name: string, path = "/", httpOnly = true): string {
+  const parts = [`${name}=`, `Path=${path}`, "Max-Age=0", "SameSite=Lax"];
+  if (httpOnly) parts.push("HttpOnly");
   if (isSecure()) parts.push("Secure");
   return parts.join("; ");
 }
@@ -332,6 +340,7 @@ async function handleCallback(url: URL, cookieHeaderValue: string | null): Promi
     return redirect(next ?? "/sessions", [
       clearState,
       cookieHeader(SESSION_COOKIE, session, SESSION_SECONDS),
+      cookieHeader(SIGNED_IN_COOKIE, "1", SIGNED_IN_MARKER_MAX_AGE, SIGNED_IN_COOKIE_PATH, false),
     ]);
   } catch (error) {
     if (error instanceof ConfigError) {
@@ -369,6 +378,7 @@ export async function handleAuthRequest(request: Request, url: URL): Promise<Res
     });
     headers.append("Set-Cookie", clearCookieHeader(SESSION_COOKIE));
     headers.append("Set-Cookie", clearCookieHeader(OIDC_COOKIE, "/auth"));
+    headers.append("Set-Cookie", clearCookieHeader(SIGNED_IN_COOKIE, SIGNED_IN_COOKIE_PATH, false));
     return new Response(null, { status: 303, headers });
   }
   return plain(404, "Not found");

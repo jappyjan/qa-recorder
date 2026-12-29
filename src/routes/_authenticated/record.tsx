@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { createFileRoute, useBlocker, useNavigate } from "@tanstack/react-router";
+import { Link, createFileRoute, useBlocker, useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { AppHeader } from "@/components/app-header";
@@ -15,6 +15,7 @@ import {
   type RecorderState,
   type SessionDetails,
 } from "@/lib/recorder/controller";
+import { useRecovery } from "@/lib/recorder/use-recovery";
 
 export const Route = createFileRoute("/_authenticated/record")({
   head: () => ({ meta: [{ title: "New recording — Snag" }] }),
@@ -26,6 +27,7 @@ function RecordPage() {
     () => new RecorderController((message) => toast.error(message, { duration: Infinity })),
   );
   const state = useSyncExternalStore(controller.subscribe, controller.getState);
+  const { online } = useRecovery();
   const floating = useFloatingWindow();
   const navigate = useNavigate();
   const active = state.phase === "recording" || state.phase === "paused";
@@ -38,7 +40,12 @@ function RecordPage() {
     enableBeforeUnload: () => unsaved,
   });
 
-  useEffect(() => () => controller.release(), [controller]);
+  useEffect(
+    () => () => {
+      void controller.dispose();
+    },
+    [controller],
+  );
 
   useEffect(() => {
     if (!active) close();
@@ -50,6 +57,13 @@ function RecordPage() {
     }
   }, [state.phase, state.sessionId, navigate]);
 
+  useEffect(() => {
+    if (state.phase !== "save-failed") return;
+    const retry = () => void controller.save();
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [state.phase, controller]);
+
   async function start(details: SessionDetails) {
     // The window must be requested first: browsers allow it only right after a click.
     const opened = await floating.open();
@@ -59,7 +73,11 @@ function RecordPage() {
     } catch (error) {
       console.error(error);
       close();
-      toast.error("The recording could not start. Please try again.");
+      const message =
+        error instanceof Error && /other Snag tabs|storage/i.test(error.message)
+          ? error.message
+          : "The recording could not start. Please try again.";
+      toast.error(message);
     }
   }
 
@@ -67,7 +85,9 @@ function RecordPage() {
     <>
       <AppHeader />
       <main className="mx-auto max-w-5xl px-4 py-10 sm:px-6">
-        {state.phase === "setup" && <Setup controller={controller} state={state} onStart={start} />}
+        {state.phase === "setup" && (
+          <Setup controller={controller} state={state} onStart={start} online={online} />
+        )}
         {active && (
           <div className="grid gap-8 lg:grid-cols-[1fr_22rem]">
             <div className="space-y-4">
@@ -108,10 +128,41 @@ function RecordPage() {
           <section className="mx-auto max-w-md space-y-4 py-20">
             <h1 className="text-2xl font-semibold tracking-tight">The recording isn't saved yet</h1>
             <p className="text-muted-foreground">
-              It is still safe in this browser. Check your connection and try again, or finish
-              saving later from your sessions.
+              {state.storageError ??
+                "It is still safe in this browser. It finishes automatically when the connection returns, or try again now."}
             </p>
-            <Button onClick={() => void controller.save()}>Try again</Button>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void controller.save()}>Try again</Button>
+              <Button asChild variant="outline">
+                <Link to="/sessions">Your sessions</Link>
+              </Button>
+            </div>
+          </section>
+        )}
+        {state.phase === "storage-full" && (
+          <section className="mx-auto max-w-md space-y-4 py-20" role="alert">
+            <h1 className="text-2xl font-semibold tracking-tight">
+              {state.storageKind === "storage"
+                ? "The recording was stopped to keep what was saved"
+                : "This browser is out of space"}
+            </h1>
+            <p className="text-muted-foreground">
+              {state.storageError ??
+                (state.storageKind === "storage"
+                  ? "A piece of the recording could not be saved. What was saved stays in this browser."
+                  : "The recording was stopped so nothing else is lost. What was saved stays in this browser.")}
+            </p>
+            <p className="text-sm text-muted-foreground">
+              {state.storageKind === "storage"
+                ? "Try saving again, or finish saving later from your sessions."
+                : "Free up space in this browser or on this device, then try saving again. You can also finish saving later from your sessions."}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void controller.save()}>Try saving again</Button>
+              <Button asChild variant="outline">
+                <Link to="/sessions">Your sessions</Link>
+              </Button>
+            </div>
           </section>
         )}
       </main>
@@ -146,10 +197,12 @@ function Setup({
   controller,
   state,
   onStart,
+  online,
 }: {
   controller: RecorderController;
   state: RecorderState;
   onStart: (details: SessionDetails) => Promise<void>;
+  online: boolean;
 }) {
   const embedded = window.self !== window.top;
   const { data: ai } = useQuery({ queryKey: ["ai-status"], queryFn: () => getAiStatus() });
@@ -181,7 +234,11 @@ function Setup({
       controller={controller}
       state={state}
       onStart={onStart}
-      aiNotice={aiNotice(ai)}
+      aiNotice={
+        !online
+          ? "You are offline. You can still start recording; everything syncs when the connection returns."
+          : aiNotice(ai)
+      }
       picture={<LivePicture stream={state.screen?.stream ?? null} />}
     />
   );
