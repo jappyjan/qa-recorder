@@ -221,7 +221,7 @@ async function applySettledQuestion(
         ]);
       }
     }
-    await linkQuestionToIssue(userId, questionId, issueId, createdIssue);
+    await linkQuestionToIssue(userId, questionId, issueId, createdIssue, true);
     return issueId;
   } catch (failure) {
     await reopenQuestion(userId, questionId);
@@ -255,20 +255,40 @@ export interface VoiceAnswerResult {
   verdict: "yes" | "no" | "skipped";
 }
 
+// One in-process lock per question so claim/reverse and issue side effects cannot interleave.
+const questionAnswerLocks = new Map<string, Promise<unknown>>();
+
+async function withQuestionAnswerLock<T>(questionId: string, work: () => Promise<T>): Promise<T> {
+  const previous = questionAnswerLocks.get(questionId) ?? Promise.resolve();
+  const run = previous.then(() => work());
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  questionAnswerLocks.set(questionId, tail);
+  try {
+    return await run;
+  } finally {
+    if (questionAnswerLocks.get(questionId) === tail) questionAnswerLocks.delete(questionId);
+  }
+}
+
 /** Applies a spoken verdict, revising a previous voice answer when needed. */
 export async function answerVoiceQuestion(
   userId: string,
   questionId: string,
   verdict: "yes" | "no" | "skipped",
 ): Promise<VoiceAnswerResult> {
-  const claim = await claimVoiceAnswer(userId, questionId, verdict);
-  if (claim.outcome === "already-answered") {
-    const current = claim.status && claim.status !== "open" ? claim.status : verdict;
-    return { outcome: "already-answered", verdict: current };
-  }
-  if (claim.outcome === "unchanged") return { outcome: "unchanged", verdict };
-  await applySettledQuestion(userId, claim.question, verdict, { answeredBy: "voice" });
-  return { outcome: claim.outcome, verdict };
+  return withQuestionAnswerLock(questionId, async () => {
+    const claim = await claimVoiceAnswer(userId, questionId, verdict);
+    if (claim.outcome === "already-answered") {
+      const current = claim.status && claim.status !== "open" ? claim.status : verdict;
+      return { outcome: "already-answered", verdict: current };
+    }
+    if (claim.outcome === "unchanged") return { outcome: "unchanged", verdict };
+    await applySettledQuestion(userId, claim.question, verdict, { answeredBy: "voice" });
+    return { outcome: claim.outcome, verdict };
+  });
 }
 
 function issueFields(finding: Finding) {

@@ -52,9 +52,18 @@ export function RecordingPanel({
 }) {
   const time = useRecordingTime(controller);
   const [marked, setMarked] = useState(false);
+  const lastAnswer = state.lastVoiceAnswer;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    if (!lastAnswer) return;
+    const remaining = lastAnswer.at + VOICE_CORRECTION_WINDOW_MS - Date.now();
+    if (remaining < 0) return;
+    const timer = setTimeout(() => setNow(Date.now()), remaining + 1);
+    return () => clearTimeout(timer);
+  }, [lastAnswer]);
   const paused = state.phase === "paused";
   const question = state.questions[0];
-  const lastAnswer = state.lastVoiceAnswer;
   const anotherOpen = lastAnswer
     ? state.questions.some((item) => item.id !== lastAnswer.questionId)
     : false;
@@ -62,7 +71,7 @@ export function RecordingPanel({
     state.voiceAnswers &&
     state.phase === "recording" &&
     lastAnswer &&
-    Date.now() - lastAnswer.at <= VOICE_CORRECTION_WINDOW_MS
+    now - lastAnswer.at <= VOICE_CORRECTION_WINDOW_MS
       ? lastVoiceAnswerText(lastAnswer, anotherOpen)
       : null;
 

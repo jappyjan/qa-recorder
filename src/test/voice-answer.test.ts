@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { isVoiceCorrection, parseVoiceAnswer } from "@/lib/recorder/voice-answer";
+import {
+  isExplicitVoiceCorrection,
+  isVoiceCorrection,
+  parseVoiceAnswer,
+} from "@/lib/recorder/voice-answer";
 
 describe("parseVoiceAnswer", () => {
   it.each([
@@ -142,5 +146,31 @@ describe("isVoiceCorrection", () => {
     "yes, sorry",
   ])("does not treat %j as an explicit correction", (text) => {
     expect(isVoiceCorrection(text)).toBe(false);
+  });
+});
+
+describe("isExplicitVoiceCorrection", () => {
+  it.each([
+    "no, I meant no",
+    "no, I mean yes",
+    "scratch that, no",
+    "correction: yes",
+    "change that, no",
+    "change my last answer to yes",
+    "yes, sorry, I meant no",
+  ])("detects explicit correction intent in %j", (text) => {
+    expect(isExplicitVoiceCorrection(text)).toBe(true);
+  });
+
+  it.each([
+    "yes, actually no",
+    "no wait, no",
+    "sorry, yes",
+    "wait, yes",
+    "actually, no",
+    "yes",
+    "no",
+  ])("does not treat %j as explicit correction intent", (text) => {
+    expect(isExplicitVoiceCorrection(text)).toBe(false);
   });
 });

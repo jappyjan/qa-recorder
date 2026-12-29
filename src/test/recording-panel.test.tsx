@@ -1,8 +1,12 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RecordingPanel } from "@/components/recorder/recording-panel";
 import type { Question } from "@/lib/domain";
-import type { RecorderController, RecorderState } from "@/lib/recorder/controller";
+import {
+  VOICE_CORRECTION_WINDOW_MS,
+  type RecorderController,
+  type RecorderState,
+} from "@/lib/recorder/controller";
 
 const question: Question = {
   id: "question-1",
@@ -209,5 +213,30 @@ describe("QuestionCard voice hints", () => {
       />,
     );
     expect(screen.queryByText(/Answered yes by voice/)).not.toBeInTheDocument();
+  });
+
+  it("hides the voice answer note at the 20-second boundary with a timer", () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <RecordingPanel
+          controller={controller()}
+          state={state({
+            lastVoiceAnswer: {
+              questionId: "question-1",
+              verdict: "yes",
+              at: Date.now(),
+            },
+          })}
+        />,
+      );
+      expect(screen.getByText("Answered yes by voice. Say “no” to change it.")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(VOICE_CORRECTION_WINDOW_MS + 2);
+      });
+      expect(screen.queryByText(/Answered yes by voice/)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

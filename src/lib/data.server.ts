@@ -560,11 +560,19 @@ export async function mergeIssueRecords(
       throw new Error("Issues belong to different sessions");
     }
     for (const issue of dropped) {
+      const creators = await tx<{ id: string }[]>`
+        SELECT id FROM questions
+        WHERE issue_id = ${issue.id}::uuid AND issue_created = true
+        ORDER BY created_at LIMIT 1
+      `;
       await tx`
-        INSERT INTO issue_sightings (session_id, issue_id, source, at_ms, quote, note, region, screenshot_path)
+        INSERT INTO issue_sightings (
+          session_id, issue_id, source, at_ms, quote, note, region, screenshot_path, question_id
+        )
         VALUES (${issue.session_id}::uuid, ${keep.id}::uuid, ${issue.source}, ${issue.at_ms},
           ${issue.quote}, ${[issue.title, issue.description].filter(Boolean).join("\n")},
-          ${issue.region != null ? tx.json(issue.region) : null}, ${issue.screenshot_path})
+          ${issue.region != null ? tx.json(issue.region) : null}, ${issue.screenshot_path},
+          ${creators[0]?.id ?? null})
       `;
     }
     await tx`
@@ -678,30 +686,6 @@ export async function getQuestionForUser(
   return row ? { question: str(row["question"]), session_id: str(row["session_id"]) } : null;
 }
 
-export interface QuestionAnswerState {
-  status: Question["status"];
-  answeredBy: Question["answered_by"];
-}
-
-export async function getQuestionAnswerState(
-  userId: string,
-  questionId: string,
-): Promise<QuestionAnswerState | null> {
-  const sql = await getSql();
-  const rows = await sql<Raw[]>`
-    SELECT q.status, q.answered_by FROM questions q
-    JOIN sessions s ON s.id = q.session_id
-    WHERE q.id = ${questionId}::uuid AND s.user_id = ${userId}
-    LIMIT 1
-  `;
-  const row = rows[0];
-  if (!row) return null;
-  return {
-    status: str(row["status"], "open") as Question["status"],
-    answeredBy: str(row["answered_by"], "user") as Question["answered_by"],
-  };
-}
-
 export type VoiceAnswerClaim =
   | { outcome: "answered" | "revised"; question: Question }
   | { outcome: "unchanged"; status: Question["status"] }
@@ -712,69 +696,57 @@ async function reverseVoiceAnswerInTx(
   tx: postgres.TransactionSql,
   question: Question,
 ): Promise<void> {
-  if (question.status !== "yes" || !question.issue_id) return;
-  if (question.issue_created) {
-    // Any export attempt (sending/sent/failed) means the issue may already be external.
+  if (question.status !== "yes") return;
+  // Merges move sightings to the kept issue; remove every sighting this question created.
+  await tx`DELETE FROM issue_sightings WHERE question_id = ${question.id}::uuid`;
+  if (!question.issue_id || !question.issue_created) return;
+  const issueRows = await tx<Raw[]>`
+    SELECT id, status, merged_into FROM issues
+    WHERE id = ${question.issue_id}::uuid
+    FOR UPDATE
+  `;
+  const issueRow = issueRows[0];
+  if (!issueRow) return;
+  const merged = nullableStr(issueRow["merged_into"]);
+  if (str(issueRow["status"], "open") === "merged" || merged !== null) {
+    // A merged-away tombstone: only delete it when nothing still points at or hangs from it.
     const exported = await tx<{ id: string }[]>`
-      SELECT id FROM issue_exports
-      WHERE issue_id = ${question.issue_id}::uuid
-      LIMIT 1
+      SELECT id FROM issue_exports WHERE issue_id = ${question.issue_id}::uuid LIMIT 1
     `;
     const linked = await tx<{ id: string }[]>`
       SELECT id FROM questions
       WHERE issue_id = ${question.issue_id}::uuid AND id <> ${question.id}::uuid
       LIMIT 1
     `;
-    if (exported[0] || linked[0]) {
-      await tx`
-        UPDATE issues
-        SET status = CASE WHEN status = 'merged' THEN status ELSE 'dismissed' END
-        WHERE id = ${question.issue_id}::uuid
-      `;
-      await tx`
-        DELETE FROM issue_sightings
-        WHERE question_id = ${question.id}::uuid
-          AND issue_id = ${question.issue_id}::uuid
-      `;
-    } else {
+    const children = await tx<{ id: string }[]>`
+      SELECT id FROM issues WHERE merged_into = ${question.issue_id}::uuid LIMIT 1
+    `;
+    if (!exported[0] && !linked[0] && !children[0]) {
       await tx`DELETE FROM issues WHERE id = ${question.issue_id}::uuid`;
     }
-  } else {
-    await tx`
-      DELETE FROM issue_sightings
-      WHERE question_id = ${question.id}::uuid
-        AND issue_id = ${question.issue_id}::uuid
-    `;
+    return;
   }
-}
-
-/** Undoes a voice answer so it can be corrected; returns the old verdict or null. */
-export async function revertVoiceAnswer(
-  userId: string,
-  questionId: string,
-): Promise<Question["status"] | null> {
-  const sql = await getSql();
-  return sql.begin(async (tx) => {
-    const rows = await tx<Raw[]>`
-      SELECT q.* FROM questions q
-      JOIN sessions s ON s.id = q.session_id
-      WHERE q.id = ${questionId}::uuid AND s.user_id = ${userId}
-      FOR UPDATE OF q
-    `;
-    const row = rows[0];
-    if (!row) return null;
-    const question = mapQuestion(row);
-    if (question.answered_by !== "voice" || question.status === "open") return null;
-    const oldStatus = question.status;
-    await reverseVoiceAnswerInTx(tx, question);
+  // Any export attempt (sending/sent/failed), other linked question or merged child protects it.
+  const exported = await tx<{ id: string }[]>`
+    SELECT id FROM issue_exports WHERE issue_id = ${question.issue_id}::uuid LIMIT 1
+  `;
+  const linked = await tx<{ id: string }[]>`
+    SELECT id FROM questions
+    WHERE issue_id = ${question.issue_id}::uuid AND id <> ${question.id}::uuid
+    LIMIT 1
+  `;
+  const children = await tx<{ id: string }[]>`
+    SELECT id FROM issues WHERE merged_into = ${question.issue_id}::uuid LIMIT 1
+  `;
+  if (exported[0] || linked[0] || children[0]) {
     await tx`
-      UPDATE questions
-      SET status = 'open', answer = '', issue_id = NULL, issue_created = false,
-          answered_by = 'user'
-      WHERE id = ${questionId}::uuid
+      UPDATE issues
+      SET status = CASE WHEN status = 'merged' THEN status ELSE 'dismissed' END
+      WHERE id = ${question.issue_id}::uuid
     `;
-    return oldStatus;
-  });
+  } else {
+    await tx`DELETE FROM issues WHERE id = ${question.issue_id}::uuid`;
+  }
 }
 
 /**
@@ -853,11 +825,13 @@ export async function linkQuestionToIssue(
   questionId: string,
   issueId: string,
   created = false,
+  requireSettled = false,
 ): Promise<void> {
   const sql = await getSql();
   const rows = await sql<{ id: string }[]>`
     UPDATE questions q SET issue_id = ${issueId}::uuid, issue_created = ${created}
     WHERE q.id = ${questionId}::uuid
+      AND (${requireSettled}::boolean = false OR q.status = 'yes')
       AND EXISTS (
         SELECT 1 FROM sessions s WHERE s.id = q.session_id AND s.user_id = ${userId}
       )
@@ -869,7 +843,14 @@ export async function linkQuestionToIssue(
       )
     RETURNING q.id
   `;
-  if (!rows[0]) throw Object.assign(new Error("Issue not found"), { statusCode: 404 });
+  if (!rows[0]) {
+    throw Object.assign(
+      new Error(requireSettled ? "Question is no longer settled" : "Issue not found"),
+      {
+        statusCode: 404,
+      },
+    );
+  }
 }
 
 export async function reopenQuestion(userId: string, questionId: string): Promise<void> {
@@ -877,6 +858,7 @@ export async function reopenQuestion(userId: string, questionId: string): Promis
   await sql`
     UPDATE questions q SET status = 'open'
     WHERE q.id = ${questionId}::uuid
+      AND q.status = 'yes'
       AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id AND s.user_id = ${userId})
   `;
 }

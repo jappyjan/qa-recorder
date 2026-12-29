@@ -129,12 +129,47 @@ describe("voice answers in the AI pipeline", () => {
     expect(deleteJob).toHaveBeenCalledWith(7);
   });
 
-  it("aims a correction cue at the recent voice answer while a new question is open", async () => {
+  it("aims a multi-attempt self-correction at the open question when another is open", async () => {
     vi.mocked(listJobs).mockResolvedValue([
       speechJob({
         transcribed: true,
         text: "yes, actually no, it's expected",
         answerQuestionId: "question-new",
+        reviseQuestionId: "question-old",
+      }),
+    ]);
+
+    await runWaitingJobs("session-1");
+
+    expect(voiceAnswerQuestion).toHaveBeenCalledWith({
+      data: { questionId: "question-new", verdict: "no" },
+    });
+  });
+
+  it("aims an explicit correction at the recent voice answer while a new question is open", async () => {
+    vi.mocked(listJobs).mockResolvedValue([
+      speechJob({
+        transcribed: true,
+        text: "no, I meant no",
+        answerQuestionId: "question-new",
+        reviseQuestionId: "question-old",
+      }),
+    ]);
+    vi.mocked(voiceAnswerQuestion).mockResolvedValue({ outcome: "revised", verdict: "no" });
+
+    await runWaitingJobs("session-1");
+
+    expect(voiceAnswerQuestion).toHaveBeenCalledWith({
+      data: { questionId: "question-old", verdict: "no" },
+    });
+  });
+
+  it("aims a multi-attempt self-correction at the recent answer when no question is open", async () => {
+    vi.mocked(listJobs).mockResolvedValue([
+      speechJob({
+        transcribed: true,
+        text: "no wait, no",
+        answerQuestionId: null,
         reviseQuestionId: "question-old",
       }),
     ]);

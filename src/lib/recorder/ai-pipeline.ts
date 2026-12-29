@@ -5,7 +5,7 @@ import {
   type AiProblem,
 } from "../ai.functions";
 import { countJobs, deleteJob, listJobs, saveJob, type AiJob } from "./local-store";
-import { isVoiceCorrection, parseVoiceAnswer, type VoiceVerdict } from "./voice-answer";
+import { isExplicitVoiceCorrection, parseVoiceAnswer, type VoiceVerdict } from "./voice-answer";
 
 export interface AiPipelineHooks {
   /** Called when a clip aimed at a question did not contain a clear yes, no or skip. */
@@ -42,10 +42,11 @@ async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<AiProble
         if (job.answerQuestionId || job.reviseQuestionId) {
           const verdict = parseVoiceAnswer(text);
           if (verdict) {
-            const target =
-              job.reviseQuestionId && (isVoiceCorrection(text) || !job.answerQuestionId)
-                ? job.reviseQuestionId
-                : (job.answerQuestionId ?? job.reviseQuestionId!);
+            let target: string;
+            if (!job.answerQuestionId) target = job.reviseQuestionId!;
+            else if (job.reviseQuestionId && isExplicitVoiceCorrection(text)) {
+              target = job.reviseQuestionId;
+            } else target = job.answerQuestionId;
             let outcome: Awaited<ReturnType<typeof voiceAnswerQuestion>>["outcome"];
             try {
               ({ outcome } = await voiceAnswerQuestion({ data: { questionId: target, verdict } }));

@@ -106,7 +106,13 @@ function afterLastCorrectionCue(phrase: string): string | null {
   return end < 0 ? null : phrase.slice(end).trim();
 }
 
-/** Explicit correction intent, used to aim a correction at a recent voice answer. */
+/** Explicit correction phrases such as "I meant no" or "scratch that". */
+export function isExplicitVoiceCorrection(text: string): boolean {
+  const phrase = normalize(text);
+  return !!phrase && EXPLICIT_CORRECTION.test(phrase);
+}
+
+/** Correction intent, including multi-attempt self-corrections like "no wait, no". */
 export function isVoiceCorrection(text: string): boolean {
   const phrase = normalize(text);
   if (!phrase) return false;
