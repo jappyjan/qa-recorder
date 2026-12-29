@@ -1,15 +1,28 @@
 import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useState, type FormEvent } from "react";
+import { Copy } from "lucide-react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { AppHeader } from "@/components/app-header";
 import { DestinationPicker } from "@/components/destination-picker";
 import { LinearConnectionSettings } from "@/components/linear-settings";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { TrackerSummary } from "@/lib/domain";
+import { mcpConnectionsQuery, type McpConnection } from "@/lib/mcp-oauth";
+import { revokeMcpConnection } from "@/lib/mcp-oauth.functions";
 import {
   TARGETS,
   TRACKERS,
@@ -22,7 +35,10 @@ import { connectTracker, disconnectTracker, setTrackerDefault } from "@/lib/trac
 
 export const Route = createFileRoute("/_authenticated/settings")({
   loader: async ({ context }) => {
-    await context.queryClient.ensureQueryData(trackersQuery);
+    await Promise.all([
+      context.queryClient.ensureQueryData(trackersQuery),
+      context.queryClient.ensureQueryData(mcpConnectionsQuery),
+    ]);
   },
   head: () => ({ meta: [{ title: "Settings — Snag" }] }),
   component: Settings,
@@ -68,6 +84,7 @@ function Settings() {
               connection={trackers.find((item) => item.target === target)}
             />
           ))}
+          <McpAccess />
         </div>
       </main>
     </>
@@ -245,5 +262,165 @@ function KeyForm({
         )}
       </div>
     </form>
+  );
+}
+
+const DATE_FORMAT = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeZone: "UTC" });
+
+function formatDate(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Unknown" : DATE_FORMAT.format(date);
+}
+
+async function copyToClipboard(value: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(value);
+    toast.success(`${label} copied`);
+  } catch {
+    toast.error("Copying didn't work. Select the text and copy it instead.");
+  }
+}
+
+function McpAccess() {
+  const { data: connections } = useSuspenseQuery(mcpConnectionsQuery);
+  const queryClient = useQueryClient();
+  const endpointId = useId();
+  const [endpoint, setEndpoint] = useState("/mcp");
+  const [confirming, setConfirming] = useState<McpConnection | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setEndpoint(`${window.location.origin}/mcp`);
+  }, []);
+
+  async function revoke(connection: McpConnection) {
+    setConfirming(null);
+    setRevokingId(connection.client_id);
+    try {
+      const result = await revokeMcpConnection({ data: { client_id: connection.client_id } });
+      if (result.ok) {
+        toast.success("Access revoked");
+      } else {
+        toast.error("That app could not be disconnected. Please try again.");
+      }
+    } catch (error) {
+      console.error(error);
+      toast.error("That app could not be disconnected. Please try again.");
+    } finally {
+      await queryClient
+        .invalidateQueries({ queryKey: ["mcp-connections"] })
+        .catch((error) => console.error(error));
+      setRevokingId(null);
+    }
+  }
+
+  return (
+    <section aria-labelledby="mcp-access-heading" className="space-y-5 border-b py-6">
+      <div className="space-y-1.5">
+        <h2 id="mcp-access-heading" className="text-xl font-semibold">
+          MCP access
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          Connect MCP clients such as Claude, OpenCode or other MCP tools to the Snag MCP server to
+          read your QA sessions, issues, transcripts, screenshots and recordings. No token to copy:
+          your MCP client opens Snag in your browser to sign in and approve read-only access.
+          Connected apps can be revoked here at any time.
+        </p>
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor={endpointId}>Server URL</Label>
+        <div className="flex gap-2">
+          <Input
+            id={endpointId}
+            readOnly
+            value={endpoint}
+            spellCheck={false}
+            className="font-mono text-xs sm:text-sm"
+            onFocus={(event) => event.currentTarget.select()}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            aria-label="Copy server URL"
+            onClick={() => void copyToClipboard(endpoint, "Server URL")}
+          >
+            <Copy /> Copy
+          </Button>
+        </div>
+      </div>
+
+      <ol className="list-decimal space-y-1 pl-5 text-sm text-muted-foreground">
+        <li>Add the server URL above as a remote MCP server in your client.</li>
+        <li>
+          Your client opens Snag in your browser — sign in and click Allow to give it read-only
+          access.
+        </li>
+      </ol>
+
+      <div className="space-y-2">
+        <h3 className="text-sm font-medium">Connected apps</h3>
+        {connections.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No apps connected yet.</p>
+        ) : (
+          <ul className="divide-y rounded-md border">
+            {connections.map((connection) => (
+              <li
+                key={connection.client_id}
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <span className="font-medium break-words">{connection.client_name}</span>
+                    <code className="font-mono text-xs break-all text-muted-foreground">
+                      {connection.client_id}
+                    </code>
+                  </div>
+                  <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+                    <span>Authorized {formatDate(connection.authorized_at)}</span>
+                    <span>
+                      Last used{" "}
+                      {connection.last_used_at ? formatDate(connection.last_used_at) : "Never"}
+                    </span>
+                    <span>
+                      {connection.expires_at
+                        ? `Access until ${formatDate(connection.expires_at)}`
+                        : "Access until revoked"}
+                    </span>
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={revokingId !== null}
+                  onClick={() => setConfirming(connection)}
+                >
+                  {revokingId === connection.client_id ? "Revoking…" : "Revoke access"}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <AlertDialog open={confirming !== null} onOpenChange={(open) => !open && setConfirming(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Revoke access to “{confirming?.client_name}”?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The app loses access immediately. It can ask to connect again later.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep access</AlertDialogCancel>
+            <AlertDialogAction onClick={() => confirming && void revoke(confirming)}>
+              Revoke access
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </section>
   );
 }

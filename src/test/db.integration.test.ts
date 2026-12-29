@@ -50,6 +50,10 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       "issues",
       "markers",
       "media_files",
+      "oauth_access_tokens",
+      "oauth_authorization_codes",
+      "oauth_clients",
+      "oauth_refresh_tokens",
       "questions",
       "schema_migrations",
       "sessions",
@@ -60,7 +64,9 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     expect(migrations.map((m) => m.id)).toEqual([
       "0001_initial_schema",
       "0002_linear_settings",
-      "0003_voice_answer_revisions",
+      "0002_mcp_oauth",
+      "0003_drop_mcp_tokens",
+      "0004_voice_answer_revisions",
     ]);
     const rls = await sql<{ relname: string; relrowsecurity: boolean }[]>`
       SELECT relname, relrowsecurity FROM pg_class
