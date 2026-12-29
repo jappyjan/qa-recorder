@@ -1,19 +1,43 @@
-import { checkMoment, transcribeSpeech, type AiProblem } from "../ai.functions";
+import { answerQuestion, checkMoment, transcribeSpeech, type AiProblem } from "../ai.functions";
 import { countJobs, deleteJob, listJobs, saveJob, type AiJob } from "./local-store";
+import { parseVoiceAnswer } from "./voice-answer";
+
+export interface AiPipelineHooks {
+  /** Called when a clip aimed at a question did not contain a clear yes, no or skip. */
+  onVoiceUnclear?: (questionId: string) => void;
+}
 
 /** Runs one check and returns what went wrong, or null when it is done. */
-async function runJob(job: AiJob): Promise<AiProblem | null> {
+async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<AiProblem | null> {
   try {
-    if (job.kind === "speech" && !job.transcribed) {
-      const form = new FormData();
-      form.set("sessionId", job.sessionId);
-      form.set("startMs", String(job.startMs));
-      form.set("endMs", String(job.endMs));
-      form.set("audio", job.audio, "speech.wav");
-      const result = await transcribeSpeech({ data: form });
-      if (!result.ok) return result.problem;
-      job.transcribed = true;
-      if (!result.text) return null;
+    if (job.kind === "speech") {
+      if (!job.transcribed) {
+        const form = new FormData();
+        form.set("sessionId", job.sessionId);
+        form.set("startMs", String(job.startMs));
+        form.set("endMs", String(job.endMs));
+        form.set("audio", job.audio, "speech.wav");
+        const result = await transcribeSpeech({ data: form });
+        if (!result.ok) return result.problem;
+        job.transcribed = true;
+        job.text = result.text;
+      }
+      const text = job.text ?? "";
+      if (job.answerQuestionId) {
+        const verdict = parseVoiceAnswer(text);
+        if (verdict) {
+          try {
+            await answerQuestion({ data: { questionId: job.answerQuestionId, verdict } });
+          } catch (error) {
+            console.error("A voice answer could not be saved", error);
+            return "failed";
+          }
+          // The utterance settled the question; no need to analyse the same moment again.
+          return null;
+        }
+        hooks.onVoiceUnclear?.(job.answerQuestionId);
+      }
+      if (!text) return null;
     }
     const form = new FormData();
     form.set("sessionId", job.sessionId);
@@ -51,6 +75,7 @@ export class AiPipeline {
   constructor(
     private readonly onDone: () => void,
     private readonly onProblem: (problem: AiProblem | null) => void,
+    private readonly hooks: AiPipelineHooks = {},
   ) {}
 
   add(job: AiJob): Promise<void> {
@@ -70,7 +95,7 @@ export class AiPipeline {
       await saveJob(job);
       return;
     }
-    const problem = await runJob(job);
+    const problem = await runJob(job, this.hooks);
     if (problem) {
       await saveJob(job);
       this.rest(job.sessionId, problem);
@@ -91,7 +116,7 @@ export class AiPipeline {
 
   private async catchUp(sessionId: string) {
     this.restUntil = 0;
-    const { left, problem } = await runWaitingJobs(sessionId, this.onDone);
+    const { left, problem } = await runWaitingJobs(sessionId, this.onDone, this.hooks);
     if (problem && left > 0) this.rest(sessionId, problem);
     else this.recovered();
     this.onDone();
@@ -109,13 +134,14 @@ const reportQueueError = (error: unknown) => console.error("An AI check could no
 export async function runWaitingJobs(
   sessionId: string,
   onProgress: (left: number) => void = () => undefined,
+  hooks: AiPipelineHooks = {},
 ): Promise<{ left: number; problem: AiProblem | null }> {
   const jobs = await listJobs(sessionId);
   let left = jobs.length;
   let lastProblem: AiProblem | null = null;
   for (const job of jobs) {
     onProgress(left);
-    const problem = await runJob(job);
+    const problem = await runJob(job, hooks);
     if (!problem) {
       if (job.id !== undefined) await deleteJob(job.id);
       left--;
@@ -134,9 +160,10 @@ export async function runWaitingJobs(
 export async function finishWaitingJobs(
   sessionId: string,
   onProgress?: (left: number) => void,
+  hooks: AiPipelineHooks = {},
 ): Promise<{ left: number; problem: AiProblem | null }> {
   for (let failures = 1; ; failures++) {
-    const result = await runWaitingJobs(sessionId, onProgress);
+    const result = await runWaitingJobs(sessionId, onProgress, hooks);
     const { problem, left } = result;
     if (!problem || left === 0 || problem === "key" || problem === "balance" || failures === 5) {
       return result;

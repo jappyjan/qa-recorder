@@ -39,6 +39,10 @@ export type AiJob =
       audio: Blob;
       full: Blob | null;
       transcribed: boolean;
+      /** Transcript text kept so a retried job does not need to transcribe again. */
+      text?: string;
+      /** Open question this clip may answer by voice. */
+      answerQuestionId?: string;
     };
 
 let opened: Promise<IDBDatabase> | undefined;

@@ -1,0 +1,74 @@
+import { describe, expect, it } from "vitest";
+import { parseVoiceAnswer } from "@/lib/recorder/voice-answer";
+
+describe("parseVoiceAnswer", () => {
+  it.each([
+    "yes",
+    "Yeah!",
+    "YEP",
+    "yup",
+    "Yes it is.",
+    "yes, it's a defect",
+    "Yes it's a bug.",
+    "that's a bug",
+    "That is definitely a defect.",
+    "it is an issue",
+    "Correct",
+    "of course",
+  ])("reads %j as yes", (text) => {
+    expect(parseVoiceAnswer(text)).toBe("yes");
+  });
+
+  it.each([
+    "no",
+    "No.",
+    "Nope",
+    "nah",
+    "no it's not",
+    "No, it's not.",
+    "no it is not",
+    "no that's not a bug",
+    "no it isn't",
+    "that's expected",
+    "That's expected.",
+    "working as expected",
+    "that's by design",
+    "not a defect",
+    "That's not a bug.",
+    "It's not an issue.",
+  ])("reads %j as no", (text) => {
+    expect(parseVoiceAnswer(text)).toBe("no");
+  });
+
+  it.each([
+    "skip",
+    "Skip this one.",
+    "skip it",
+    "skip this question please",
+    "pass",
+    "pass on this one",
+    "next question",
+    "never mind",
+  ])("reads %j as skipped", (text) => {
+    expect(parseVoiceAnswer(text)).toBe("skipped");
+  });
+
+  it.each([
+    "",
+    "   ",
+    "I tested the yes button.",
+    "The no option works fine.",
+    "There is no error in the console.",
+    "Yes, but let me check the other page first.",
+    "I clicked yes and nothing happened.",
+    "maybe",
+    "I don't know",
+    "not sure",
+    "No way",
+    "The bug is in the checkout flow.",
+    "skip the intro and test",
+    "yes or no?",
+  ])("ignores %j", (text) => {
+    expect(parseVoiceAnswer(text)).toBeNull();
+  });
+});

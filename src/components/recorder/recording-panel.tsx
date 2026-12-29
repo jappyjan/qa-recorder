@@ -98,6 +98,11 @@ export function RecordingPanel({
             key={question.id}
             question={question}
             waiting={state.questions.length - 1}
+            voiceAnswers={state.voiceAnswers}
+            reading={state.readingQuestion}
+            answerCheck={
+              state.answerCheck?.questionId === question.id ? state.answerCheck.status : null
+            }
             onAnswer={(verdict) => controller.answer(question.id, verdict)}
           />
         )}
@@ -149,13 +154,28 @@ export function RecordingPanel({
 function QuestionCard({
   question,
   waiting,
+  voiceAnswers,
+  reading,
+  answerCheck,
   onAnswer,
 }: {
   question: Question;
   waiting: number;
+  voiceAnswers: boolean;
+  reading: boolean;
+  answerCheck: "checking" | "unclear" | null;
   onAnswer: (verdict: "yes" | "no" | "skipped") => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
+  const voiceHint = !voiceAnswers
+    ? "Use the buttons to answer."
+    : reading
+      ? "Reading the question aloud…"
+      : answerCheck === "checking"
+        ? "Checking your answer…"
+        : answerCheck === "unclear"
+          ? "Didn't catch a yes or no — tap Yes or No."
+          : "Listening for your answer… Say yes, no, or skip.";
   async function answer(verdict: "yes" | "no" | "skipped") {
     setBusy(true);
     try {
@@ -188,8 +208,8 @@ function QuestionCard({
           Skip
         </Button>
       </div>
-      <p className="text-xs text-muted-foreground">
-        You can also just say your answer.
+      <p role="status" className="text-xs text-muted-foreground">
+        {voiceHint}
         {waiting > 0 && ` ${waiting} more after this.`}
       </p>
     </section>
