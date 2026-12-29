@@ -1,6 +1,6 @@
 import { Occasions } from "./occasions";
 import { ArrowLeft, ExternalLink, Unlink } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ShotImage } from "@/components/shot-image";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -96,7 +96,12 @@ export function IssueEditor({
       : EMPTY,
   );
   const [saving, setSaving] = useState(false);
+  const backRef = useRef<HTMLButtonElement>(null);
   const change = (update: Partial<IssueFields>) => setFields((old) => ({ ...old, ...update }));
+
+  useLayoutEffect(() => {
+    backRef.current?.focus({ preventScroll: true });
+  }, []);
 
   async function act(work: () => Promise<void>) {
     setSaving(true);
@@ -112,7 +117,7 @@ export function IssueEditor({
       }}
     >
       <div className="flex items-center justify-between gap-3">
-        <Button type="button" variant="ghost" size="sm" className="-ml-3" onClick={onClose}>
+        <Button ref={backRef} type="button" variant="ghost" size="sm" onClick={onClose}>
           <ArrowLeft /> All issues
         </Button>
         <span className="text-sm text-muted-foreground">

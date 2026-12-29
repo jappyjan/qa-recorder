@@ -24,14 +24,18 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
 
 ## Schema and migrations
 
-- Schema lives in `src/lib/migrations.server.ts` (`0001_initial_schema`, `0002_session_logs`,
-  `0003_log_issue_links`, `0004_session_logs_ai_opt_in` and `0005_session_clock_revision`, 13 app
-  tables plus `schema_migrations`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
-  `add_session_usage` RPC). `0002` adds `ingest_tokens`, `log_chunks` and `session_clock`; `0003`
-  adds `log_issue_links` (cascades from `sessions` and `issues`); `0004` adds
-  `sessions.logs_ai_enabled boolean NOT NULL DEFAULT false` (per-session AI log opt-in, off by
-  default); `0005` adds `session_clock.revision integer NOT NULL DEFAULT 0` for monotonic clock
-  writes. `user_id` is `text`; the old `drizzle/` directory and Drizzle dependencies were
+- Schema lives in `src/lib/migrations.server.ts` (`0001_initial_schema`,
+  `0002_linear_settings`, `0002_session_logs`, `0003_log_issue_links`,
+  `0004_session_logs_ai_opt_in` and `0005_session_clock_revision`, 13 app tables plus
+  `schema_migrations`; no `app_owners`, no RLS, no `auth`/`storage` schemas, no
+  `add_session_usage` RPC). `0002_linear_settings` adds `tracker_connections.linear_settings`
+  (JSONB, default `{}`): the per-user Linear AI-suggestion toggle and per-team Linear field
+  defaults (project/labels/assignee/state/priority policy), normalized when read and preserved
+  when a key is replaced. `0002_session_logs` adds `ingest_tokens`, `log_chunks` and
+  `session_clock`; `0003` adds `log_issue_links` (cascades from `sessions` and `issues`); `0004`
+  adds `sessions.logs_ai_enabled boolean NOT NULL DEFAULT false` (per-session AI log opt-in, off
+  by default); `0005` adds `session_clock.revision integer NOT NULL DEFAULT 0` for monotonic
+  clock writes. `user_id` is `text`; the old `drizzle/` directory and Drizzle dependencies were
   removed.
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first

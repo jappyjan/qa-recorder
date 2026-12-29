@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from "react";
 import { SeverityBars } from "@/components/severity-bars";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SOURCE_LABELS, formatTime, type FullIssue, type IssueExport } from "@/lib/domain";
@@ -7,15 +8,21 @@ export function IssueList({
   issues,
   exports,
   picked,
+  focusId,
   onPick,
   onSelect,
 }: {
   issues: FullIssue[];
   exports: IssueExport[];
   picked: Set<string>;
+  focusId?: string | null;
   onPick: (id: string, on: boolean) => void;
   onSelect: (issue: FullIssue) => void;
 }) {
+  const focusRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (focusId) focusRef.current?.focus({ preventScroll: true });
+  }, [focusId]);
   return (
     <ul className="border-t">
       {issues.map((issue) => {
@@ -29,6 +36,7 @@ export function IssueList({
               onCheckedChange={(on) => onPick(issue.id, on === true)}
             />
             <button
+              ref={issue.id === focusId ? focusRef : undefined}
               type="button"
               onClick={() => onSelect(issue)}
               className="group min-w-0 flex-1 cursor-pointer text-left"
