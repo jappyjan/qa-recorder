@@ -14,6 +14,8 @@ volume + DeepSeek.
 - OIDC sign-in through your own provider (`openid-client`, PKCE), with a signed session cookie
 - DeepSeek for picture/speech checks, transcripts, summaries and text-to-speech
 - GitHub / Linear connections using each user's own key, stored encrypted with `APP_ENCRYPTION_KEY`
+- Linear issue defaults per team (project, labels, assignee, workflow state, priority policy) with
+  per-issue overrides and optional AI suggestions in the send dialog
 
 ## Run locally
 

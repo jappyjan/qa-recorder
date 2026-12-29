@@ -41,6 +41,13 @@ export const answerSchema = z.object({
 
 export const sameSchema = z.object({ same_as: z.string().nullable().catch(null) });
 
+/** Structural check of a Linear field suggestion; ids are validated against metadata later. */
+export const linearSuggestionSchema = z.object({
+  projectId: z.string().nullish().catch(null),
+  labelIds: z.array(z.string()).catch([]),
+  priority: z.number().nullish().catch(null),
+});
+
 export const summarySchema = z.object({
   summary: z.string().trim().min(1),
   merge: z.array(z.object({ keep: z.string(), drop: z.array(z.string()) })).catch([]),
