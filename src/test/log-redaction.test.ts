@@ -109,6 +109,77 @@ describe("log text redaction", () => {
     expect(inlineCookie).not.toContain("SECRETCOOKIE123");
   });
 
+  it("scrubs escaped JSON strings and nested arrays/objects without leaking fragments", () => {
+    const cases: [string, string, string[]][] = [
+      [
+        'login failed payload="{\\"password\\":\\"hunter2\\"}"',
+        'login failed payload="{\\"password\\":\\"[REDACTED]\\"}"',
+        ["hunter2"],
+      ],
+      [
+        '{"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"}',
+        '{"user":"{\\"client_secret\\":\\"[REDACTED]\\"}"}',
+        ["LIVE_SECRET"],
+      ],
+      [
+        'login failed {"password":["hunter2","other"]}',
+        'login failed {"password":"[REDACTED]"}',
+        ["hunter2", "other"],
+      ],
+      [
+        '{"password":{"a":"hunter2","b":["x"]},"ok":1}',
+        '{"password":"[REDACTED]","ok":1}',
+        ["hunter2"],
+      ],
+      [
+        '{"password":["a,b","c]d","e\\"f"],"ok":true}',
+        '{"password":"[REDACTED]","ok":true}',
+        ["a,b", "c]d", 'e\\"f'],
+      ],
+      [
+        '{"password":123,"token":false,"secret":null,"ok":"keep"}',
+        '{"password":"[REDACTED]","token":"[REDACTED]","secret":"[REDACTED]","ok":"keep"}',
+        ["123", "false", "null"],
+      ],
+      [
+        'payload="{\\"aws_secret_access_key\\":\\"aws-secret\\",\\"client_secret\\":\\"client-secret\\",\\"ok\\":1}"',
+        'payload="{\\"aws_secret_access_key\\":\\"[REDACTED]\\",\\"client_secret\\":\\"[REDACTED]\\",\\"ok\\":1}"',
+        ["aws-secret", "client-secret"],
+      ],
+      [
+        'payload="{\\"password\\":\\"hunter2\\",\\"api_key\\":\\"api-secret\\",\\"token\\":\\"tok-secret\\"}" other="{\\"password\\":\\"other-secret\\"}"',
+        'payload="{\\"password\\":\\"[REDACTED]\\",\\"api_key\\":\\"[REDACTED]\\",\\"token\\":\\"[REDACTED]\\"}" other="{\\"password\\":\\"[REDACTED]\\"}"',
+        ["hunter2", "api-secret", "tok-secret", "other-secret"],
+      ],
+    ];
+    for (const [input, expected, secrets] of cases) {
+      const redacted = redactText(input);
+      for (const secret of secrets) expect(redacted, `${input} -> ${secret}`).not.toContain(secret);
+      expect(redacted, input).toBe(expected);
+    }
+
+    // Escaped JSON nested three levels deep remains valid JSON and is redacted at the leaf.
+    const leaf = JSON.stringify({ password: "deep-secret", ok: 1 });
+    const level2 = JSON.stringify({ inner: leaf });
+    const level3 = JSON.stringify({ outer: level2 });
+    const redactedDeep = redactText(level3);
+    expect(redactedDeep).not.toContain("deep-secret");
+    const parsed = JSON.parse(redactedDeep) as { outer: string };
+    const parsedInner = JSON.parse(parsed.outer) as { inner: string };
+    expect(JSON.parse(parsedInner.inner)).toEqual({ password: "[REDACTED]", ok: 1 });
+
+    // Valid outer JSON stays parseable after nested escaping is rewritten.
+    for (const input of [
+      '{"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"}',
+      '{"password":["a,b","c]d","e\\"f"],"ok":true}',
+    ]) {
+      expect(() => JSON.parse(redactText(input))).not.toThrow();
+    }
+    expect(JSON.parse(redactText('{"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"}'))).toEqual({
+      user: '{"client_secret":"[REDACTED]"}',
+    });
+  });
+
   it("scrubs Stripe test/project keys and webhook secrets", () => {
     for (const secret of [
       "sk_test_1234567890abcdefghij",

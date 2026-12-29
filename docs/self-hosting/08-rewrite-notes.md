@@ -47,7 +47,11 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   `sessions` and `issues`); `0006_session_logs_ai_opt_in` adds
   `sessions.logs_ai_enabled boolean NOT NULL DEFAULT false` (per-session AI log opt-in, off by
   default); `0007_session_clock_revision` adds `session_clock.revision integer NOT NULL DEFAULT 0`
-  for monotonic clock writes.
+  for monotonic clock writes. Dev-DB note: the log migrations were renumbered from `0002`–`0005`
+  to `0004`–`0007` when the MCP/Linear migrations were merged; unreleased pre-merge dev databases
+  from this feature branch that recorded the old log IDs in `schema_migrations` must be
+  reset/recreated. Fresh databases and databases upgraded from `origin/main` apply the new IDs
+  normally (no old-ID cleanup migration is added).
 - `src/lib/db.server.ts` (`ensureSchema()`) applies pending migrations inside one transaction under
   `pg_advisory_xact_lock`, tracked in `schema_migrations`. The server calls it on boot (first
   request) and every query awaits the same idempotent promise, so a briefly unavailable DB at boot

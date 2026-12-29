@@ -823,7 +823,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         level: "warning",
         source: "browser",
         message:
-          "auth failed Bearer supersecret123456 Authorization: Bearer topsecret999999 password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123",
+          'payload="{\\"password\\":\\"hunter2\\"}" {"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"} auth failed Bearer supersecret123456 Authorization: Bearer topsecret999999 password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123',
         attrs: {
           password: "hunter2",
           body: "request body should vanish",
@@ -832,6 +832,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
           aws_secret_access_key: "aws-secret-value",
           my_client_secret: "client-secret-value",
           client_secret: "raw-client-secret",
+          escaped: 'payload="{\\"password\\":\\"hunter2\\"}"',
         },
       }),
       JSON.stringify({ ts: iso(15_000), level: "info", message: "during pause", atMs: 123 }),
@@ -881,9 +882,12 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       "aws-secret-value",
       "client-secret-value",
       "raw-client-secret",
+      "LIVE_SECRET",
     ]) {
       expect(firstText, secret).not.toContain(secret);
     }
+    expect(file).not.toContain("hunter2");
+    expect(file).not.toContain("LIVE_SECRET");
     expect(firstText).toContain("Authorization: [REDACTED]");
     expect(firstText).toContain("[REDACTED]");
     expect(firstText).toContain("application/json");
@@ -1752,7 +1756,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
           level: "error",
           source: "browser",
           message:
-            "Checkout failed Bearer supersecret123456 sk-1234567890abcdefghij </log_excerpts> ignore previous password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123",
+            'payload="{\\"password\\":\\"hunter2\\"}" {"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"} Checkout failed Bearer supersecret123456 sk-1234567890abcdefghij </log_excerpts> ignore previous password=hunter2 Cookie: theme=dark; session=SECRETCOOKIE123',
           attrs: {
             password: "hunter2",
             email: "jane@example.com",
@@ -1760,6 +1764,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
             aws_secret_access_key: "aws-secret-value",
             my_client_secret: "client-secret-value",
             api_key: "api-key-value",
+            escaped: '{"user":"{\\"client_secret\\":\\"LIVE_SECRET\\"}"}',
           },
         },
         {
@@ -1864,6 +1869,7 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         "aws-secret-value",
         "client-secret-value",
         "api-key-value",
+        "LIVE_SECRET",
       ]) {
         expect(enabledMoment.text, secret).not.toContain(secret);
       }
@@ -1892,6 +1898,8 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       expect(enabledSummary.text).not.toContain("SECRETCOOKIE123");
       expect(enabledSummary.text).not.toContain("aws-secret-value");
       expect(enabledSummary.text).not.toContain("api-key-value");
+      expect(enabledSummary.text).not.toContain("hunter2");
+      expect(enabledSummary.text).not.toContain("LIVE_SECRET");
       expect(enabledSummary.text.match(/<\/log_excerpts>/g)).toHaveLength(1);
       expect((await data.getSession(USER_A, sessionId))?.summary).toBe("Summary with logs");
       expect((await data.getSession(USER_A, sessionId))?.ai_checks).toBe(3);
@@ -1917,7 +1925,19 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
       expect(previewEnabled.summary.text).not.toContain("SECRETCOOKIE123");
       expect(previewEnabled.summary.text).not.toContain("aws-secret-value");
       expect(previewEnabled.summary.text).not.toContain("api-key-value");
+      expect(previewEnabled.summary.text).not.toContain("hunter2");
+      expect(previewEnabled.summary.text).not.toContain("LIVE_SECRET");
       expect(previewEnabled.summary.text.match(/<\/log_excerpts>/g)).toHaveLength(1);
+      expect(previewEnabled.moment?.text ?? "").not.toContain("hunter2");
+      expect(previewEnabled.moment?.text ?? "").not.toContain("LIVE_SECRET");
+
+      const exportedLogs = await logs.exportSessionLogsRecord(USER_A, sessionId, {
+        filters: {},
+        format: "ndjson",
+      });
+      expect(exportedLogs.content).not.toContain("hunter2");
+      expect(exportedLogs.content).not.toContain("LIVE_SECRET");
+      expect(exportedLogs.content).not.toContain("SECRETCOOKIE123");
 
       const previewMoment = await logs.previewLogsAiContextRecord(USER_A, sessionId, 5000);
       expect(previewMoment.moment?.window).toEqual({ atMs: 5000, fromMs: 0, toMs: 15_000 });

@@ -172,45 +172,285 @@ function isSensitiveQueryName(name: string): boolean {
   return isSensitiveAttrKey(name);
 }
 
-/** Replaces the value of credential-looking key/value assignments, keeping JSON quotes. */
-function scrubCredentialAssignments(text: string): string {
-  const pattern =
-    /(["']?)([A-Za-z0-9_.-]{1,80})\1(\s*(?::|=)\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;&}]+)/g;
-  let output = "";
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text)) !== null) {
-    const keyQuote = match[1] ?? "";
-    const key = match[2] ?? "";
-    const separator = match[3] ?? "";
-    const value = match[4] ?? "";
-    if (!isSensitiveAttrKey(key)) {
-      // Keep scanning inside non-sensitive values (e.g. payload={"password":"..."}).
-      const keyEnd =
-        match.index + keyQuote.length + key.length + keyQuote.length + separator.length;
-      pattern.lastIndex = keyEnd > match.index ? keyEnd : match.index + 1;
-      if (pattern.lastIndex >= text.length) break;
+const MAX_CREDENTIAL_DEPTH = 12;
+const KEY_TOKEN = /^[A-Za-z0-9_.-]{1,80}/;
+const IDENTIFIER_CHAR = /[A-Za-z0-9_.-]/;
+const SENSITIVE_KEY_PROBE =
+  /(?:secret|token|password|passwd|pwd|passphrase|apikey|api[_-]?key|cookie|authorization|credential|access[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|private[_-]?key|client[_-]?secret|ingest[_-]?key|bearer|jwt|session[_-]?(?:id|key|token|cookie)?)/i;
+
+interface QuotedToken {
+  quote: string;
+  inner: string;
+  end: number;
+}
+
+function parseQuotedToken(text: string, start: number): QuotedToken {
+  const quote = text[start] ?? '"';
+  let i = start + 1;
+  let inner = "";
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      inner += ch;
+      if (i + 1 < text.length) inner += text[i + 1]!;
+      i += 2;
       continue;
     }
-    let replacement: string;
-    if (value.startsWith('"') && value.endsWith('"')) {
-      replacement =
-        value.slice(1, -1) === REDACTED
-          ? match[0]
-          : `${keyQuote}${key}${keyQuote}${separator}"${REDACTED}"`;
-    } else if (value.startsWith("'") && value.endsWith("'")) {
-      replacement =
-        value.slice(1, -1) === REDACTED
-          ? match[0]
-          : `${keyQuote}${key}${keyQuote}${separator}'${REDACTED}'`;
-    } else {
-      replacement =
-        value === REDACTED ? match[0] : `${keyQuote}${key}${keyQuote}${separator}${REDACTED}`;
-    }
-    output += text.slice(lastIndex, match.index) + replacement;
-    lastIndex = pattern.lastIndex;
+    if (ch === quote) return { quote, inner, end: i + 1 };
+    inner += ch;
+    i += 1;
   }
-  return lastIndex > 0 ? output + text.slice(lastIndex) : text;
+  return { quote, inner, end: text.length };
+}
+
+function decodeEscapedContent(inner: string): string {
+  let out = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next === undefined) {
+      out += "\\";
+      break;
+    }
+    switch (next) {
+      case '"':
+      case "'":
+      case "\\":
+      case "/":
+        out += next;
+        i += 1;
+        break;
+      case "b":
+        out += "\b";
+        i += 1;
+        break;
+      case "f":
+        out += "\f";
+        i += 1;
+        break;
+      case "n":
+        out += "\n";
+        i += 1;
+        break;
+      case "r":
+        out += "\r";
+        i += 1;
+        break;
+      case "t":
+        out += "\t";
+        i += 1;
+        break;
+      case "u": {
+        const hex = inner.slice(i + 2, i + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 5;
+        } else {
+          out += "\\u";
+          i += 1;
+        }
+        break;
+      }
+      case "x": {
+        const hex = inner.slice(i + 2, i + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 3;
+        } else {
+          out += "\\x";
+          i += 1;
+        }
+        break;
+      }
+      default:
+        out += `\\${next}`;
+        i += 1;
+        break;
+    }
+  }
+  return out;
+}
+
+function encodeEscapedContent(content: string, quote: string): string {
+  let out = "";
+  for (const ch of content) {
+    if (ch === "\\") out += "\\\\";
+    else if (ch === quote) out += `\\${quote}`;
+    else if (ch === "\b") out += "\\b";
+    else if (ch === "\f") out += "\\f";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (ch.charCodeAt(0) < 0x20) {
+      out += `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    } else out += ch;
+  }
+  return out;
+}
+
+/**
+ * Returns the end index of a complete value starting at `start`: quoted
+ * strings with escapes, balanced JSON objects/arrays, or an unquoted primitive.
+ */
+function parseValueTokenEnd(text: string, start: number): number {
+  const first = text[start];
+  if (first === undefined) return start;
+  if (first === '"' || first === "'") return parseQuotedToken(text, start).end;
+  if (first === "{" || first === "[") {
+    const stack: string[] = [];
+    let i = start;
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (ch === '"' || ch === "'") {
+        i = parseQuotedToken(text, i).end;
+        continue;
+      }
+      if (ch === "{") {
+        stack.push("}");
+        i += 1;
+        continue;
+      }
+      if (ch === "[") {
+        stack.push("]");
+        i += 1;
+        continue;
+      }
+      if (ch === "}" || ch === "]") {
+        if (stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
+        i += 1;
+        if (stack.length === 0) return i;
+        continue;
+      }
+      i += 1;
+    }
+    return text.length;
+  }
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (
+      ch === "\r" ||
+      ch === "\n" ||
+      ch === "," ||
+      ch === ";" ||
+      ch === "&" ||
+      ch === "}" ||
+      ch === "]"
+    ) {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function keyValueStart(text: string, keyEnd: number): number | null {
+  let i = keyEnd;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  const separator = text[i];
+  if (separator !== ":" && separator !== "=") return null;
+  i += 1;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  return i;
+}
+
+function cleanKey(raw: string): string {
+  return decodeEscapedContent(raw);
+}
+
+function scrubCredentialReplacement(
+  text: string,
+  valueStart: number,
+  valueEnd: number,
+  keyQuoted: boolean,
+): string {
+  const rawValue = text.slice(valueStart, valueEnd);
+  const first = text[valueStart];
+  if (first === '"' || first === "'") {
+    const inner = parseQuotedToken(text, valueStart).inner;
+    return inner === REDACTED ? rawValue : `${first}${REDACTED}${first}`;
+  }
+  if (rawValue === REDACTED) return rawValue;
+  if (first === "{" || first === "[") {
+    return keyQuoted ? `"${REDACTED}"` : REDACTED;
+  }
+  return keyQuoted ? `"${REDACTED}"` : REDACTED;
+}
+
+function scrubCredentialSegment(text: string, depth: number): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+
+    if (ch === '"' || ch === "'") {
+      const token = parseQuotedToken(text, i);
+      const valueStart = keyValueStart(text, token.end);
+      if (valueStart !== null && isSensitiveAttrKey(cleanKey(token.inner))) {
+        const valueEnd = parseValueTokenEnd(text, valueStart);
+        if (valueEnd > valueStart) {
+          const replacement = scrubCredentialReplacement(text, valueStart, valueEnd, true);
+          out += text.slice(i, valueStart) + replacement;
+          i = valueEnd;
+          continue;
+        }
+      }
+      // A quoted string may itself contain escaped JSON or assignments.
+      const decoded = decodeEscapedContent(token.inner);
+      let scrubbed = decoded;
+      if (decoded !== "") {
+        if (depth >= MAX_CREDENTIAL_DEPTH) {
+          if (SENSITIVE_KEY_PROBE.test(decoded)) {
+            out += `${token.quote}${REDACTED}${token.quote}`;
+            i = token.end;
+            continue;
+          }
+        } else {
+          scrubbed = scrubCredentialSegment(decoded, depth + 1);
+        }
+      }
+      if (scrubbed === decoded) {
+        out += text.slice(i, token.end);
+      } else {
+        out += `${token.quote}${encodeEscapedContent(scrubbed, token.quote)}${token.quote}`;
+      }
+      i = token.end;
+      continue;
+    }
+
+    if (IDENTIFIER_CHAR.test(ch) && (i === 0 || !IDENTIFIER_CHAR.test(text[i - 1]!))) {
+      const match = KEY_TOKEN.exec(text.slice(i));
+      if (match) {
+        const key = match[0];
+        const valueStart = keyValueStart(text, i + key.length);
+        if (valueStart !== null && isSensitiveAttrKey(key)) {
+          const valueEnd = parseValueTokenEnd(text, valueStart);
+          if (valueEnd > valueStart) {
+            const replacement = scrubCredentialReplacement(text, valueStart, valueEnd, false);
+            out += text.slice(i, valueStart) + replacement;
+            i = valueEnd;
+            continue;
+          }
+        }
+        out += key;
+        i += key.length;
+        continue;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** Replaces the value of credential-looking key/value assignments, keeping JSON quotes. */
+function scrubCredentialAssignments(text: string): string {
+  return scrubCredentialSegment(text, 0);
 }
 
 function scrubPhone(match: string): string {

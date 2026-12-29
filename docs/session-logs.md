@@ -309,24 +309,51 @@ batch.max_events = 200
 
 ### Fluent Bit
 
+Raw tail records are **not** in Snag's event shape, so map each record with a Lua filter before
+sending (adjust field names to your logger):
+
+```lua
+-- /etc/fluent-bit/snag_shape.lua
+local cjson = require("cjson")
+
+function shape(tag, timestamp, record)
+    local attrs = record.attrs or record.fields
+    if type(attrs) ~= "table" then attrs = {} end
+    local message = record.message or record.msg
+    if type(message) ~= "string" then message = cjson.encode(message or record) end
+    local ts = record.ts or record.time
+    if type(ts) == "number" then ts = os.date("!%Y-%m-%dT%H:%M:%SZ", math.floor(ts)) end
+    local level = tostring(record.level or record.severity or "info"):lower()
+    return 1, timestamp, {
+        ts = ts or os.date("!%Y-%m-%dT%H:%M:%SZ", timestamp),
+        level = level,
+        source = "server",
+        message = message,
+        attrs = attrs,
+    }
+end
+```
+
 ```ini
 [SERVICE]
     Flush        1
     Log_Level    info
 
 [INPUT]
-    Name   tail
-    Path   /var/log/app/*.log
-    Parser json
+    Name    tail
+    Path    /var/log/app/*.jsonl
+    Parser  json
+    Tag     app
 
 [FILTER]
-    Name    modify
-    Match   *
-    Add     source server
+    Name    lua
+    Match   app
+    script  /etc/fluent-bit/snag_shape.lua
+    call    shape
 
 [OUTPUT]
     Name            http
-    Match           *
+    Match           app
     Host            snag.example
     Port            443
     TLS             On
@@ -336,12 +363,10 @@ batch.max_events = 200
     Header          X-Snag-Source server
 ```
 
-`Format json` makes Fluent Bit send a JSON array with `Content-Type: application/json`, which
-Snag accepts. Shape each record as `{ts, level, message, attrs?}` with Fluent Bit `parser`/`modify`
-/`nest` filters (or use the `rewrite_tag`/Lua filter for arbitrary mappings). If your Fluent Bit
-version emits newline-delimited records, use `Format json_lines` with
-`Header Content-Type application/x-ndjson` and the same record shape; do not use `json_stream`
-(it is not NDJSON and sets the wrong content type).
+With `Format json`, Fluent Bit sends a JSON array and `Content-Type: application/json`; Snag
+accepts that as a batch of events. If your Fluent Bit version emits newline-delimited records,
+use `Format json_lines` with `Header Content-Type application/x-ndjson` and the same shaped
+records. Do not use `json_stream` (it is not NDJSON and sets the wrong content type).
 
 ### OpenTelemetry Collector
 
@@ -528,6 +553,10 @@ both the issue and the session. The generic `/api/files` route still refuses the
 
 Migration `0006_session_logs_ai_opt_in` adds `sessions.logs_ai_enabled boolean NOT NULL DEFAULT
 false`. Nothing from logs is sent to DeepSeek unless the owner turns it on for that session:
+(Log migrations are numbered `0004`–`0007` after the merged MCP/Linear migrations. Unreleased
+pre-merge dev databases created from this feature branch while its log migrations still used old
+`0002`–`0005` IDs must be reset/recreated; fresh installs and databases from `origin/main` apply
+`0004`–`0007` normally.)
 
 - Server functions in `src/lib/log.functions.ts`:
   - `setLogsAiEnabled({ sessionId, enabled })` → `{ enabled }` (ownership checked).
