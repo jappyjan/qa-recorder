@@ -1,8 +1,9 @@
 import { speakQuestion, summarise, type AiProblem } from "../ai.functions";
+import { isUnauthorizedError, notifyAuthExpired } from "../auth-errors";
 import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
 import { getLiveState, setSessionStatus } from "../session.functions";
 import { readCachedViewer } from "../viewer-cache";
-import { AiPipeline, runWaitingJobs } from "./ai-pipeline";
+import { AiPipeline, PROBLEM_TEXT, runWaitingJobs } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
@@ -24,7 +25,7 @@ import {
 } from "./local-store";
 import { notifyTabs, takeSessionOwnership, type SessionOwnership } from "./locks";
 import { ensureSessionCreated } from "./outbox";
-import { requestOutboxFlush, scanPending } from "./recovery";
+import { ANSWER_FLUSHED_EVENT, requestOutboxFlush, scanPending } from "./recovery";
 import { SpeechDetector, toWav, type SpeechClip } from "./speech";
 import { TAB_ID } from "./tab-id";
 import { deviceTrackId } from "./track-id";
@@ -64,6 +65,7 @@ export interface RecorderState {
   problem: AiProblem | null;
   progress: FinaliseProgress | null;
   storageError: string | null;
+  storageKind: "quota" | "storage" | null;
   backupWarning: string | null;
 }
 
@@ -87,6 +89,7 @@ const INITIAL: RecorderState = {
   problem: null,
   progress: null,
   storageError: null,
+  storageKind: null,
   backupWarning: null,
 };
 
@@ -137,6 +140,7 @@ export class RecorderController {
   private backupFailures = 0;
   private ownership: SessionOwnership | null = null;
   private disposed = false;
+  private disposal: Promise<void> | null = null;
   private worker: Worker | null = null;
   private grabs = new Map<number, (full: Blob | null) => void>();
   private grabId = 0;
@@ -147,13 +151,20 @@ export class RecorderController {
   private readonly asked = new Set<string>();
   private readonly answeredLocally = new Set<string>();
   private wakeLock: WakeLockSentinel | null = null;
-  private pipeline: AiPipeline;
+  private pipeline: AiPipeline | null = null;
+  private answerFlushedListener: ((event: Event) => void) | null = null;
 
-  constructor(private readonly onWriteProblem: (message: string) => void) {
-    this.pipeline = new AiPipeline(
-      () => void this.refresh(),
-      (problem) => this.set({ problem }),
-    );
+  constructor(private readonly onWriteProblem: (message: string) => void) {}
+
+  /** Created lazily so a StrictMode dispose followed by a fresh start gets a live pipeline. */
+  private getPipeline(): AiPipeline {
+    if (!this.pipeline) {
+      this.pipeline = new AiPipeline(
+        () => void this.refresh(),
+        (problem) => this.set({ problem }),
+      );
+    }
+    return this.pipeline;
   }
 
   readonly subscribe = (listener: () => void) => {
@@ -273,6 +284,9 @@ export class RecorderController {
     if (!ownership) throw new Error("This recording is already being handled in another tab");
     this.ownership = ownership;
     this.disposed = false;
+    this.disposal = null;
+    this.pipeline?.dispose();
+    this.pipeline = null;
     this.answeredLocally.clear();
     try {
       await saveRecording({
@@ -352,8 +366,17 @@ export class RecorderController {
       sessionId,
       spokenQuestions: details.spokenQuestions,
       storageError: null,
+      storageKind: null,
       backupWarning: null,
+      problem: null,
     });
+    if (typeof window !== "undefined" && !this.answerFlushedListener) {
+      this.answerFlushedListener = (event: Event) => {
+        const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
+        if (detail?.sessionId === this.state.sessionId) this.pipeline?.resume();
+      };
+      window.addEventListener(ANSWER_FLUSHED_EVENT, this.answerFlushedListener);
+    }
     this.command({ type: "watch", on: true });
     void this.keepAwake();
   }
@@ -422,14 +445,18 @@ export class RecorderController {
       throw error;
     }
     notifyTabs({ type: "changed", sessionId: questionSessionId });
-    void requestOutboxFlush();
+    void requestOutboxFlush()
+      .then(() => this.pipeline?.resume())
+      .catch((error: unknown) => console.error("Queued answer could not be flushed", error));
   }
 
   async stop(reason?: "user" | "quota" | "storage"): Promise<void> {
     const { sessionId } = this.state;
     if (!sessionId || !this.isActive() || this.stopping) return;
     this.stopping = true;
-    const storageFailure = this.quotaFailed || reason === "quota" || reason === "storage";
+    const storageKind: "quota" | "storage" | null =
+      this.quotaFailed || reason === "quota" ? "quota" : reason === "storage" ? "storage" : null;
+    const storageFailure = storageKind !== null;
     const lastWords = this.state.phase === "recording" ? this.finishSpeech() : null;
     this.clock.pause(performance.now());
     const duration = this.position();
@@ -467,15 +494,20 @@ export class RecorderController {
         });
       } catch (error) {
         console.error("Could not update the session", error);
+        if (isUnauthorizedError(error)) notifyAuthExpired();
       }
     }
     if (failedStorage) {
+      const quota = storageKind === "quota";
       this.set({
         phase: "storage-full",
+        storageKind,
         progress: null,
         storageError:
           this.state.storageError ??
-          "This browser ran out of space. The recording was stopped and what was saved is kept.",
+          (quota
+            ? "This browser ran out of space. The recording was stopped and what was saved is kept."
+            : "A piece of the recording could not be saved. The recording was stopped and what was saved is kept."),
       });
       notifyTabs({ type: "changed", sessionId });
       return;
@@ -488,7 +520,12 @@ export class RecorderController {
     const { sessionId } = this.state;
     if (!sessionId || this.saving) return;
     this.saving = true;
-    this.set({ phase: "saving", progress: { label: "Looking for the recording", fraction: 0 } });
+    this.set({
+      phase: "saving",
+      progress: { label: "Looking for the recording", fraction: 0 },
+      storageError: null,
+      storageKind: null,
+    });
     this.markRecordingState("uploading");
     notifyTabs({ type: "changed", sessionId });
     try {
@@ -502,8 +539,32 @@ export class RecorderController {
     } catch (error) {
       console.error("Saving the recording failed", error);
       this.saving = false;
-      await this.persistRecording("failed", undefined, messageOf(error));
-      this.set({ phase: "save-failed", progress: null });
+      const message = messageOf(error);
+      const auth = isUnauthorizedError(error) || /^sign in again.*$/i.test(message.trim());
+      if (auth) notifyAuthExpired();
+      const local = await getRecording(sessionId).catch(() => undefined);
+      // Preserve a quota stop across manual retries instead of turning it into a generic failure.
+      const quota = !auth && (this.quotaFailed || local?.state === "quota-error");
+      const quotaMessage =
+        this.state.storageError ??
+        "This browser ran out of space, so the recording stopped safely. Free up space, then try again.";
+      if (quota) {
+        await this.persistRecording("quota-error", undefined, quotaMessage);
+        this.set({
+          phase: "storage-full",
+          storageKind: "quota",
+          storageError: quotaMessage,
+          progress: null,
+        });
+      } else {
+        await this.persistRecording("failed", undefined, auth ? "Sign in again to sync." : message);
+        this.set({
+          phase: "save-failed",
+          storageKind: null,
+          storageError: auth ? "Sign in again to sync." : null,
+          progress: null,
+        });
+      }
       notifyTabs({ type: "changed", sessionId });
       return;
     }
@@ -515,18 +576,29 @@ export class RecorderController {
     await this.finishChecks(sessionId).catch((error: unknown) =>
       console.error("The AI checks could not be finished", error),
     );
-    this.set({ phase: "saved", storageError: null });
+    this.set({ phase: "saved", storageError: null, storageKind: null });
   }
 
   private async finishChecks(sessionId: string) {
     this.set({ progress: { label: "Finishing the AI checks", fraction: 1 } });
-    await this.pipeline.finish();
-    const { left } = await runWaitingJobs(sessionId);
-    if (left > 0) return;
+    const pipeline = this.pipeline;
+    if (pipeline) await pipeline.finish();
+    const outcome = await runWaitingJobs(sessionId);
+    const permanent = (outcome.permanent ?? 0) > 0;
+    if (outcome.left > 0 && (outcome.retryable > 0 || !permanent)) {
+      if (outcome.problem) this.set({ problem: outcome.problem });
+      return;
+    }
+    if (permanent) this.set({ problem: "permanent" });
     this.set({ progress: { label: "Writing the summary", fraction: 1 } });
     const clientKey = await getOrCreateSummaryKey(sessionId);
     const result = await summarise({ data: { sessionId, clientKey } });
     if (result.ok) await clearSummaryKey(sessionId).catch(() => undefined);
+    else if (result.problem === "auth") notifyAuthExpired();
+    else if (result.problem === "permanent") {
+      this.set({ problem: result.problem });
+      console.error("The summary could not be written", result.detail ?? PROBLEM_TEXT.permanent);
+    }
   }
 
   isActive(): boolean {
@@ -551,18 +623,61 @@ export class RecorderController {
     this.set({ screen: null });
   }
 
-  /** Page unmount/close: releases devices, retry timers and the session lease (keeps local data). */
-  dispose(): void {
-    if (this.disposed) return;
+  /**
+   * Page unmount/close: stops recorders and waits for their final data/writes before
+   * releasing devices and the session lease, so no piece is lost or left behind.
+   * Local data is kept for automatic recovery.
+   */
+  dispose(): Promise<void> {
+    if (this.disposal) return this.disposal;
     this.disposed = true;
-    this.pipeline.dispose();
-    this.release();
-    const { sessionId } = this.state;
-    void this.releaseOwnership().then(() => {
-      if (!sessionId) return;
-      notifyTabs({ type: "changed", sessionId });
-      void scanPending("visible");
-    });
+    const sessionId = this.state.sessionId;
+    const active = this.isActive();
+    if (typeof window !== "undefined" && this.answerFlushedListener) {
+      window.removeEventListener(ANSWER_FLUSHED_EVENT, this.answerFlushedListener);
+      this.answerFlushedListener = null;
+    }
+    this.disposal = (async () => {
+      this.pipeline?.dispose();
+      this.pipeline = null;
+      if (active && sessionId) {
+        this.stopping = true;
+        this.command({ type: "watch", on: false });
+        this.clock.pause(performance.now());
+        const duration = this.position();
+        await Promise.all(
+          this.recorders.map(
+            (recorder) =>
+              new Promise<void>((resolve) => {
+                if (recorder.state === "inactive") return resolve();
+                recorder.addEventListener("stop", () => resolve(), { once: true });
+                try {
+                  recorder.stop();
+                } catch {
+                  resolve();
+                }
+              }),
+          ),
+        );
+        this.release();
+        await this.writes.catch(() => undefined);
+        await this.persistRecording(
+          this.quotaFailed ? "quota-error" : this.writeFailed ? "failed" : "stopped",
+          Math.round(duration),
+          this.quotaFailed || this.writeFailed ? this.state.storageError : null,
+        );
+      } else {
+        this.release();
+      }
+      await this.releaseOwnership();
+      if (sessionId) {
+        notifyTabs({ type: "changed", sessionId });
+        await scanPending("visible").catch((error: unknown) =>
+          console.error("Pending work could not be checked", error),
+        );
+      }
+    })();
+    return this.disposal;
   }
 
   private async releaseOwnership(): Promise<void> {
@@ -725,6 +840,15 @@ export class RecorderController {
           return;
         }
         console.warn("Backup of a piece failed", response.status);
+        if (response.status === 401 || response.status === 403) {
+          notifyAuthExpired();
+          this.backupUnavailable = true;
+          this.set({
+            backupWarning:
+              "Sign in again to sync the backup copy. The recording stays safe in this browser.",
+          });
+          return;
+        }
         const permanent =
           response.status >= 400 &&
           response.status < 500 &&
@@ -763,7 +887,7 @@ export class RecorderController {
       }
       const { sessionId } = this.state;
       if (!sessionId || this.state.phase !== "recording") return this.command({ type: "next" });
-      void this.pipeline
+      void this.getPipeline()
         .add({
           sessionId,
           kind: "picture",
@@ -814,7 +938,7 @@ export class RecorderController {
     const now = this.position();
     const at = (ago: number) => Math.max(0, Math.round(now - ago));
     const full = await this.grab();
-    void this.pipeline.add({
+    void this.getPipeline().add({
       sessionId,
       kind: "speech",
       startMs: at(clip.startedAgoMs),
@@ -841,6 +965,7 @@ export class RecorderController {
       void this.askAloud();
     } catch (error) {
       console.error("Could not refresh the live issues", error);
+      if (isUnauthorizedError(error)) notifyAuthExpired();
     }
   }
 
@@ -851,7 +976,10 @@ export class RecorderController {
     this.asked.add(question.id);
     try {
       const result = await speakQuestion({ data: { questionId: question.id } });
-      if (!result.ok) return;
+      if (!result.ok) {
+        if (result.problem === "auth") notifyAuthExpired();
+        return;
+      }
       await this.quietMoment();
       const stillOpen = this.state.questions.some((item) => item.id === question.id);
       if (!stillOpen || !this.isActive()) return;
@@ -863,6 +991,7 @@ export class RecorderController {
       });
     } catch (error) {
       console.error("Could not read the question aloud", error);
+      if (isUnauthorizedError(error)) notifyAuthExpired();
     } finally {
       this.playingQuestion = false;
       this.asking = false;

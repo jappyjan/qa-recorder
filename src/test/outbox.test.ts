@@ -340,13 +340,104 @@ describe("outbox sync engine", () => {
     expect(classifyOutboxFailure(errorWith({ statusCode: 422 }))).toBe("permanent");
     expect(classifyOutboxFailure(errorWith({ name: "ZodError", issues: [] }))).toBe("permanent");
     expect(classifyOutboxFailure(errorWith({ statusCode: 401 }))).toBe("auth");
+    expect(classifyOutboxFailure(errorWith({ statusCode: 403 }))).toBe("auth");
     expect(classifyOutboxFailure(new Error("Session not found"))).toBe("permanent");
     expect(classifyOutboxFailure(new Error("Unauthorized"))).toBe("auth");
+    // TanStack serializes only the message: Zod validation must still be permanent.
+    expect(
+      classifyOutboxFailure(new Error("Too big: expected string to have <=500 characters")),
+    ).toBe("permanent");
+    expect(classifyOutboxFailure(new Error("Invalid UUID"))).toBe("permanent");
+    expect(classifyOutboxFailure(new Error("invalid_format"))).toBe("permanent");
+    expect(
+      classifyOutboxFailure(
+        new Error(JSON.stringify([{ code: "too_small", path: ["title"], message: "Too small" }])),
+      ),
+    ).toBe("permanent");
 
     expect(outboxRetryDelay(1)).toBe(2000);
     expect(outboxRetryDelay(2)).toBe(4000);
     expect(outboxRetryDelay(3)).toBe(8000);
     expect(outboxRetryDelay(20)).toBe(60_000);
+  });
+
+  it("fails invalid queued payloads permanently without sending them", async () => {
+    server.createSession.mockResolvedValue({ id: A });
+    const longTitle = await enqueueOutbox({
+      sessionId: A,
+      kind: "session.create",
+      payload: { title: "x".repeat(501) },
+    });
+    const marker = await enqueueOutbox({ sessionId: A, kind: "marker.add", payload: { atMs: 10 } });
+    const badUuid = await enqueueOutbox({
+      sessionId: B,
+      kind: "question.answer",
+      idempotencyKey: "66666666-3333-4333-8333-333333333333",
+      payload: { questionId: "not-a-uuid", verdict: "yes" },
+    });
+    await enqueueOutbox({
+      sessionId: B,
+      kind: "session.create",
+      payload: { title: "Valid" },
+    });
+    // Ordering means B's create must sync before B's answer; make it succeed but keep answer bad.
+    server.createSession.mockImplementation(async ({ data }: { data: { id: string } }) => ({
+      id: data.id,
+    }));
+
+    await flushOutbox();
+    expect(server.createSession).toHaveBeenCalledTimes(1);
+    expect(server.createSession).toHaveBeenCalledWith({
+      data: {
+        id: B,
+        title: "Valid",
+        brief: "",
+        language: "en",
+        surface: null,
+      },
+    });
+    const aItems = await listOutbox(A);
+    expect(aItems.find((item) => item.seq === longTitle.seq)).toMatchObject({
+      state: "failed",
+      errorKind: "permanent",
+      lastError: "The session title is too long",
+    });
+    expect(aItems.find((item) => item.seq === marker.seq)).toMatchObject({
+      state: "failed",
+      errorKind: "blocked",
+    });
+    const bItems = await listOutbox(B);
+    expect(bItems.find((item) => item.seq === badUuid.seq)).toMatchObject({
+      state: "failed",
+      errorKind: "permanent",
+      lastError: "A question answer needs a question and verdict",
+    });
+    expect(ai.answerQuestion).not.toHaveBeenCalled();
+  });
+
+  it("retrying a blocked dependent retries its failed session.create parent", async () => {
+    server.createSession.mockRejectedValueOnce(
+      errorWith({ name: "ZodError", issues: [] }, "Invalid input"),
+    );
+    const create = await enqueueOutbox({
+      sessionId: A,
+      kind: "session.create",
+      payload: { title: "Offline recording" },
+    });
+    const marker = await enqueueOutbox({ sessionId: A, kind: "marker.add", payload: { atMs: 10 } });
+    await flushOutbox();
+    expect((await listOutbox(A)).every((item) => item.state === "failed")).toBe(true);
+
+    server.createSession.mockResolvedValueOnce({ id: A });
+    server.addMarker.mockResolvedValueOnce({ id: "marker-id" });
+    await markOutboxForRetry(marker.seq!);
+    await flushOutbox();
+    expect(server.createSession).toHaveBeenCalledTimes(2);
+    expect(server.addMarker).toHaveBeenCalledWith({
+      data: { sessionId: A, atMs: 10, clientKey: marker.idempotencyKey },
+    });
+    expect(create.seq).toBeTruthy();
+    expect(await listOutbox(A)).toEqual([]);
   });
 
   it("ensures the session exists before returning created, waiting or failed", async () => {

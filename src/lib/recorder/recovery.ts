@@ -1,5 +1,7 @@
-import type { AiProblem } from "../ai.functions";
+import type { AiProblem } from "../ai-problems";
+import { isUnauthorizedError, notifyAuthExpired } from "../auth-errors";
 import { readCachedViewer } from "../viewer-cache";
+import { PROBLEM_TEXT, discardFailedAiJobs, jobStatus, resetAiJobsForRetry } from "./ai-pipeline";
 import { createAiJobResumer, type AiJobResumer, type AiResumeState } from "./ai-resume";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import {
@@ -21,6 +23,8 @@ import {
   flushOutbox,
   markOutboxDue,
   markOutboxForRetry,
+  nextOutboxAttemptAt,
+  outboxItemNeedsSync,
   resumeAuthPausedOutbox,
 } from "./outbox";
 import {
@@ -46,7 +50,9 @@ export interface RecoveryItem {
   progress: FinaliseProgress | null;
   durationMs: number;
   pendingJobs: number;
+  permanentJobs: number;
   problem: AiProblem | null;
+  detail: string | null;
   owner: "this-tab" | "other-tab" | null;
   message: string;
   quotaError: boolean;
@@ -57,10 +63,16 @@ export interface RecoveryState {
   started: boolean;
   items: RecoveryItem[];
   outbox: OutboxItem[];
+  storageError: string | null;
 }
 
 export function recoveryTitle(item: RecoveryItem): string {
   if (item.phase === "waiting-ai") {
+    if (item.permanentJobs > 0) {
+      return item.permanentJobs === 1
+        ? "An AI check needs attention"
+        : `${item.permanentJobs} AI checks need attention`;
+    }
     return item.pendingJobs === 1
       ? "1 AI check is waiting"
       : `${item.pendingJobs} AI checks are waiting`;
@@ -86,6 +98,9 @@ export interface RecoveryOutcome {
 export interface RecoveryOptions {
   onProgress?: (progress: FinaliseProgress) => void;
 }
+
+/** Fired in the same tab after a queued question answer syncs, so a live recorder resumes AI. */
+export const ANSWER_FLUSHED_EVENT = "snag:answer-flushed";
 
 type ScanReason = "start" | "online" | "visible" | "message" | "manual";
 
@@ -122,6 +137,7 @@ let state: RecoveryState = {
   started: false,
   items: [],
   outbox: [],
+  storageError: null,
 };
 const listeners = new Set<() => void>();
 const items = new Map<string, RecoveryItem>();
@@ -138,23 +154,21 @@ function scheduleOutboxTimer(outbox: OutboxItem[]) {
   if (outboxTimer !== undefined) clearTimeout(outboxTimer);
   outboxTimer = undefined;
   if (!isOnline()) return;
-  let due: number | null = null;
-  for (const item of outbox) {
-    if (item.state !== "pending" || item.errorKind === "auth") continue;
-    const time = Number.isFinite(item.nextAttemptAt) ? item.nextAttemptAt : null;
-    if (time === null) continue;
-    due = due === null ? time : Math.min(due, time);
-  }
+  // auth/owner items wait for sign-in or viewer change, never a polling timer.
+  const due = nextOutboxAttemptAt(outbox);
   if (due === null) return;
   const delay = Math.max(1000, Math.min(60_000, due - Date.now()));
   outboxTimer = setTimeout(() => {
     outboxTimer = undefined;
     if (!isOnline()) return;
-    void scanPending("visible");
+    void scanPending("visible").catch((error: unknown) =>
+      console.error("Pending work could not be checked", error),
+    );
   }, delay);
 }
 
 async function syncOutbox(): Promise<OutboxItem[]> {
+  const before = await listOutbox().catch(() => [] as OutboxItem[]);
   if (isOnline()) {
     try {
       await flushOutbox();
@@ -170,6 +184,32 @@ async function syncOutbox(): Promise<OutboxItem[]> {
   }
   publish({ outbox });
   scheduleOutboxTimer(outbox);
+  if (isOnline()) {
+    const remaining = new Set(outbox.map((item) => item.seq));
+    const flushedAnswers = new Set(
+      before
+        .filter(
+          (item) =>
+            item.kind === "question.answer" && item.seq !== undefined && !remaining.has(item.seq),
+        )
+        .map((item) => item.sessionId),
+    );
+    for (const sessionId of flushedAnswers) {
+      const recording = await getRecording(sessionId).catch(() => undefined);
+      if (recording && (recording.state === "recording" || recording.state === "paused")) {
+        if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent(ANSWER_FLUSHED_EVENT, { detail: { sessionId } }));
+        }
+        continue;
+      }
+      const jobs = await countJobs(sessionId).catch(() => 0);
+      if (jobs > 0) {
+        void ensureResumer(sessionId)
+          .kick()
+          .catch((error: unknown) => console.error("AI checks could not be resumed", error));
+      }
+    }
+  }
   return outbox;
 }
 
@@ -208,7 +248,11 @@ function removeItem(sessionId: string) {
   publish();
 }
 
-function itemFromRecording(recording: LocalRecording, pendingJobs: number): RecoveryItem {
+function itemFromRecording(
+  recording: LocalRecording,
+  pendingJobs: number,
+  extra: Partial<RecoveryItem> = {},
+): RecoveryItem {
   return {
     sessionId: recording.sessionId,
     title: recording.details.title || recording.title,
@@ -220,11 +264,35 @@ function itemFromRecording(recording: LocalRecording, pendingJobs: number): Reco
     progress: null,
     durationMs: recording.durationMs,
     pendingJobs,
+    permanentJobs: 0,
     problem: null,
+    detail: null,
     owner: null,
     message: "",
     quotaError: recording.state === "quota-error",
+    ...extra,
   };
+}
+
+async function jobInfo(sessionId: string) {
+  try {
+    const status = await jobStatus(sessionId);
+    return {
+      pendingJobs: status.total,
+      permanentJobs: status.permanent,
+      detail: status.detail,
+      owner: status.owner,
+      auth: status.auth,
+    };
+  } catch {
+    return {
+      pendingJobs: await countJobs(sessionId).catch(() => 0),
+      permanentJobs: 0,
+      detail: null,
+      owner: false,
+      auth: false,
+    };
+  }
 }
 
 /* ---------- ownership ---------- */
@@ -262,10 +330,21 @@ function scheduleRetry(sessionId: string, problem: AiProblem | null = null) {
     setTimeout(() => {
       retryTimers.delete(sessionId);
       if (!isOnline()) return;
-      void runRecovery(sessionId);
+      void runRecovery(sessionId).catch((error: unknown) =>
+        console.error("Recording retry failed", error),
+      );
     }, delay),
   );
 }
+
+function isAuthFailure(error: unknown): boolean {
+  if (isUnauthorizedError(error)) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /^(unauthorized|not signed in|sign in again.*)$/i.test(message.trim());
+}
+
+const QUOTA_MESSAGE =
+  "This browser ran out of space, so the recording stopped safely. Free up space, then try again.";
 
 /**
  * Finalises a local recording (or server parts) under the session lock.
@@ -282,8 +361,12 @@ export async function runRecovery(
     const currentUserId = readCachedViewer()?.userId ?? null;
     if (recording?.ownerId && currentUserId && recording.ownerId !== currentUserId) {
       failedSessions.add(sessionId);
+      const info = await jobInfo(sessionId);
       setItem({
-        ...itemFromRecording(recording, await countJobs(sessionId).catch(() => 0)),
+        ...itemFromRecording(recording, info.pendingJobs, {
+          permanentJobs: info.permanentJobs,
+          detail: info.detail,
+        }),
         phase: "failed",
         progress: null,
         message: OWNER_MISMATCH_ERROR,
@@ -302,8 +385,12 @@ export async function runRecovery(
             message: "In progress in another tab.",
           });
         } else {
+          const info = await jobInfo(sessionId);
           setItem({
-            ...itemFromRecording(recording, await countJobs(sessionId).catch(() => 0)),
+            ...itemFromRecording(recording, info.pendingJobs, {
+              permanentJobs: info.permanentJobs,
+              detail: info.detail,
+            }),
             phase: "owned",
             owner: "other-tab",
             message: "In progress in another tab.",
@@ -316,8 +403,12 @@ export async function runRecovery(
     if (!isOnline()) {
       if (recording) {
         failedSessions.delete(sessionId);
+        const info = await jobInfo(sessionId);
         setItem({
-          ...itemFromRecording(recording, await countJobs(sessionId).catch(() => 0)),
+          ...itemFromRecording(recording, info.pendingJobs, {
+            permanentJobs: info.permanentJobs,
+            detail: info.detail,
+          }),
           phase: "local",
           message: "Saved on this device. It will upload when you are back online.",
         });
@@ -328,8 +419,12 @@ export async function runRecovery(
     const ownership = await takeSessionOwnership(sessionId);
     if (!ownership) {
       if (recording && !items.has(sessionId)) {
+        const info = await jobInfo(sessionId);
         setItem({
-          ...itemFromRecording(recording, await countJobs(sessionId).catch(() => 0)),
+          ...itemFromRecording(recording, info.pendingJobs, {
+            permanentJobs: info.permanentJobs,
+            detail: info.detail,
+          }),
           phase: "owned",
           owner: "other-tab",
           message: "In progress in another tab.",
@@ -346,9 +441,15 @@ export async function runRecovery(
 
     try {
       const latest = await getRecording(sessionId).catch(() => undefined);
-      const pendingJobs = await countJobs(sessionId).catch(() => 0);
+      const info = await jobInfo(sessionId);
+      const pendingJobs = info.pendingJobs;
+      const wasQuota =
+        latest?.state === "quota-error" || (items.get(sessionId)?.quotaError ?? false);
       const base = latest
-        ? itemFromRecording(latest, pendingJobs)
+        ? itemFromRecording(latest, pendingJobs, {
+            permanentJobs: info.permanentJobs,
+            detail: info.detail,
+          })
         : (items.get(sessionId) ?? {
             sessionId,
             title: "Recording",
@@ -360,7 +461,9 @@ export async function runRecovery(
             progress: null,
             durationMs: 0,
             pendingJobs,
+            permanentJobs: info.permanentJobs,
             problem: null,
+            detail: info.detail,
             owner: "this-tab" as const,
             message: "",
             quotaError: false,
@@ -399,21 +502,35 @@ export async function runRecovery(
         // Strict sync order: the server session must exist before finalise/TUS upload.
         const created = await ensureSessionCreated(sessionId);
         if (created.status !== "created") {
-          const offline = created.status === "waiting";
-          const failure = created.error ?? "Waiting to create the session.";
-          const message = offline
-            ? "Saved on this device. It will upload automatically when the connection returns."
-            : failure;
+          const auth =
+            created.auth === true ||
+            /^sign in again/i.test((created.error ?? "").trim()) ||
+            /^unauthorized$/i.test((created.error ?? "").trim());
+          const offline = !auth && created.status === "waiting";
+          const failure = auth
+            ? "Sign in again to sync."
+            : (created.error ?? "Waiting to create the session.");
+          if (auth) notifyAuthExpired();
+          const keepQuota = wasQuota && !auth;
+          const message = auth
+            ? "Sign in again to sync."
+            : offline
+              ? keepQuota
+                ? QUOTA_MESSAGE
+                : "Saved on this device. It will upload automatically when the connection returns."
+              : keepQuota
+                ? QUOTA_MESSAGE
+                : failure;
           if (latest) {
             await updateRecording(sessionId, (current) => ({
               ...current,
-              state: offline ? "stopped" : "failed",
-              lastError: failure,
+              state: keepQuota ? "quota-error" : offline ? "stopped" : "failed",
+              lastError: auth || keepQuota ? message : failure,
               progress: null,
             })).catch(() => undefined);
           }
           await syncOutbox();
-          if (offline) {
+          if (offline && !keepQuota) {
             failedSessions.delete(sessionId);
             patchItem(sessionId, {
               phase: "local",
@@ -429,29 +546,36 @@ export async function runRecovery(
               owner: null,
               progress: null,
               message,
-              quotaError: false,
+              quotaError: keepQuota,
             });
           }
           notifyTabs({ type: "changed", sessionId });
-          return { status: offline ? "offline" : "failed", error: failure };
+          return { status: offline && !keepQuota ? "offline" : "failed", error: failure };
         }
         await finaliseRecording(sessionId, onProgress);
       } catch (error) {
         console.error("Saving the recording failed", error);
-        const offline = isOfflineFailure(error);
-        const message = offline
-          ? "Saved on this device. It will upload automatically when the connection returns."
-          : "Saving failed. The recording is still kept in this browser; try again.";
+        const auth = isAuthFailure(error);
+        const offline = !auth && isOfflineFailure(error);
+        if (auth) notifyAuthExpired();
+        const keepQuota = wasQuota && !auth;
+        const message = auth
+          ? "Sign in again to sync."
+          : keepQuota
+            ? QUOTA_MESSAGE
+            : offline
+              ? "Saved on this device. It will upload automatically when the connection returns."
+              : "Saving failed. The recording is still kept in this browser; try again.";
         if (latest) {
           await updateRecording(sessionId, (current) => ({
             ...current,
-            state: offline ? "stopped" : "failed",
-            lastError: errorMessage(error),
+            state: keepQuota ? "quota-error" : offline ? "stopped" : "failed",
+            lastError: auth || keepQuota ? message : errorMessage(error),
             progress: null,
           })).catch(() => undefined);
         }
         await syncOutbox();
-        if (offline) {
+        if (offline && !keepQuota) {
           failedSessions.delete(sessionId);
           patchItem(sessionId, {
             phase: "local",
@@ -468,11 +592,11 @@ export async function runRecovery(
             owner: null,
             progress: null,
             message,
-            quotaError: false,
+            quotaError: keepQuota,
           });
         }
         notifyTabs({ type: "changed", sessionId });
-        return { status: offline ? "offline" : "failed", error: errorMessage(error) };
+        return { status: offline && !keepQuota ? "offline" : "failed", error: errorMessage(error) };
       }
 
       failedSessions.delete(sessionId);
@@ -480,9 +604,10 @@ export async function runRecovery(
       cancelRetry(sessionId);
       await syncOutbox();
       const lingering = await getRecording(sessionId).catch(() => undefined);
-      const leftJobs = await countJobs(sessionId).catch(() => 0);
-      if (leftJobs > 0) {
+      const left = await jobInfo(sessionId);
+      if (left.pendingJobs > 0) {
         const current = items.get(sessionId);
+        const permanent = left.permanentJobs > 0;
         setItem({
           ...(current ?? base),
           hasLocal: lingering !== undefined,
@@ -490,11 +615,20 @@ export async function runRecovery(
           phase: "waiting-ai",
           owner: null,
           progress: null,
-          pendingJobs: leftJobs,
-          message: "Saved. The AI checks are waiting.",
+          pendingJobs: left.pendingJobs,
+          permanentJobs: left.permanentJobs,
+          problem: permanent ? "permanent" : null,
+          detail: left.detail,
+          message: permanent
+            ? `${PROBLEM_TEXT.permanent}${left.detail ? ` ${left.detail}` : ""}`
+            : "Saved. The AI checks are waiting.",
           quotaError: false,
         });
-        if (isOnline()) void ensureResumer(sessionId).kick();
+        if (isOnline()) {
+          void ensureResumer(sessionId)
+            .kick()
+            .catch((error: unknown) => console.error("AI checks could not be resumed", error));
+        }
       } else if (lingering) {
         patchItem(sessionId, {
           hasLocal: true,
@@ -502,6 +636,9 @@ export async function runRecovery(
           phase: "local",
           owner: null,
           progress: null,
+          permanentJobs: 0,
+          detail: null,
+          problem: null,
           message: "Saved. Finishing local cleanup…",
           quotaError: false,
         });
@@ -515,6 +652,9 @@ export async function runRecovery(
     } finally {
       await ownership.release().catch(() => undefined);
     }
+  } catch (error) {
+    console.error("Recovery failed unexpectedly", error);
+    return { status: "failed", error: errorMessage(error) };
   } finally {
     running.delete(sessionId);
   }
@@ -529,6 +669,21 @@ function stopResumerIfIdle(sessionId: string) {
   resumers.delete(sessionId);
 }
 
+function aiMessage(next: AiResumeState): string {
+  if (next.owner) return OWNER_MISMATCH_ERROR;
+  if (next.auth) return PROBLEM_TEXT.auth;
+  if (next.offline) return "Waiting for a connection. The AI checks will run when online.";
+  if (next.problem === "permanent") {
+    return `${PROBLEM_TEXT.permanent}${next.detail ? ` ${next.detail}` : ""}`;
+  }
+  if (next.problem) {
+    return `${PROBLEM_TEXT[next.problem]}${next.detail ? ` ${next.detail}` : ""}`;
+  }
+  if (next.waiting) return "AI checks wait until the recording has finished saving.";
+  if (next.busy) return "AI checks are running in another tab.";
+  return "AI checks are running…";
+}
+
 function applyAiState(sessionId: string, next: AiResumeState) {
   const current = items.get(sessionId);
   if (next.left === 0) {
@@ -539,13 +694,19 @@ function applyAiState(sessionId: string, next: AiResumeState) {
     }
     patchItem(sessionId, {
       pendingJobs: 0,
+      permanentJobs: 0,
       problem: null,
+      detail: null,
       ...(current.phase === "waiting-ai"
         ? { phase: "local" as const, message: "Saved. Finishing local cleanup…" }
         : {}),
     });
     return;
   }
+  const permanentJobs =
+    next.permanent ?? (next.problem === "permanent" ? next.left : (current?.permanentJobs ?? 0));
+  const detail = next.detail ?? (next.problem === "permanent" ? (current?.detail ?? null) : null);
+  const message = aiMessage({ ...next, detail });
   if (!current) {
     setItem({
       sessionId,
@@ -558,15 +719,11 @@ function applyAiState(sessionId: string, next: AiResumeState) {
       progress: null,
       durationMs: 0,
       pendingJobs: next.left,
+      permanentJobs,
       problem: next.problem,
+      detail,
       owner: null,
-      message: next.waiting
-        ? "AI checks wait until the recording has finished saving."
-        : next.busy
-          ? "AI checks are running in another tab."
-          : next.problem
-            ? "Waiting for the AI checks to finish; they retry on their own."
-            : "AI checks are waiting.",
+      message,
       quotaError: false,
     });
     return;
@@ -574,22 +731,20 @@ function applyAiState(sessionId: string, next: AiResumeState) {
   if (current.phase === "waiting-ai" || current.phase === "local" || current.phase === "failed") {
     patchItem(sessionId, {
       pendingJobs: next.left,
+      permanentJobs,
       problem: next.problem,
+      detail,
       ...(current.phase === "local" && current.hasLocal
         ? {}
-        : {
-            phase: "waiting-ai" as const,
-            message: next.waiting
-              ? "AI checks wait until the recording has finished saving."
-              : next.busy
-                ? "AI checks are running in another tab."
-                : next.problem
-                  ? "Waiting for the AI checks to finish; they retry on their own."
-                  : "AI checks are running…",
-          }),
+        : { phase: "waiting-ai" as const, message }),
     });
   } else {
-    patchItem(sessionId, { pendingJobs: next.left, problem: next.problem });
+    patchItem(sessionId, {
+      pendingJobs: next.left,
+      permanentJobs,
+      problem: next.problem,
+      detail,
+    });
   }
 }
 
@@ -603,7 +758,23 @@ function ensureResumer(sessionId: string): AiJobResumer {
     },
     onState: (next) => applyAiState(sessionId, next),
     onFinished: async () => {
-      applyAiState(sessionId, { left: 0, problem: null, busy: false, nextRetryAt: null });
+      const info = await jobInfo(sessionId);
+      if (info.pendingJobs > 0) {
+        applyAiState(sessionId, {
+          left: info.pendingJobs,
+          problem:
+            info.permanentJobs > 0 ? "permanent" : info.owner ? "owner" : info.auth ? "auth" : null,
+          detail: info.detail,
+          busy: false,
+          owner: info.owner,
+          auth: info.auth,
+          permanent: info.permanentJobs,
+          retryable: 0,
+          nextRetryAt: null,
+        });
+      } else {
+        applyAiState(sessionId, { left: 0, problem: null, busy: false, nextRetryAt: null });
+      }
       notifyTabs({ type: "changed", sessionId });
     },
   });
@@ -629,17 +800,21 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
   await syncOutbox();
 
   let recordings: LocalRecording[] = [];
+  let storageError: string | null = null;
   try {
     recordings = await listRecordings();
   } catch (error) {
     console.error("Local recordings could not be listed", error);
+    storageError = errorMessage(error);
   }
   let jobSessions: string[] = [];
   try {
     jobSessions = await listJobSessions();
   } catch (error) {
     console.error("Waiting AI checks could not be listed", error);
+    storageError = storageError ?? errorMessage(error);
   }
+  if (state.storageError !== storageError) publish({ storageError });
 
   const recordingIds = new Set<string>();
   const liveOwned = new Set<string>();
@@ -648,20 +823,23 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
     const { sessionId } = recording;
     recordingIds.add(sessionId);
     if (running.has(sessionId)) continue;
-    const pendingJobs = await countJobs(sessionId).catch(() => 0);
+    const info = await jobInfo(sessionId);
+    const pendingJobs = info.pendingJobs;
 
     if (recording.state === "quota-error") {
       liveOwned.add(sessionId);
       cancelRetry(sessionId);
       stopResumerIfIdle(sessionId);
       setItem({
-        ...itemFromRecording(recording, pendingJobs),
+        ...itemFromRecording(recording, pendingJobs, {
+          permanentJobs: info.permanentJobs,
+          detail: info.detail,
+        }),
         phase: "failed",
         owner: null,
         progress: null,
         quotaError: true,
-        message:
-          "This browser ran out of space, so the recording stopped safely. Free up space, then try again.",
+        message: QUOTA_MESSAGE,
       });
       continue;
     }
@@ -677,7 +855,10 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
         continue;
       }
       setItem({
-        ...itemFromRecording(recording, pendingJobs),
+        ...itemFromRecording(recording, pendingJobs, {
+          permanentJobs: info.permanentJobs,
+          detail: info.detail,
+        }),
         phase: "owned",
         owner: "other-tab",
         progress: null,
@@ -692,7 +873,10 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
         if (current.pendingJobs !== pendingJobs) patchItem(sessionId, { pendingJobs });
       } else {
         setItem({
-          ...itemFromRecording(recording, pendingJobs),
+          ...itemFromRecording(recording, pendingJobs, {
+            permanentJobs: info.permanentJobs,
+            detail: info.detail,
+          }),
           phase: "failed",
           message: "Saving failed. The recording is still kept in this browser; try again.",
         });
@@ -701,7 +885,10 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
     }
     if (retryTimers.has(sessionId) && reason !== "online" && reason !== "start") continue;
 
-    const base = itemFromRecording(recording, pendingJobs);
+    const base = itemFromRecording(recording, pendingJobs, {
+      permanentJobs: info.permanentJobs,
+      detail: info.detail,
+    });
     const item: RecoveryItem = {
       ...base,
       phase: "local",
@@ -712,7 +899,9 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
     setItem(item);
     if (online) {
       cancelRetry(sessionId);
-      void runRecovery(sessionId);
+      void runRecovery(sessionId).catch((error: unknown) =>
+        console.error("Recovery could not start", error),
+      );
     }
   }
 
@@ -731,7 +920,8 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
 
   for (const sessionId of jobSessions) {
     if (recordingIds.has(sessionId)) continue; // Handled above or by the live recorder.
-    const pendingJobs = await countJobs(sessionId).catch(() => 0);
+    const info = await jobInfo(sessionId);
+    const pendingJobs = info.pendingJobs;
     if (pendingJobs === 0) {
       removeItem(sessionId);
       stopResumerIfIdle(sessionId);
@@ -739,6 +929,7 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
     }
     if (liveOwned.has(sessionId)) continue;
     const current = items.get(sessionId);
+    const permanent = info.permanentJobs > 0;
     if (!current) {
       setItem({
         sessionId,
@@ -751,17 +942,37 @@ export async function scanPending(reason: ScanReason = "visible"): Promise<void>
         progress: null,
         durationMs: 0,
         pendingJobs,
-        problem: null,
+        permanentJobs: info.permanentJobs,
+        problem: permanent ? "permanent" : info.owner ? "owner" : info.auth ? "auth" : null,
+        detail: info.detail,
         owner: null,
-        message: online
-          ? "Saved. The AI checks are waiting."
-          : "Waiting for AI checks. They will run when you are back online.",
+        message: permanent
+          ? `${PROBLEM_TEXT.permanent}${info.detail ? ` ${info.detail}` : ""}`
+          : info.owner
+            ? OWNER_MISMATCH_ERROR
+            : info.auth
+              ? PROBLEM_TEXT.auth
+              : online
+                ? "Saved. The AI checks are waiting."
+                : "Waiting for AI checks. They will run when you are back online.",
         quotaError: false,
       });
-    } else if (current.pendingJobs !== pendingJobs) {
-      patchItem(sessionId, { pendingJobs });
+    } else if (
+      current.pendingJobs !== pendingJobs ||
+      current.permanentJobs !== info.permanentJobs ||
+      current.detail !== info.detail
+    ) {
+      patchItem(sessionId, {
+        pendingJobs,
+        permanentJobs: info.permanentJobs,
+        detail: info.detail,
+      });
     }
-    if (online && !resumers.has(sessionId)) void ensureResumer(sessionId).kick();
+    if (online && !resumers.has(sessionId)) {
+      void ensureResumer(sessionId)
+        .kick()
+        .catch((error: unknown) => console.error("AI checks could not be resumed", error));
+    }
   }
 }
 
@@ -776,7 +987,7 @@ export async function retryRecording(sessionId: string): Promise<RecoveryOutcome
   return outcome;
 }
 
-/** Manual retry for waiting AI checks. */
+/** Manual retry for waiting AI checks: resets permanent markers and reuses the same keys. */
 export async function retryAiJobs(sessionId: string): Promise<void> {
   if (!isOnline()) {
     patchItem(sessionId, {
@@ -784,7 +995,20 @@ export async function retryAiJobs(sessionId: string): Promise<void> {
     });
     return;
   }
-  const created = await ensureSessionCreated(sessionId, { force: true });
+  const info = await jobInfo(sessionId);
+  if (info.owner) {
+    patchItem(sessionId, { message: OWNER_MISMATCH_ERROR, problem: "owner" });
+    return;
+  }
+  await resetAiJobsForRetry(sessionId).catch((error: unknown) =>
+    console.error("AI checks could not be reset", error),
+  );
+  const created = await ensureSessionCreated(sessionId, { force: true }).catch(
+    (error: unknown) => ({
+      status: "failed" as const,
+      error: errorMessage(error),
+    }),
+  );
   if (created.status !== "created") {
     patchItem(sessionId, {
       message: created.error ?? "The session is not ready for the AI checks yet.",
@@ -792,7 +1016,36 @@ export async function retryAiJobs(sessionId: string): Promise<void> {
     await syncOutbox();
     return;
   }
-  await ensureResumer(sessionId).kick();
+  patchItem(sessionId, { permanentJobs: 0, detail: null, problem: null });
+  await ensureResumer(sessionId)
+    .kick()
+    .catch((error: unknown) => console.error("AI checks could not be retried", error));
+}
+
+/** Discards permanently failed AI checks so they no longer block summarising. */
+export async function discardFailedAiChecks(sessionId: string): Promise<void> {
+  await discardFailedAiJobs(sessionId);
+  const info = await jobInfo(sessionId);
+  const current = items.get(sessionId);
+  if (info.pendingJobs === 0 && !(current?.hasLocal ?? false)) {
+    removeItem(sessionId);
+    stopResumerIfIdle(sessionId);
+  } else if (current) {
+    patchItem(sessionId, {
+      pendingJobs: info.pendingJobs,
+      permanentJobs: info.permanentJobs,
+      detail: info.detail,
+      problem: info.permanentJobs > 0 ? "permanent" : null,
+    });
+  }
+  notifyTabs({ type: "changed", sessionId });
+}
+
+/** Manual ownership/status check for recordings shown as "In progress elsewhere". */
+export async function checkAgain(): Promise<void> {
+  failures.clear();
+  failedSessions.clear();
+  await scanPending("manual");
 }
 
 /** Triggered after enqueuing a change (app open, online, visibility and timers also flush). */
@@ -820,14 +1073,18 @@ export async function syncNow(): Promise<void> {
   } catch (error) {
     console.error("Queued changes could not be marked due", error);
   }
-  await scanPending("online");
+  await scanPending("online").catch((error: unknown) =>
+    console.error("Pending work could not be synced", error),
+  );
 }
 
 /** Manual retry of one queued change from the recovery band. Same idempotency key. */
 export async function retryOutboxItem(seq: number): Promise<void> {
   await markOutboxForRetry(seq);
   await requestOutboxFlush();
-  await scanPending("message");
+  await scanPending("message").catch((error: unknown) =>
+    console.error("Queued change could not be retried", error),
+  );
   notifyTabs({ type: "changed" });
 }
 
@@ -860,12 +1117,21 @@ function start() {
       publish({ online: true });
       failures.clear();
       failedSessions.clear();
-      void scanPending("online");
+      void scanPending("online").catch((error: unknown) =>
+        console.error("Pending work could not be checked", error),
+      );
     });
-    // Keep queued changes moving even when nothing else wakes the coordinator.
+    // Keep truly active queued changes moving, and recheck locks held elsewhere.
     setInterval(() => {
-      if (isOnline() && state.outbox.some((item) => item.state === "pending")) {
-        void scanPending("visible");
+      if (!isOnline()) return;
+      const pending = state.outbox.some(outboxItemNeedsSync);
+      const ownedElsewhere = state.items.some(
+        (item) => item.phase === "owned" && item.owner === "other-tab",
+      );
+      if (pending || ownedElsewhere) {
+        void scanPending("visible").catch((error: unknown) =>
+          console.error("Pending work could not be checked", error),
+        );
       }
     }, 30_000);
     window.addEventListener("offline", () => {
@@ -874,7 +1140,11 @@ function start() {
   }
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") void scanPending("visible");
+      if (document.visibilityState === "visible") {
+        void scanPending("visible").catch((error: unknown) =>
+          console.error("Pending work could not be checked", error),
+        );
+      }
     });
   }
   subscribeTabs((message) => {
@@ -891,11 +1161,15 @@ function start() {
       if (messageScanTimer !== undefined) return;
       messageScanTimer = setTimeout(() => {
         messageScanTimer = undefined;
-        void scanPending("message");
+        void scanPending("message").catch((error: unknown) =>
+          console.error("Pending work could not be checked", error),
+        );
       }, 100);
     }
   });
-  void scanPending("start");
+  void scanPending("start").catch((error: unknown) =>
+    console.error("Pending work could not be checked", error),
+  );
 }
 
 /** Mounts the app-wide coordinator; safe to call from several components. */

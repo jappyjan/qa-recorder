@@ -369,4 +369,69 @@ describe("IndexedDB v2", () => {
     const next = await getOrCreateSummaryKey(SESSION);
     expect(next).not.toBe(first);
   });
+
+  it("rejects instead of hanging when another tab blocks an upgrade, allows retry and releases on versionchange", async () => {
+    await closeLocalStore();
+    const makeDb = () => {
+      const db = {
+        close: vi.fn(),
+        onversionchange: null as (() => void) | null,
+        transaction: () => {
+          const tx = {
+            oncomplete: null as (() => void) | null,
+            onerror: null as (() => void) | null,
+            onabort: null as (() => void) | null,
+            objectStore: () => ({
+              get: () => {
+                const request = { result: undefined };
+                queueMicrotask(() => tx.oncomplete?.());
+                return request;
+              },
+            }),
+          };
+          return tx;
+        },
+      };
+      return db;
+    };
+    const makeRequest = () => ({
+      result: undefined as unknown,
+      error: null as unknown,
+      onblocked: null as (() => void) | null,
+      onsuccess: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      onupgradeneeded: null as ((event: { oldVersion: number }) => void) | null,
+    });
+    const blocked = makeRequest();
+    const retry = makeRequest();
+    const db = makeDb();
+    retry.result = db;
+    const open = vi
+      .fn()
+      .mockReturnValueOnce(blocked)
+      .mockReturnValueOnce(retry)
+      .mockReturnValueOnce(retry);
+    vi.stubGlobal("indexedDB", { open });
+
+    const first = getRecording(SESSION);
+    blocked.onblocked?.();
+    await expect(first).rejects.toMatchObject({
+      name: "DatabaseBlockedError",
+      message: expect.stringMatching(/Close other Snag tabs/),
+    });
+
+    const second = getRecording(SESSION);
+    retry.onsuccess?.();
+    await expect(second).resolves.toBeUndefined();
+    expect(open).toHaveBeenCalledTimes(2);
+
+    // A future upgrade asks this connection to close and drops the cached handle.
+    db.onversionchange?.();
+    expect(db.close).toHaveBeenCalledTimes(1);
+
+    const third = getRecording(SESSION);
+    retry.onsuccess?.();
+    await expect(third).resolves.toBeUndefined();
+    expect(open).toHaveBeenCalledTimes(3);
+  });
 });

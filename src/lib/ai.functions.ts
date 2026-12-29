@@ -1,10 +1,20 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { classifyAiError, type AiFailure, type AiProblem } from "./ai-problems";
 import { TEXT_TO_SPEECH_USD_PER_CHARACTER } from "./ai-rules";
 import { requireUser } from "./auth-middleware";
 
-export type AiProblem = "key" | "balance" | "busy" | "failed";
-export type AiResult<T> = ({ ok: true } & T) | { ok: false; problem: AiProblem };
+export type { AiProblem } from "./ai-problems";
+export type AiResult<T> = ({ ok: true } & T) | AiFailure;
+
+function failureFromError(error: unknown): AiFailure {
+  const classified = classifyAiError(error);
+  return {
+    ok: false,
+    problem: classified.problem,
+    ...(classified.detail ? { detail: classified.detail } : {}),
+  };
+}
 
 function readForm(input: unknown): Record<string, FormDataEntryValue> {
   if (!(input instanceof FormData)) throw new Error("Expected form data");
@@ -24,7 +34,18 @@ async function guarded<T extends object>(work: () => Promise<T>): Promise<AiResu
     const { DeepSeekError } = await import("./deepseek.server");
     if (error instanceof DeepSeekError) return { ok: false, problem: error.problem };
     console.error("AI step failed", error);
-    return { ok: false, problem: "failed" };
+    return failureFromError(error);
+  }
+}
+
+async function safely<T extends object>(work: () => Promise<AiResult<T>>): Promise<AiResult<T>> {
+  try {
+    return await work();
+  } catch (error) {
+    const { DeepSeekError } = await import("./deepseek.server");
+    if (error instanceof DeepSeekError) return { ok: false, problem: error.problem };
+    console.error("AI step failed", error);
+    return failureFromError(error);
   }
 }
 
@@ -50,16 +71,18 @@ export const transcribeSpeech = createServerFn({ method: "POST" })
       })
       .parse(readForm(input)),
   )
-  .handler(async ({ data, context }) => {
-    const { transcribeSpeechForUser } = await import("./ai.server");
-    return transcribeSpeechForUser(context.user.id, {
-      sessionId: data.sessionId,
-      startMs: data.startMs,
-      endMs: data.endMs,
-      audio: data.audio,
-      ...(data.clientKey ? { clientKey: data.clientKey } : {}),
-    });
-  });
+  .handler(async ({ data, context }) =>
+    safely(async () => {
+      const { transcribeSpeechForUser } = await import("./ai.server");
+      return transcribeSpeechForUser(context.user.id, {
+        sessionId: data.sessionId,
+        startMs: data.startMs,
+        endMs: data.endMs,
+        audio: data.audio,
+        ...(data.clientKey ? { clientKey: data.clientKey } : {}),
+      });
+    }),
+  );
 
 export const checkMoment = createServerFn({ method: "POST" })
   .middleware([requireUser])
@@ -76,18 +99,20 @@ export const checkMoment = createServerFn({ method: "POST" })
       })
       .parse(readForm(input)),
   )
-  .handler(async ({ data, context }) => {
-    const { checkMomentForUser } = await import("./ai.server");
-    return checkMomentForUser(context.user.id, {
-      sessionId: data.sessionId,
-      trigger: data.trigger,
-      atMs: data.atMs,
-      full: data.full ?? null,
-      crop: data.crop ?? null,
-      cropRegion: data.cropRegion ?? null,
-      ...(data.clientKey ? { clientKey: data.clientKey } : {}),
-    });
-  });
+  .handler(async ({ data, context }) =>
+    safely(async () => {
+      const { checkMomentForUser } = await import("./ai.server");
+      return checkMomentForUser(context.user.id, {
+        sessionId: data.sessionId,
+        trigger: data.trigger,
+        atMs: data.atMs,
+        full: data.full ?? null,
+        crop: data.crop ?? null,
+        cropRegion: data.cropRegion ?? null,
+        ...(data.clientKey ? { clientKey: data.clientKey } : {}),
+      });
+    }),
+  );
 
 export const answerQuestion = createServerFn({ method: "POST" })
   .middleware([requireUser])
@@ -126,7 +151,9 @@ export const speakQuestion = createServerFn({ method: "POST" })
 export const summarise = createServerFn({ method: "POST" })
   .middleware([requireUser])
   .inputValidator((input) => z.object({ sessionId: z.uuid(), clientKey }).parse(input))
-  .handler(async ({ data, context }) => {
-    const { summariseForUser } = await import("./ai.server");
-    return summariseForUser(context.user.id, data.sessionId, data.clientKey);
-  });
+  .handler(async ({ data, context }) =>
+    safely(async () => {
+      const { summariseForUser } = await import("./ai.server");
+      return summariseForUser(context.user.id, data.sessionId, data.clientKey);
+    }),
+  );

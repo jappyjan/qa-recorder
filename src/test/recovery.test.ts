@@ -13,10 +13,13 @@ import {
   getRecording,
   releaseLockLease,
   saveRecording,
+  updateRecording,
   type LocalRecording,
 } from "@/lib/recorder/local-store";
 import { sessionLockName } from "@/lib/recorder/locks";
+import { AUTH_EXPIRED_EVENT } from "@/lib/auth-errors";
 import {
+  checkAgain,
   getRecoveryState,
   retryRecording,
   runRecovery,
@@ -180,5 +183,70 @@ describe("recovery coordinator logic", () => {
     const done = await retryRecording(id);
     expect(done.status).toBe("done");
     expect(await getRecording(id)).toBeUndefined();
+  });
+
+  it("treats 401/403 during finalise as auth expiry and stops automatic retries", async () => {
+    const id = "11111111-2222-4333-8444-555555555557";
+    const target = new EventTarget();
+    vi.stubGlobal("window", {
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+      dispatchEvent: target.dispatchEvent.bind(target),
+    });
+    const expired = vi.fn();
+    target.addEventListener(AUTH_EXPIRED_EVENT, expired);
+    await saveRecording(recording(id));
+    finalise.finaliseRecording.mockRejectedValueOnce(
+      Object.assign(new Error("Unauthorized"), { statusCode: 401 }),
+    );
+    const result = await runRecovery(id, { manual: true });
+    expect(result.status).toBe("failed");
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect((await getRecording(id))?.state).toBe("failed");
+    expect((await getRecording(id))?.lastError).toBe("Sign in again to sync.");
+    const item = getRecoveryState().items.find((entry) => entry.sessionId === id);
+    expect(item?.phase).toBe("failed");
+    expect(item?.message).toBe("Sign in again to sync.");
+
+    // The 30s scan does not automatically retry a failed auth session.
+    await scanPending("visible");
+    expect(finalise.finaliseRecording).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the quota failure kind when a manual retry of a quota recording fails", async () => {
+    const id = "11111111-2222-4333-8444-555555555558";
+    await saveRecording(recording(id, { state: "quota-error", lastError: "out of space" }));
+    finalise.finaliseRecording.mockRejectedValueOnce(new Error("The recording could not be read"));
+    const result = await retryRecording(id);
+    expect(result.status).toBe("failed");
+    const item = getRecoveryState().items.find((entry) => entry.sessionId === id);
+    expect(item?.phase).toBe("failed");
+    expect(item?.quotaError).toBe(true);
+    expect(item?.message).toContain("ran out of space");
+    const stored = await getRecording(id);
+    expect(stored?.state).toBe("quota-error");
+  });
+
+  it("rechecks ownership on demand when another tab disappeared", async () => {
+    const id = "11111111-2222-4333-8444-555555555559";
+    await saveRecording(
+      recording(id, {
+        state: "recording",
+        activeTabId: "other-tab",
+        heartbeatAt: Date.now(),
+      }),
+    );
+    await scanPending("visible");
+    expect(getRecoveryState().items.find((entry) => entry.sessionId === id)?.owner).toBe(
+      "other-tab",
+    );
+    // The other tab crashed: its heartbeat lease is now stale.
+    await updateRecording(id, (current) => ({ ...current, heartbeatAt: 1 }));
+    finalise.finaliseRecording.mockImplementationOnce(async (sessionId: string) => {
+      await clearRecording(sessionId);
+    });
+    await checkAgain();
+    await waitFor(async () => (await getRecording(id)) === undefined);
+    expect(finalise.finaliseRecording).toHaveBeenCalledWith(id, expect.any(Function));
   });
 });

@@ -21,6 +21,8 @@ import { useRecovery } from "@/lib/recorder/use-recovery";
 import { formatTime, type SessionSummary } from "@/lib/domain";
 import { clearJobs, clearOutbox, clearRecording } from "@/lib/recorder/local-store";
 import {
+  checkAgain,
+  discardFailedAiChecks,
   recoverSession,
   recoveryTitle,
   requestOutboxFlush,
@@ -240,14 +242,25 @@ function LocalPending({
               )}
             </div>
             {item.phase === "waiting-ai" ? (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!online}
-                onClick={() => void retryAiJobs(item.sessionId)}
-              >
-                Try AI checks
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!online}
+                  onClick={() => void retryAiJobs(item.sessionId)}
+                >
+                  {item.permanentJobs > 0 ? "Retry" : "Try AI checks"}
+                </Button>
+                {item.permanentJobs > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => void discardFailedAiChecks(item.sessionId)}
+                  >
+                    Discard
+                  </Button>
+                )}
+              </div>
             ) : item.phase === "local" || item.phase === "failed" ? (
               <Button
                 variant="outline"
@@ -377,8 +390,13 @@ function Recover({ session }: { session: SessionRow }) {
   }
   if (busyElsewhere) {
     return (
-      <span role="status" className="text-sm text-muted-foreground">
-        In progress elsewhere
+      <span className="flex items-center gap-2">
+        <span role="status" className="text-sm text-muted-foreground">
+          In progress elsewhere
+        </span>
+        <Button variant="outline" size="sm" onClick={() => void checkAgain()}>
+          Check again
+        </Button>
       </span>
     );
   }

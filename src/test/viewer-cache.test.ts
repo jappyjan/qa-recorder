@@ -3,7 +3,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import { errorStatus, isUnauthorizedError } from "@/lib/auth-errors";
 import { shouldRetryQuery } from "@/lib/query-retry";
-import { signOut } from "@/lib/sign-out";
+import { SIGN_OUT_STORAGE_KEY, announceSignOut, signOut, subscribeSignOut } from "@/lib/sign-out";
 import {
   LOGOUT_PENDING_KEY,
   VIEWER_CACHE_KEY,
@@ -347,6 +347,62 @@ describe("signOut and auth error helpers", () => {
       logout: async () => new Response(null, { status: 303 }),
     });
     expect(ok).toEqual({ pendingLogout: false });
+  });
+
+  it("propagates sign-out to other tabs through storage and BroadcastChannel without touching IndexedDB", async () => {
+    const channels: FakeChannel[] = [];
+    class FakeChannel {
+      private listeners: ((event: { data: unknown }) => void)[] = [];
+      constructor(public name: string) {
+        channels.push(this);
+      }
+      addEventListener(_type: string, listener: (event: { data: unknown }) => void) {
+        this.listeners.push(listener);
+      }
+      removeEventListener(_type: string, listener: (event: { data: unknown }) => void) {
+        this.listeners = this.listeners.filter((item) => item !== listener);
+      }
+      postMessage(data: unknown) {
+        for (const channel of channels) {
+          if (channel === this) continue;
+          for (const listener of channel.listeners) listener({ data });
+        }
+      }
+      close() {}
+    }
+    vi.stubGlobal("BroadcastChannel", FakeChannel);
+    const target = new EventTarget();
+    vi.stubGlobal("window", {
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+      dispatchEvent: target.dispatchEvent.bind(target),
+    });
+    const storage = new MemoryStorage();
+    const listener = vi.fn();
+    const unsubscribe = subscribeSignOut(listener, storage);
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(["private"], "data");
+    await signOut(queryClient, {
+      storage,
+      isOnline: offline,
+      logout: async () => new Response(null, { status: 204 }),
+    });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(storage.getItem(SIGN_OUT_STORAGE_KEY)).toBeTruthy();
+    expect(queryClient.getQueryData(["private"])).toBeUndefined();
+
+    // A storage event from another tab also notifies.
+    target.dispatchEvent(
+      Object.assign(new Event("storage"), {
+        key: SIGN_OUT_STORAGE_KEY,
+        newValue: JSON.stringify({ at: 1 }),
+      }),
+    );
+    expect(listener).toHaveBeenCalledTimes(2);
+    unsubscribe();
+    announceSignOut(storage, 2);
+    expect(listener).toHaveBeenCalledTimes(2);
+    vi.unstubAllGlobals();
   });
 
   it("recognizes 401/403 errors across Response and server-function shapes", () => {

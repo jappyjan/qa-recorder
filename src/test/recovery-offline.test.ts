@@ -32,7 +32,14 @@ import {
   updateOutboxItem,
   type LocalRecording,
 } from "@/lib/recorder/local-store";
-import { getRecoveryState, retryRecording, runRecovery } from "@/lib/recorder/recovery";
+import { AUTH_EXPIRED_EVENT } from "@/lib/auth-errors";
+import {
+  ANSWER_FLUSHED_EVENT,
+  getRecoveryState,
+  requestOutboxFlush,
+  retryRecording,
+  runRecovery,
+} from "@/lib/recorder/recovery";
 
 const SESSION = "11111111-2222-4333-8444-555555555555";
 
@@ -79,6 +86,7 @@ beforeEach(async () => {
   server.addMarker.mockReset();
   ai.checkMoment.mockReset();
   ai.transcribeSpeech.mockReset();
+  ai.answerQuestion.mockReset();
   finalise.finaliseRecording.mockReset();
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
@@ -215,5 +223,96 @@ describe("recovery ordering with the outbox", () => {
     expect(ai.checkMoment).toHaveBeenCalledWith({ data: expect.any(FormData) });
     const data = ai.checkMoment.mock.calls[0]?.[0]?.data as FormData;
     expect(data.get("clientKey")).toBeTruthy();
+  });
+
+  it("reports auth expiry when session creation gets 401 and waits for sign-in", async () => {
+    const target = new EventTarget();
+    vi.stubGlobal("window", {
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+      dispatchEvent: target.dispatchEvent.bind(target),
+    });
+    const expired = vi.fn();
+    target.addEventListener(AUTH_EXPIRED_EVENT, expired);
+    await saveRecording(recording());
+    await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "session.create",
+      payload: { title: "Offline recording" },
+    });
+    server.createSession.mockRejectedValueOnce(
+      Object.assign(new Error("Unauthorized"), { statusCode: 401 }),
+    );
+    const outcome = await runRecovery(SESSION, { manual: true });
+    expect(outcome.status).toBe("failed");
+    expect(expired).toHaveBeenCalled();
+    expect((await getRecording(SESSION))?.state).toBe("failed");
+    expect((await getRecording(SESSION))?.lastError).toBe("Sign in again to sync.");
+    const item = getRecoveryState().items.find((entry) => entry.sessionId === SESSION);
+    expect(item?.phase).toBe("failed");
+    expect(item?.message).toBe("Sign in again to sync.");
+    expect((await listOutbox(SESSION))[0]).toMatchObject({
+      state: "pending",
+      errorKind: "auth",
+    });
+  });
+
+  it("resumes waiting AI checks after a queued question answer flushes", async () => {
+    const questionId = "44444444-4444-4444-8444-444444444444";
+    await saveJob({
+      sessionId: SESSION,
+      kind: "picture",
+      atMs: 500,
+      full: new Blob(["shot"]),
+      crop: null,
+      cropRegion: null,
+    });
+    await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "question.answer",
+      idempotencyKey: "55555555-3333-4333-8333-333333333333",
+      payload: { questionId, verdict: "yes" },
+    });
+    ai.answerQuestion.mockResolvedValue({
+      questionId,
+      status: "yes",
+      issueId: null,
+      replayed: false,
+    });
+    ai.checkMoment.mockResolvedValue({ ok: true });
+
+    await requestOutboxFlush();
+    await waitFor(async () => (await countJobs(SESSION)) === 0);
+    expect(ai.answerQuestion).toHaveBeenCalledTimes(1);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    expect(await listOutbox(SESSION)).toEqual([]);
+  });
+
+  it("notifies a live recording when its queued answer syncs", async () => {
+    const target = new EventTarget();
+    vi.stubGlobal("window", {
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+      dispatchEvent: target.dispatchEvent.bind(target),
+    });
+    const flushed = vi.fn();
+    target.addEventListener(ANSWER_FLUSHED_EVENT, flushed);
+    await saveRecording(recording({ state: "recording" }));
+    const questionId = "44444444-4444-4444-8444-444444444444";
+    await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "question.answer",
+      idempotencyKey: "66666666-3333-4333-8333-333333333333",
+      payload: { questionId, verdict: "yes" },
+    });
+    ai.answerQuestion.mockResolvedValue({
+      questionId,
+      status: "yes",
+      issueId: null,
+      replayed: false,
+    });
+    await requestOutboxFlush();
+    expect(ai.answerQuestion).toHaveBeenCalledTimes(1);
+    expect(flushed).toHaveBeenCalledTimes(1);
   });
 });

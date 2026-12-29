@@ -6,6 +6,8 @@ import { useAuthUiState } from "@/lib/auth-state";
 import { formatTime } from "@/lib/domain";
 import type { OutboxItem } from "@/lib/recorder/local-store";
 import {
+  checkAgain,
+  discardFailedAiChecks,
   discardOutboxItem,
   recoveryTitle,
   retryAiJobs,
@@ -57,7 +59,7 @@ async function discardQueued(item: OutboxItem) {
   await discardOutboxItem(item.seq);
 }
 
-function OutboxQueued({ items }: { items: OutboxItem[] }) {
+function OutboxQueued({ items, online }: { items: OutboxItem[]; online: boolean }) {
   if (items.length === 0) return null;
   return (
     <div className="space-y-1" aria-label="Waiting to sync">
@@ -87,6 +89,16 @@ function OutboxQueued({ items }: { items: OutboxItem[] }) {
             <Button
               size="sm"
               variant="outline"
+              disabled={!online || item.errorKind === "owner" || item.errorKind === "auth"}
+              title={
+                !online
+                  ? "Retry when you are back online"
+                  : item.errorKind === "owner"
+                    ? "Sign in with the account that saved this to retry"
+                    : item.errorKind === "auth"
+                      ? "Sign in again to retry"
+                      : undefined
+              }
               onClick={() => item.seq && void retryOutboxItem(item.seq)}
             >
               Retry
@@ -105,23 +117,47 @@ function phaseDetail(item: RecoveryItem): string {
   if (item.message) return item.message;
   if (item.phase === "local") return "Local only — ready to upload.";
   if (item.phase === "syncing") return "Uploading and saving.";
-  if (item.phase === "waiting-ai") return "Waiting for the AI checks.";
+  if (item.phase === "waiting-ai") {
+    return item.problem === "permanent" && item.detail
+      ? `A check can't be processed: ${item.detail}`
+      : "Waiting for the AI checks.";
+  }
   if (item.phase === "owned") return "Only one tab handles a recording at a time.";
   return "Try again when you are ready.";
 }
 
 function ItemActions({ item, online }: { item: RecoveryItem; online: boolean }) {
-  if (item.phase === "syncing" || item.phase === "owned") return null;
+  if (item.phase === "syncing") return null;
+  if (item.phase === "owned") {
+    if (item.owner !== "other-tab") return null;
+    return (
+      <Button size="sm" variant="outline" onClick={() => void checkAgain()}>
+        Check again
+      </Button>
+    );
+  }
   if (item.phase === "waiting-ai") {
     return (
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={!online}
-        onClick={() => void retryAiJobs(item.sessionId)}
-      >
-        Try AI checks
-      </Button>
+      <>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!online}
+          title={!online ? "Try again when you are back online" : undefined}
+          onClick={() => void retryAiJobs(item.sessionId)}
+        >
+          {item.permanentJobs > 0 ? "Retry" : "Try AI checks"}
+        </Button>
+        {item.permanentJobs > 0 && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void discardFailedAiChecks(item.sessionId)}
+          >
+            Discard
+          </Button>
+        )}
+      </>
     );
   }
   return (
@@ -129,6 +165,7 @@ function ItemActions({ item, online }: { item: RecoveryItem; online: boolean }) 
       size="sm"
       variant="outline"
       disabled={!online}
+      title={!online ? "Try again when you are back online" : undefined}
       onClick={() => void retryRecording(item.sessionId)}
     >
       Try again
@@ -148,7 +185,7 @@ export function RecoveryCoordinator() {
     state.outbox.some((item) => item.errorKind === "auth") ||
     state.items.some((item) => item.phase === "failed" && /sign in again/i.test(item.message));
 
-  if (pendingCount === 0 && !signInRequired && state.online) return null;
+  if (pendingCount === 0 && !signInRequired && state.online && !state.storageError) return null;
 
   async function sync() {
     setSyncingNow(true);
@@ -208,7 +245,16 @@ export function RecoveryCoordinator() {
             browser and sync when the connection returns. Review page edits need a connection.
           </p>
         )}
-        <OutboxQueued items={state.outbox} />
+        {state.storageError && (
+          <div
+            role="alert"
+            className="rounded-md border border-destructive/40 bg-background px-3 py-2"
+          >
+            <p className="font-medium">Browser storage is not available</p>
+            <p className="text-xs text-muted-foreground">{state.storageError}</p>
+          </div>
+        )}
+        <OutboxQueued items={state.outbox} online={state.online} />
         {state.items.length > 0 && (
           <ul className="space-y-2">
             {state.items.map((item) => (

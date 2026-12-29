@@ -186,6 +186,7 @@ CREATE TABLE ai_requests (
   client_key uuid NOT NULL,
   kind text NOT NULL CHECK (kind IN ('transcribe','check','summary')),
   status text NOT NULL DEFAULT 'running' CHECK (status IN ('running','done')),
+  claim_token uuid NOT NULL DEFAULT gen_random_uuid(),
   result jsonb,
   started_at timestamptz NOT NULL DEFAULT now(),
   completed_at timestamptz,

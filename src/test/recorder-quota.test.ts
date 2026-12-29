@@ -21,6 +21,7 @@ const pieceControl = vi.hoisted(() => ({
   calls: 0,
   failFrom: Number.POSITIVE_INFINITY,
   stored: 0,
+  error: null as unknown,
 }));
 
 vi.mock("@/lib/ai.functions", () => ai);
@@ -33,7 +34,10 @@ vi.mock("@/lib/recorder/local-store", async (importOriginal) => {
     savePiece: vi.fn(async (piece: Parameters<typeof actual.savePiece>[0]) => {
       pieceControl.calls++;
       if (pieceControl.calls >= pieceControl.failFrom) {
-        throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+        throw (
+          pieceControl.error ??
+          new DOMException("The quota has been exceeded.", "QuotaExceededError")
+        );
       }
       pieceControl.stored++;
       return actual.savePiece(piece);
@@ -111,6 +115,7 @@ beforeEach(async () => {
   pieceControl.calls = 0;
   pieceControl.failFrom = Number.POSITIVE_INFINITY;
   pieceControl.stored = 0;
+  pieceControl.error = null;
   server.setSessionStatus.mockClear();
   finalise.finaliseRecording.mockClear();
   vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -199,5 +204,88 @@ describe("quota-aware recording stop", () => {
     await controller.stop();
     expect(controller.getState().phase).toBe("storage-full");
     expect(await readPieces(SESSION, "video")).toHaveLength(1);
+  });
+
+  it("distinguishes a non-quota piece failure from a full browser", async () => {
+    await saveRecording({
+      sessionId: SESSION,
+      title: "Storage test",
+      startedAt: 1,
+      tracks: [{ id: "video", kind: "video", label: "Screen recording" }],
+      details: {
+        title: "Storage test",
+        brief: "",
+        language: "en",
+        surface: null,
+        spokenQuestions: false,
+      },
+      state: "recording",
+      durationMs: 0,
+      updatedAt: 1,
+      activeTabId: "tab-test",
+      heartbeatAt: Date.now(),
+      lastSeq: {},
+      lastError: null,
+      progress: null,
+      backupFailures: 0,
+    });
+    const problems: string[] = [];
+    const controller = new RecorderController((message) => problems.push(message));
+    const internals = controller as unknown as Internals;
+    internals.clock.start(performance.now());
+    internals.state = { ...controller.getState(), phase: "recording", sessionId: SESSION };
+    const recorder = internals.record(
+      SESSION,
+      { id: "video", kind: "video", label: "Screen recording" },
+      {},
+    );
+    internals.recorders = [recorder];
+    pieceControl.error = new Error("Storage write refused");
+    pieceControl.failFrom = 1;
+    recorder.start();
+    recorder.emit("dataavailable", new Blob(["piece"]));
+
+    await vi.waitFor(() => expect(controller.getState().phase).toBe("storage-full"));
+    expect(controller.getState().storageKind).toBe("storage");
+    expect(controller.getState().storageError).not.toContain("out of storage space");
+    expect((await getRecording(SESSION))?.state).toBe("failed");
+    await controller.dispose();
+  });
+
+  it("keeps the quota failure kind when a manual retry of a quota-error recording fails", async () => {
+    await saveRecording({
+      sessionId: SESSION,
+      title: "Quota retry",
+      startedAt: 1,
+      tracks: [{ id: "video", kind: "video", label: "Screen recording" }],
+      details: {
+        title: "Quota retry",
+        brief: "",
+        language: "en",
+        surface: null,
+        spokenQuestions: false,
+      },
+      state: "quota-error",
+      durationMs: 1000,
+      updatedAt: 1,
+      activeTabId: null,
+      heartbeatAt: null,
+      lastSeq: {},
+      lastError:
+        "This browser ran out of storage space. The recording was stopped and what was saved is kept in this browser.",
+      progress: null,
+      backupFailures: 0,
+    });
+    finalise.finaliseRecording.mockRejectedValueOnce(new Error("The recording could not be read"));
+    const controller = new RecorderController(() => undefined);
+    const internals = controller as unknown as Internals;
+    internals.state = { ...controller.getState(), phase: "storage-full", sessionId: SESSION };
+    (controller as unknown as { quotaFailed: boolean }).quotaFailed = true;
+    await controller.save();
+    expect(controller.getState().phase).toBe("storage-full");
+    expect(controller.getState().storageKind).toBe("quota");
+    expect(controller.getState().storageError).toMatch(/out of (storage )?space/);
+    expect((await getRecording(SESSION))?.state).toBe("quota-error");
+    await controller.dispose();
   });
 });

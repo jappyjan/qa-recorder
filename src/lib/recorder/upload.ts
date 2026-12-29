@@ -8,6 +8,9 @@ async function storedSize(path: string): Promise<number | null> {
     method: "HEAD",
     credentials: "same-origin",
   });
+  if (head.status === 401 || head.status === 403) {
+    throw Object.assign(new Error("Sign in again to sync."), { status: head.status });
+  }
   if (!head.ok) return null;
   const raw = head.headers.get("content-length");
   const size = Number(raw);

@@ -716,9 +716,10 @@ export async function addUsageRecord(
   userId: string,
   sessionId: string,
   usage: { checks?: number; input?: number; output?: number; speechMs?: number; cost: number },
+  exec?: DbExecutor,
 ): Promise<void> {
   try {
-    const sql = await getSql();
+    const sql = await dbOr(exec);
     await sql`
       UPDATE sessions SET
         ai_checks = ai_checks + ${usage.checks ?? 0}::integer,
@@ -864,12 +865,16 @@ export type AiRequestKind = "transcribe" | "check" | "summary";
 const STALE_AI_REQUEST_MS = 15 * 60 * 1000;
 
 export type ClaimAiRequestResult =
-  { state: "claimed"; id: string } | { state: "done"; result: Json | null } | { state: "busy" };
+  | { state: "claimed"; id: string; token: string }
+  | { state: "done"; result: Json | null }
+  | { state: "busy" };
 
 /**
  * Claims a client-keyed AI request before any DeepSeek call, usage or domain writes.
  * A completed request returns its stored result; a fresh running one is busy; a
- * stale claim (over 15 minutes) can be taken over. Missing/not owned sessions are 404.
+ * stale claim (over 15 minutes) can be taken over. Each claim gets a fresh token so
+ * an old worker can never complete or release a newer worker's claim. Missing/not
+ * owned sessions are 404.
  */
 export async function claimAiRequest(
   userId: string,
@@ -879,20 +884,22 @@ export async function claimAiRequest(
 ): Promise<ClaimAiRequestResult> {
   const sql = await getSql();
   const staleBefore = new Date(Date.now() - STALE_AI_REQUEST_MS).toISOString();
-  const claimed = await sql<{ id: string }[]>`
-    INSERT INTO ai_requests (session_id, client_key, kind, status, started_at)
-    SELECT s.id, ${clientKey}::uuid, ${kind}, 'running', now()
+  const token = crypto.randomUUID();
+  const claimed = await sql<{ id: string; token: string }[]>`
+    INSERT INTO ai_requests (session_id, client_key, kind, status, claim_token, started_at)
+    SELECT s.id, ${clientKey}::uuid, ${kind}, 'running', ${token}::uuid, now()
     FROM sessions s WHERE s.id = ${sessionId}::uuid AND s.user_id = ${userId}
     ON CONFLICT (session_id, kind, client_key) DO UPDATE SET
       status = 'running',
+      claim_token = EXCLUDED.claim_token,
       result = NULL,
       completed_at = NULL,
       started_at = now()
     WHERE ai_requests.status = 'running'
       AND ai_requests.started_at < ${staleBefore}::timestamptz
-    RETURNING id
+    RETURNING id, claim_token AS token
   `;
-  if (claimed[0]?.id) return { state: "claimed", id: claimed[0].id };
+  if (claimed[0]?.id) return { state: "claimed", id: claimed[0].id, token: claimed[0].token };
   const existing = await sql<Raw[]>`
     SELECT r.id, r.status, r.result FROM ai_requests r
     JOIN sessions s ON s.id = r.session_id
@@ -914,6 +921,7 @@ export async function completeAiRequest(
   kind: AiRequestKind,
   clientKey: string,
   result: Json,
+  claimToken: string,
   exec?: DbExecutor,
 ): Promise<void> {
   const sql = await dbOr(exec);
@@ -925,6 +933,7 @@ export async function completeAiRequest(
     WHERE session_id = ${sessionId}::uuid
       AND kind = ${kind}
       AND client_key = ${clientKey}::uuid
+      AND claim_token = ${claimToken}::uuid
       AND status = 'running'
       AND EXISTS (
         SELECT 1 FROM sessions s WHERE s.id = ai_requests.session_id AND s.user_id = ${userId}
@@ -939,6 +948,7 @@ export async function releaseAiRequest(
   sessionId: string,
   kind: AiRequestKind,
   clientKey: string,
+  claimToken: string,
   exec?: DbExecutor,
 ): Promise<void> {
   const sql = await dbOr(exec);
@@ -947,6 +957,7 @@ export async function releaseAiRequest(
     WHERE r.session_id = ${sessionId}::uuid
       AND r.kind = ${kind}
       AND r.client_key = ${clientKey}::uuid
+      AND r.claim_token = ${claimToken}::uuid
       AND r.status = 'running'
       AND EXISTS (
         SELECT 1 FROM sessions s WHERE s.id = r.session_id AND s.user_id = ${userId}

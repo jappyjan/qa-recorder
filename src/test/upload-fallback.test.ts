@@ -169,4 +169,15 @@ describe("resumable upload stale TUS fallback", () => {
     expect(mocks.instances[0]?.resumeFromPreviousUpload).not.toHaveBeenCalled();
     expect(storage.map.size).toBe(0);
   });
+
+  it("surfaces a 401 on the stored-size check as an auth error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 401 })),
+    );
+    await expect(uploadResumable(file, PATH, "video/webm", () => undefined)).rejects.toMatchObject({
+      status: 401,
+      message: "Sign in again to sync.",
+    });
+  });
 });

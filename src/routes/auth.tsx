@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Brand } from "@/components/brand";
 import { Button } from "@/components/ui/button";
 import { decideAuthRoute } from "@/lib/auth-routing";
-import { normalizeAuthSearch } from "@/lib/auth-search";
+import { normalizeAuthSearch, signInNotice } from "@/lib/auth-search";
 import { resolveViewer } from "@/lib/viewer-resolver";
 import { clearPendingLogout } from "@/lib/viewer-cache";
 
@@ -30,6 +30,7 @@ export const Route = createFileRoute("/auth")({
 
 function SignIn() {
   const { problem, expired, offline } = Route.useSearch();
+  void offline;
   const embedded = window.self !== window.top;
   const [online, setOnline] = useState(
     typeof navigator === "undefined" ? true : navigator.onLine !== false,
@@ -50,13 +51,7 @@ function SignIn() {
     };
   }, []);
 
-  const notice = !online
-    ? "You're offline. Connect to the internet to sign in."
-    : expired
-      ? "Your session ended. Sign in again to keep syncing."
-      : offline
-        ? "Sign in again when you have a connection."
-        : null;
+  const notice = signInNotice({ online, expired, offline });
 
   function signIn() {
     // A fresh sign-in supersedes any offline sign-out that still needs replaying.

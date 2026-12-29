@@ -47,7 +47,10 @@ import {
   getRecording,
   listOutbox,
   listRecordings,
+  readPieces,
+  updateRecording,
 } from "@/lib/recorder/local-store";
+import { AUTH_EXPIRED_EVENT } from "@/lib/auth-errors";
 import { requestOutboxFlush } from "@/lib/recorder/recovery";
 import type { Question } from "@/lib/domain";
 
@@ -195,6 +198,7 @@ beforeEach(async () => {
   server.getLiveState.mockReset();
   ai.answerQuestion.mockReset();
   ai.summarise.mockReset();
+  ai.checkMoment.mockReset();
   finalise.finaliseRecording.mockReset();
   storeControl.failEnqueue = false;
   vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -396,6 +400,87 @@ describe("offline recording start, marks and answers", () => {
     const putCalls = fetchMock.mock.calls.filter((call) => String(call[0]).includes("/parts/"));
     expect(putCalls).toEqual([]);
     expect(controller.getState().backupWarning).toBeNull();
-    controller.dispose();
+    await controller.dispose();
+  });
+
+  it("waits for final recorder data and writes before releasing ownership on dispose", async () => {
+    const controller = new RecorderController(() => undefined);
+    attachScreen(controller);
+    await controller.start(DETAILS);
+    const sessionId = controller.getState().sessionId!;
+    const internals = controller as unknown as {
+      recorders: FakeMediaRecorder[];
+    };
+    const recorder = internals.recorders[0]!;
+    const originalStop = recorder.stop.bind(recorder);
+    recorder.stop = () => {
+      recorder.emit("dataavailable", new Blob(["final piece"]));
+      originalStop();
+    };
+    recorder.emit("dataavailable", new Blob(["first piece"]));
+
+    await controller.dispose();
+    expect(recorder.state).toBe("inactive");
+    const stored = await getRecording(sessionId);
+    expect(stored?.state).toBe("stopped");
+    expect(stored?.activeTabId).toBeNull();
+    const pieces = await readPieces(sessionId, "video");
+    expect(pieces.map((piece) => piece.size)).toEqual([11, 11]);
+    const texts = await Promise.all(pieces.map((piece) => piece.text()));
+    expect(texts).toEqual(["first piece", "final piece"]);
+    // The recording stays local and queued for recovery, not discarded.
+    expect((await listOutbox(sessionId)).some((item) => item.kind === "session.create")).toBe(true);
+  });
+
+  it("recreates a live AI pipeline after dispose (StrictMode-safe)", async () => {
+    const controller = new RecorderController(() => undefined);
+    const internals = controller as unknown as {
+      getPipeline(): {
+        dispose(): void;
+        add(job: unknown): Promise<void>;
+      };
+    };
+    const first = internals.getPipeline();
+    first.dispose();
+    await controller.dispose();
+    const second = internals.getPipeline();
+    expect(second).not.toBe(first);
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    await second.add({
+      sessionId: "11111111-2222-4333-8444-555555555555",
+      kind: "picture",
+      atMs: 1000,
+      full: new Blob(["image"]),
+      crop: null,
+      cropRegion: null,
+    });
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports auth expiry when a piece backup receives 401", async () => {
+    const target = new EventTarget();
+    vi.stubGlobal("window", {
+      addEventListener: target.addEventListener.bind(target),
+      removeEventListener: target.removeEventListener.bind(target),
+      dispatchEvent: target.dispatchEvent.bind(target),
+    });
+    const expired = vi.fn();
+    target.addEventListener(AUTH_EXPIRED_EVENT, expired);
+    const controller = new RecorderController(() => undefined);
+    attachScreen(controller);
+    await controller.start(DETAILS);
+    const sessionId = controller.getState().sessionId!;
+    await updateRecording(sessionId, (current) => ({ ...current, sessionCreated: true }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: false, status: 401 })),
+    );
+    const internals = controller as unknown as {
+      backupPart(sessionId: string, path: string, data: Blob): Promise<void>;
+    };
+    await internals.backupPart(sessionId, `${sessionId}/parts/000000.webm`, new Blob(["part"]));
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(controller.getState().backupWarning).toContain("Sign in again");
+    await controller.dispose();
   });
 });

@@ -13,19 +13,51 @@ const ai = vi.hoisted(() => ({
 
 vi.mock("@/lib/ai.functions", () => ai);
 
-import { AiPipeline, retryDelay, runWaitingJobs } from "@/lib/recorder/ai-pipeline";
+import {
+  AiPipeline,
+  discardFailedAiJobs,
+  resetAiJobsForRetry,
+  retryDelay,
+  runWaitingJobs,
+} from "@/lib/recorder/ai-pipeline";
 import { createAiJobResumer, type AiResumeState } from "@/lib/recorder/ai-resume";
+import { AUTH_EXPIRED_EVENT } from "@/lib/auth-errors";
 import {
   claimLockLease,
+  clearOutbox,
   closeLocalStore,
   countJobs,
+  enqueueOutbox,
   listJobs,
   releaseLockLease,
   saveJob,
 } from "@/lib/recorder/local-store";
 import { aiLockName } from "@/lib/recorder/locks";
+import { writeCachedViewer } from "@/lib/viewer-cache";
 
 const SESSION = "11111111-2222-4333-8444-555555555555";
+
+class MemoryStorage implements Storage {
+  private data = new Map<string, string>();
+  get length(): number {
+    return this.data.size;
+  }
+  clear(): void {
+    this.data.clear();
+  }
+  getItem(key: string): string | null {
+    return this.data.get(key) ?? null;
+  }
+  key(index: number): string | null {
+    return [...this.data.keys()][index] ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.data.set(key, value);
+  }
+  removeItem(key: string): void {
+    this.data.delete(key);
+  }
+}
 
 const pictureJob = () => ({
   sessionId: SESSION,
@@ -173,6 +205,211 @@ describe("AI job persistence and resume", () => {
     windowTarget.dispatchEvent(new Event("online"));
     await vi.waitFor(() => expect(states.at(-1)?.left).toBe(0));
     expect(await countJobs(SESSION)).toBe(0);
+    resumer.stop();
+  });
+
+  it("stops auto-retrying permanent failures and lets manual retry/discard reuse or drop the job", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    ai.checkMoment.mockResolvedValue({
+      ok: false,
+      problem: "permanent",
+      detail: "This recording is no longer available.",
+    });
+    const states: AiResumeState[] = [];
+    const resumer = createAiJobResumer(SESSION, { onState: (state) => states.push(state) });
+    await saveJob(pictureJob());
+
+    const first = await resumer.kick();
+    expect(first.left).toBe(1);
+    expect(first.problem).toBe("permanent");
+    expect(first.permanent).toBe(1);
+    expect(first.nextRetryAt).toBeNull();
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    const stored = await listJobs(SESSION);
+    expect(stored[0]).toMatchObject({
+      permanent: true,
+      lastProblem: "permanent",
+      lastError: "This recording is no longer available.",
+    });
+    const key = stored[0]?.jobId;
+    const formKey = (ai.checkMoment.mock.calls[0]?.[0]?.data as FormData).get("clientKey");
+    expect(formKey).toBe(key);
+
+    // No timer loop even after a long wait.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+
+    // Manual retry resets the permanent marker and reuses the same idempotency key.
+    await resetAiJobsForRetry(SESSION);
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    const retried = await resumer.kick();
+    expect(retried.left).toBe(0);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(2);
+    expect((ai.checkMoment.mock.calls[1]?.[0]?.data as FormData).get("clientKey")).toBe(key);
+    expect(await countJobs(SESSION)).toBe(0);
+    resumer.stop();
+
+    // Discard removes permanently failed jobs.
+    ai.checkMoment.mockResolvedValue({ ok: false, problem: "permanent", detail: "Deleted." });
+    await saveJob(pictureJob());
+    await runWaitingJobs(SESSION);
+    expect(await countJobs(SESSION)).toBe(1);
+    expect(await discardFailedAiJobs(SESSION)).toBe(1);
+    expect(await countJobs(SESSION)).toBe(0);
+  });
+
+  it("classifies thrown 404/validation errors as permanent and 401 as auth without loops", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    ai.checkMoment.mockRejectedValueOnce(
+      Object.assign(new Error("Session belongs to another user"), { statusCode: 404 }),
+    );
+    await saveJob(pictureJob());
+    const gone = await runWaitingJobs(SESSION);
+    expect(gone.left).toBe(1);
+    expect(gone.problem).toBe("permanent");
+    expect((await listJobs(SESSION))[0]).toMatchObject({ permanent: true });
+    expect((await listJobs(SESSION))[0]?.lastError).not.toContain("another user");
+
+    ai.checkMoment.mockRejectedValueOnce(new Error("Invalid UUID"));
+    await resetAiJobsForRetry(SESSION);
+    const invalid = await runWaitingJobs(SESSION);
+    expect(invalid.problem).toBe("permanent");
+    expect((await listJobs(SESSION))[0]).toMatchObject({ permanent: true });
+    await discardFailedAiJobs(SESSION);
+
+    const expired = vi.fn();
+    windowTarget.addEventListener(AUTH_EXPIRED_EVENT, expired);
+    ai.checkMoment.mockResolvedValue({ ok: false, problem: "auth" });
+    await saveJob(pictureJob());
+    const states: AiResumeState[] = [];
+    const resumer = createAiJobResumer(SESSION, { onState: (state) => states.push(state) });
+    const auth = await resumer.kick();
+    expect(auth.problem).toBe("auth");
+    expect(auth.auth).toBe(true);
+    expect(auth.nextRetryAt).toBeNull();
+    expect(expired).toHaveBeenCalledTimes(1);
+    const authJob = (await listJobs(SESSION))[0];
+    expect(authJob?.lastProblem).toBe("auth");
+    expect(authJob?.permanent).not.toBe(true);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(3);
+    resumer.stop();
+    windowTarget.removeEventListener(AUTH_EXPIRED_EVENT, expired);
+  });
+
+  it("skips jobs owned by another signed-in viewer and still runs legacy jobs without an owner", async () => {
+    const storage = new MemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    writeCachedViewer({ userId: "user-a", email: "a@example.com" }, storage, Date.now());
+    await saveJob(pictureJob());
+    const owned = (await listJobs(SESSION))[0];
+    expect(owned?.ownerId).toBe("user-a");
+
+    writeCachedViewer({ userId: "user-b", email: "b@example.com" }, storage, Date.now());
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    const skipped = await runWaitingJobs(SESSION);
+    expect(skipped.left).toBe(1);
+    expect(skipped.owner).toBe(true);
+    expect(skipped.retryable).toBe(0);
+    expect(ai.checkMoment).not.toHaveBeenCalled();
+
+    // Legacy job without ownerId relies on server ownership and still runs.
+    await saveJob({ ...pictureJob(), ownerId: null });
+    const legacy = await runWaitingJobs(SESSION);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    expect(legacy.left).toBe(1);
+    expect(legacy.owner).toBe(true);
+
+    writeCachedViewer({ userId: "user-a", email: "a@example.com" }, storage, Date.now());
+    const done = await runWaitingJobs(SESSION);
+    expect(done.left).toBe(0);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops the queue on transport/outage errors without incrementing later jobs", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    let first = true;
+    ai.checkMoment.mockImplementation(async () => {
+      if (first) {
+        first = false;
+        throw new TypeError("Failed to fetch");
+      }
+      return { ok: true };
+    });
+    await saveJob(pictureJob());
+    await saveJob({ ...pictureJob(), atMs: 2000 });
+    await saveJob({ ...pictureJob(), atMs: 3000 });
+
+    const during = await runWaitingJobs(SESSION);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    expect(during.left).toBe(3);
+    const after = await listJobs(SESSION);
+    expect(after.map((job) => job.attempts)).toEqual([1, 0, 0]);
+    expect(after[0]?.lastProblem).toBe("failed");
+
+    // Offline: nothing is attempted and no attempt counters change.
+    vi.stubGlobal("navigator", { onLine: false });
+    const offline = await runWaitingJobs(SESSION);
+    expect(offline.offline).toBe(true);
+    expect(offline.retryable).toBe(0);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+    expect((await listJobs(SESSION)).map((job) => job.attempts)).toEqual([1, 0, 0]);
+  });
+
+  it("keeps going past an explicit unusable-answer failure to later jobs", async () => {
+    vi.stubGlobal("navigator", { onLine: true });
+    ai.checkMoment
+      .mockResolvedValueOnce({ ok: false, problem: "failed" })
+      .mockResolvedValueOnce({ ok: true });
+    await saveJob(pictureJob());
+    await saveJob({ ...pictureJob(), atMs: 2000 });
+    const result = await runWaitingJobs(SESSION);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(2);
+    expect(result.left).toBe(1);
+    expect(result.problem).toBe("failed");
+    const remaining = await listJobs(SESSION);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.attempts).toBe(1);
+  });
+
+  it("waits for pending question answers to flush before running AI checks", async () => {
+    const questionId = "44444444-4444-4444-8444-444444444444";
+    await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "question.answer",
+      idempotencyKey: "55555555-3333-4333-8333-333333333333",
+      payload: { questionId, verdict: "yes" },
+    });
+    await saveJob(pictureJob());
+    ai.checkMoment.mockResolvedValue({ ok: true });
+
+    const blocked = await runWaitingJobs(SESSION);
+    expect(blocked.waiting).toBe(true);
+    expect(blocked.left).toBe(1);
+    expect(ai.checkMoment).not.toHaveBeenCalled();
+
+    await clearOutbox(SESSION);
+    const done = await runWaitingJobs(SESSION);
+    expect(done.left).toBe(0);
+    expect(ai.checkMoment).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not run or retry a job for another viewer from the resumer", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const storage = new MemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    writeCachedViewer({ userId: "user-a", email: "a@example.com" }, storage, Date.now());
+    await saveJob(pictureJob());
+    writeCachedViewer({ userId: "user-b", email: "b@example.com" }, storage, Date.now());
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    const states: AiResumeState[] = [];
+    const resumer = createAiJobResumer(SESSION, { onState: (state) => states.push(state) });
+    const result = await resumer.kick();
+    expect(result.owner).toBe(true);
+    expect(result.nextRetryAt).toBeNull();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ai.checkMoment).not.toHaveBeenCalled();
+    expect(states.at(-1)?.owner).toBe(true);
     resumer.stop();
   });
 });

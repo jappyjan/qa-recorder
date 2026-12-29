@@ -1,19 +1,26 @@
-import type { AiProblem } from "../ai.functions";
+import type { AiProblem } from "../ai-problems";
+import { AUTH_RESTORED_EVENT } from "../auth-state";
 import { retryDelay, runWaitingJobs } from "./ai-pipeline";
 import { countJobs } from "./local-store";
 
 export interface AiResumeState {
   left: number;
   problem: AiProblem | null;
+  detail?: string | null;
   busy: boolean;
   waiting?: boolean;
+  offline?: boolean;
+  owner?: boolean;
+  auth?: boolean;
+  retryable?: number;
+  permanent?: number;
   nextRetryAt: number | null;
 }
 
 export interface AiResumeHandlers {
   onProgress?: (left: number) => void;
   onState?: (state: AiResumeState) => void;
-  /** Called once when the queue goes from non-empty to empty. */
+  /** Called once when the queue goes from non-empty to empty (or only permanent jobs remain). */
   onFinished?: () => Promise<void> | void;
 }
 
@@ -27,7 +34,8 @@ export interface AiJobResumer {
 /**
  * Resumes stored AI jobs with exponential backoff and on online/visibility changes,
  * instead of a fixed in-memory retry loop. Every actual run is guarded by the
- * per-session AI lock, so only one tab executes a given job.
+ * per-session AI lock, so only one tab executes a given job. Permanent failures,
+ * wrong-account jobs and auth/outage pauses are never auto-looped.
  */
 export function createAiJobResumer(
   sessionId: string,
@@ -48,6 +56,10 @@ export function createAiJobResumer(
 
   const schedule = (delay: number, state: Omit<AiResumeState, "nextRetryAt">) => {
     clearTimer();
+    if (delay <= 0) {
+      handlers.onState?.({ ...state, nextRetryAt: null });
+      return;
+    }
     const nextRetryAt = Date.now() + delay;
     timer = setTimeout(() => {
       timer = undefined;
@@ -70,15 +82,23 @@ export function createAiJobResumer(
         state = {
           left: result.left,
           problem: result.problem,
+          detail: result.detail ?? null,
           busy: result.busy ?? false,
           waiting: result.waiting ?? false,
+          offline: result.offline ?? false,
+          owner: result.owner ?? false,
+          auth: result.auth ?? false,
+          retryable: result.retryable,
+          permanent: result.permanent ?? 0,
         };
       } catch (error) {
         console.error("Waiting AI checks could not run", error);
         state = {
           left: await countJobs(sessionId).catch(() => 0),
           problem: "failed",
+          detail: null,
           busy: false,
+          retryable: 0,
         };
       }
       if (stopped) return { ...state, nextRetryAt: null };
@@ -88,12 +108,27 @@ export function createAiJobResumer(
         await handlers.onFinished?.();
         return { ...state, nextRetryAt: null };
       }
-      const delay =
-        state.busy || state.waiting
+      const retryable = state.retryable ?? state.left;
+      const onlyPermanent =
+        retryable === 0 &&
+        !state.busy &&
+        !state.waiting &&
+        !state.offline &&
+        !state.owner &&
+        !state.auth;
+      if (onlyPermanent) {
+        handlers.onState?.({ ...state, nextRetryAt: null });
+        await handlers.onFinished?.();
+        return { ...state, nextRetryAt: null };
+      }
+      const paused = state.offline || state.owner || state.auth || retryable === 0;
+      const delay = paused
+        ? 0
+        : state.busy || state.waiting
           ? retryDelay("failed", 1)
           : retryDelay(state.problem ?? "failed", ++failures);
       schedule(delay, state);
-      return { ...state, nextRetryAt: Date.now() + delay };
+      return { ...state, nextRetryAt: delay > 0 ? Date.now() + delay : null };
     })().finally(() => {
       running = null;
       if (again && !stopped) {
@@ -113,7 +148,10 @@ export function createAiJobResumer(
   const visible = () => {
     if (typeof document === "undefined" || document.visibilityState === "visible") retryNow();
   };
-  if (typeof window !== "undefined") window.addEventListener("online", retryNow);
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", retryNow);
+    window.addEventListener(AUTH_RESTORED_EVENT, retryNow);
+  }
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", visible);
 
   return {
@@ -125,7 +163,10 @@ export function createAiJobResumer(
     stop: () => {
       stopped = true;
       clearTimer();
-      if (typeof window !== "undefined") window.removeEventListener("online", retryNow);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", retryNow);
+        window.removeEventListener(AUTH_RESTORED_EVENT, retryNow);
+      }
       if (typeof document !== "undefined")
         document.removeEventListener("visibilitychange", visible);
     },

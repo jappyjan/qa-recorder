@@ -80,7 +80,7 @@ interface Piece {
   data: Blob;
 }
 
-export type AiProblemName = "key" | "balance" | "busy" | "failed";
+export type AiProblemName = "key" | "balance" | "busy" | "failed" | "permanent" | "auth" | "owner";
 
 interface AiJobMeta {
   id?: number;
@@ -88,7 +88,13 @@ interface AiJobMeta {
   jobId?: string;
   seq?: number;
   attempts?: number;
-  lastProblem?: AiProblemName;
+  lastProblem?: AiProblemName | undefined;
+  /** Specific user-facing detail for a permanent or blocked failure. */
+  lastError?: string | null;
+  /** Permanent failures stop automatic retries until manually retried or discarded. */
+  permanent?: boolean;
+  /** Viewer who queued the check; legacy jobs without it rely on server ownership. */
+  ownerId?: string | null;
   updatedAt?: number;
 }
 
@@ -166,9 +172,19 @@ export function normalizeRecording(
   };
 }
 
+export const STORAGE_BLOCKED_MESSAGE =
+  "Another Snag tab is using an older version of browser storage. Close other Snag tabs and try again.";
+
 function open(): Promise<IDBDatabase> {
-  opened ??= new Promise((resolve, reject) => {
+  if (opened) return opened;
+  let blocked = false;
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open("snag", DATABASE_VERSION);
+    request.onblocked = () => {
+      blocked = true;
+      if (opened === promise) opened = undefined;
+      reject(Object.assign(new Error(STORAGE_BLOCKED_MESSAGE), { name: "DatabaseBlockedError" }));
+    };
     request.onupgradeneeded = (event) => {
       const db = request.result;
       const tx = request.transaction;
@@ -237,13 +253,29 @@ function open(): Promise<IDBDatabase> {
         };
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      const database = request.result;
+      if (blocked) {
+        database.close();
+        return;
+      }
+      // Let another tab's upgrade proceed instead of blocking it forever.
+      database.onversionchange = () => {
+        database.close();
+        if (opened === promise) opened = undefined;
+      };
+      resolve(database);
+    };
     request.onerror = () => {
-      opened = undefined;
-      reject(request.error ?? new Error("Browser storage is unavailable"));
+      if (opened === promise) opened = undefined;
+      if (!blocked) reject(request.error ?? new Error("Browser storage is unavailable"));
     };
   });
-  return opened;
+  promise.catch(() => {
+    if (opened === promise) opened = undefined;
+  });
+  opened = promise;
+  return promise;
 }
 
 /** Closes the cached connection (used by tests). */
@@ -454,6 +486,7 @@ export async function saveJob(job: AiJob): Promise<AiJob> {
         jobId: job.jobId ?? newId(),
         seq,
         attempts: job.attempts ?? 0,
+        ownerId: job.ownerId !== undefined ? job.ownerId : (readCachedViewer()?.userId ?? null),
         updatedAt: now,
       };
       const putRequest = jobs.put(record);
@@ -622,6 +655,11 @@ export async function pendingAnsweredQuestionIds(sessionId: string): Promise<Set
     if (typeof questionId === "string") ids.add(questionId);
   }
   return ids;
+}
+
+export async function hasPendingQuestionAnswers(sessionId: string): Promise<boolean> {
+  const items = await listOutbox(sessionId);
+  return items.some((item) => item.kind === "question.answer");
 }
 
 /* ---------- persisted summary request key ---------- */

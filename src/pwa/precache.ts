@@ -51,9 +51,11 @@ export function shortHash(value: string): string {
 }
 
 /**
- * Version cache names start with a UTC timestamp so prefixes sort chronologically
- * (the activate handler keeps the current and the most recent previous cache), and
- * end with a content hash so identical builds on redeploy reuse their cache.
+ * Version cache names start with a UTC timestamp of the build so prefixes sort
+ * chronologically (the activate handler keeps the current and the most recent
+ * previous cache), and end with a content hash identifying the precached files.
+ * Every build gets a fresh timestamp, so a redeploy (even with identical content)
+ * creates a new version and activates its precache.
  */
 export function createCacheVersion(urls: readonly string[], now: number): string {
   const date = new Date(now);

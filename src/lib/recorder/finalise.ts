@@ -51,7 +51,11 @@ async function backupPieces(sessionId: string): Promise<Blob[]> {
   const pieces: Blob[] = [];
   for (const path of await listFiles(sessionId, "parts")) {
     const response = await fetch(`/api/files/${path}`, { credentials: "same-origin" });
-    if (!response.ok) throw new Error("A saved piece of the recording is missing");
+    if (!response.ok) {
+      throw Object.assign(new Error("A saved piece of the recording is missing"), {
+        status: response.status,
+      });
+    }
     pieces.push(await response.blob());
   }
   return pieces;
@@ -116,14 +120,19 @@ export async function finaliseRecording(
 }
 
 async function cleanupAfterReady(sessionId: string): Promise<void> {
+  // Clean up server parts before dropping the local record: if the server cleanup
+  // fails due to a network/auth error, the lingering local record retries it.
+  let serverCleaned = true;
+  try {
+    await removeFiles(sessionId, await listFiles(sessionId, "parts"));
+  } catch (error) {
+    serverCleaned = false;
+    console.error("The backup pieces could not be cleaned up after saving", error);
+  }
+  if (!serverCleaned) return;
   try {
     await clearRecording(sessionId);
   } catch (error) {
     console.error("The local copy could not be cleaned up after saving", error);
-  }
-  try {
-    await removeFiles(sessionId, await listFiles(sessionId, "parts"));
-  } catch (error) {
-    console.error("The backup pieces could not be cleaned up after saving", error);
   }
 }

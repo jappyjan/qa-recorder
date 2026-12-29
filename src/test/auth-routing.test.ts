@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { decideAuthenticatedRoute, decideAuthRoute, decideIndexRoute } from "@/lib/auth-routing";
-import { normalizeAuthSearch } from "@/lib/auth-search";
+import { normalizeAuthSearch, signInNotice } from "@/lib/auth-search";
 import type { ViewerResolution } from "@/lib/viewer-resolver";
 
 const VIEWER = { userId: "user-1", email: "qa@example.com" };
@@ -89,5 +89,16 @@ describe("auth route decisions", () => {
       offline: true,
     });
     expect(normalizeAuthSearch({ expired: "false", offline: "0" })).toEqual({});
+  });
+
+  it("ignores the stale offline notice once the browser is back online", () => {
+    expect(signInNotice({ online: false, offline: true })).toBe(
+      "You're offline. Connect to the internet to sign in.",
+    );
+    expect(signInNotice({ online: true, offline: true })).toBeNull();
+    expect(signInNotice({ online: true, expired: true })).toBe(
+      "Your session ended. Sign in again to keep syncing.",
+    );
+    expect(signInNotice({ online: true })).toBeNull();
   });
 });

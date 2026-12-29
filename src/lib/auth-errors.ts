@@ -28,7 +28,7 @@ export function isUnauthorizedError(error: unknown): boolean {
     typeof error === "object" && error !== null && "message" in error
       ? String((error as { message?: unknown }).message ?? "").trim()
       : "";
-  return /^(unauthorized|not signed in)$/i.test(message);
+  return /^(unauthorized|not signed in|sign in again.*)$/i.test(message);
 }
 
 /** Tells the app-wide auth watcher that the server rejected the current session. */

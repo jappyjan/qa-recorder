@@ -13,7 +13,7 @@ vi.mock("@/lib/session.functions", () => server);
 vi.mock("@/lib/ai.functions", () => ai);
 vi.mock("@/lib/recorder/finalise", () => finalise);
 
-import { OWNER_MISMATCH_ERROR, flushOutbox } from "@/lib/recorder/outbox";
+import { OWNER_MISMATCH_ERROR, flushOutbox, nextOutboxAttemptAt } from "@/lib/recorder/outbox";
 import {
   closeLocalStore,
   enqueueOutbox,
@@ -103,20 +103,33 @@ describe("local work ownership", () => {
       kind: "session.create",
       payload: { title: "Offline recording" },
     });
-    const [queued] = await listOutbox(SESSION);
-    expect(queued?.ownerId).toBe("user-a");
+    await enqueueOutbox({ sessionId: SESSION, kind: "marker.add", payload: { atMs: 250 } });
+    await enqueueOutbox({
+      sessionId: SESSION,
+      kind: "question.answer",
+      idempotencyKey: "33333333-3333-4333-8333-333333333333",
+      payload: { questionId: "44444444-4444-4444-8444-444444444444", verdict: "yes" },
+    });
+    const queued = await listOutbox(SESSION);
+    expect(queued).toHaveLength(3);
+    expect(queued.every((item) => item.ownerId === "user-a")).toBe(true);
 
     server.createSession.mockResolvedValue({ id: SESSION });
     writeCachedViewer({ userId: "user-b", email: "b@example.com" }, storage, Date.now());
     await flushOutbox();
     expect(server.createSession).not.toHaveBeenCalled();
-    const [paused] = await listOutbox(SESSION);
-    expect(paused).toMatchObject({
-      state: "pending",
-      errorKind: "owner",
-      lastError: OWNER_MISMATCH_ERROR,
-      ownerId: "user-a",
-    });
+    const paused = await listOutbox(SESSION);
+    // Every item in the session is annotated as owner-paused, not just the first.
+    expect(paused).toHaveLength(3);
+    for (const item of paused) {
+      expect(item).toMatchObject({
+        state: "pending",
+        errorKind: "owner",
+        lastError: OWNER_MISMATCH_ERROR,
+        ownerId: "user-a",
+      });
+    }
+    expect(paused.every((item) => nextOutboxAttemptAt(paused) === null)).toBe(true);
 
     writeCachedViewer({ userId: "user-a", email: "a@example.com" }, storage, Date.now());
     await flushOutbox();

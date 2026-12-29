@@ -998,7 +998,11 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         cropRegion: null,
         clientKey: rollbackKey,
       });
-      expect(failed).toEqual({ ok: false, problem: "failed" });
+      expect(failed).toEqual({
+        ok: false,
+        problem: "permanent",
+        detail: "This check has invalid data and could not be saved.",
+      });
       expect((await data.getSessionBundle(USER_A, rollbackSession))?.issues).toHaveLength(0);
       const stillOpen = await sql<{ status: string; answer: string; issue_id: string | null }[]>`
         SELECT status, answer, issue_id FROM questions WHERE id = ${rollbackQuestion}::uuid
@@ -1161,6 +1165,204 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
     }
   });
 
+  it("records AI usage on the transaction connection so five concurrent answers cannot deadlock the pool", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const sql = await getSql();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let sameCalls = 0;
+    const gate = deferred<void>();
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const href = String(url);
+      if (!href.endsWith("/chat/completions")) throw new Error(`unexpected fetch ${href}`);
+      if (systemOf(init) !== SAME_PROMPT) throw new Error("unexpected prompt");
+      sameCalls++;
+      if (sameCalls === 5) gate.resolve();
+      await gate.promise;
+      return chatReply({ same_as: "I1" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { answerQuestionForUser } = await import("@/lib/ai.server");
+      const validCandidate = {
+        title: "Broken button",
+        description: "details",
+        type: "functional",
+        severity: "high",
+        confidence: 0.5,
+        source: "picture",
+        quote: "q",
+      };
+      const cases: { sessionId: string; issueId: string; questionId: string }[] = [];
+      for (let index = 0; index < 5; index++) {
+        const sessionId = await data.createSessionRecord(USER_A, {
+          title: `Pool concurrency ${index}`,
+          brief: "",
+          language: "en",
+          surface: null,
+        });
+        const issue = await data.createIssueRecord(USER_A, {
+          sessionId,
+          title: "Broken button",
+          description: "details",
+          source: "picture",
+          severity: "high",
+          type: "functional",
+          atMs: 100,
+        });
+        const rows = await sql<{ id: string }[]>`
+          INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+          VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(validCandidate as never)}, 100, NULL, NULL)
+          RETURNING id
+        `;
+        cases.push({ sessionId, issueId: issue.id, questionId: rows[0]!.id });
+      }
+
+      const pending = cases.map((entry) => answerQuestionForUser(USER_A, entry.questionId, "yes"));
+      await waitFor(() => sameCalls === 5, 3000);
+      gate.resolve();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const results = await Promise.race([
+        Promise.all(pending),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("deadlocked: concurrent answers did not finish")),
+            6000,
+          );
+        }),
+      ]).finally(() => clearTimeout(timer));
+      expect(results).toHaveLength(5);
+      for (let index = 0; index < cases.length; index++) {
+        const entry = cases[index]!;
+        expect(results[index]).toMatchObject({
+          questionId: entry.questionId,
+          status: "yes",
+          issueId: entry.issueId,
+          replayed: false,
+        });
+        const session = await data.getSession(USER_A, entry.sessionId);
+        expect(session?.ai_checks).toBe(1);
+        expect(session?.ai_cost_usd ?? 0).toBeGreaterThan(0);
+      }
+    } finally {
+      errorSpy.mockRestore();
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("rolls back AI usage with the answer transaction when a later step fails", async () => {
+    process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
+    const sql = await getSql();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const validCandidate = {
+      title: "Broken button",
+      description: "details",
+      type: "functional",
+      severity: "high",
+      confidence: 0.5,
+      source: "picture",
+      quote: "q",
+    };
+    let deleted = false;
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      if (!String(url).endsWith("/chat/completions")) throw new Error("unexpected fetch");
+      if (systemOf(init) !== SAME_PROMPT) throw new Error("unexpected prompt");
+      if (!deleted) {
+        deleted = true;
+        // Delete the matched issue after the transaction read it but before it writes a sighting.
+        await sql`DELETE FROM issues WHERE session_id = ${sessionId}::uuid`;
+      }
+      return chatReply({ same_as: "I1" });
+    });
+    const sessionId = await data.createSessionRecord(USER_A, {
+      title: "Usage rollback",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    await data.createIssueRecord(USER_A, {
+      sessionId,
+      title: "Broken button",
+      description: "details",
+      source: "picture",
+      severity: "high",
+      type: "functional",
+      atMs: 100,
+    });
+    const rows = await sql<{ id: string }[]>`
+      INSERT INTO questions (session_id, question, candidate, at_ms, region, screenshot_path)
+      VALUES (${sessionId}::uuid, 'Is this broken?', ${sql.json(validCandidate as never)}, 100, NULL, NULL)
+      RETURNING id
+    `;
+    const questionId = rows[0]!.id;
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { answerQuestionForUser } = await import("@/lib/ai.server");
+      await expect(answerQuestionForUser(USER_A, questionId, "yes")).rejects.toThrow(
+        /Issue not found/,
+      );
+      const session = await data.getSession(USER_A, sessionId);
+      expect(session?.ai_checks).toBe(0);
+      expect(session?.ai_cost_usd).toBe(0);
+      const question = await sql<{ status: string; answer: string; issue_id: string | null }[]>`
+        SELECT status, answer, issue_id FROM questions WHERE id = ${questionId}::uuid
+      `;
+      expect(question[0]).toEqual({ status: "open", answer: "", issue_id: null });
+    } finally {
+      errorSpy.mockRestore();
+      vi.unstubAllGlobals();
+      delete process.env["DEEPSEEK_API_KEY"];
+    }
+  });
+
+  it("binds AI request complete/release to the claim token across stale takeovers", async () => {
+    const sql = await getSql();
+    const sessionId = await data.createSessionRecord(USER_A, {
+      title: "Claim token",
+      brief: "",
+      language: "en",
+      surface: null,
+    });
+    const key = randomUUID();
+    const first = await data.claimAiRequest(USER_A, sessionId, "summary", key);
+    expect(first.state).toBe("claimed");
+    if (first.state !== "claimed") throw new Error("expected first claim");
+    await sql`
+      UPDATE ai_requests SET started_at = now() - interval '16 minutes'
+      WHERE session_id = ${sessionId}::uuid AND client_key = ${key}::uuid
+    `;
+    const second = await data.claimAiRequest(USER_A, sessionId, "summary", key);
+    expect(second.state).toBe("claimed");
+    if (second.state !== "claimed") throw new Error("expected stale takeover");
+    expect(second.token).not.toBe(first.token);
+
+    // The old worker cannot complete or release the newer worker's claim.
+    await expect(
+      data.completeAiRequest(USER_A, sessionId, "summary", key, { summary: "old" }, first.token),
+    ).rejects.toThrow(/no longer running/);
+    await data.releaseAiRequest(USER_A, sessionId, "summary", key, first.token);
+    const stillRunning = await sql<{ status: string; claim_token: string }[]>`
+      SELECT status, claim_token FROM ai_requests
+      WHERE session_id = ${sessionId}::uuid AND client_key = ${key}::uuid
+    `;
+    expect(stillRunning).toHaveLength(1);
+    expect(stillRunning[0]?.status).toBe("running");
+    expect(stillRunning[0]?.claim_token).toBe(second.token);
+
+    await data.completeAiRequest(
+      USER_A,
+      sessionId,
+      "summary",
+      key,
+      { summary: "new" },
+      second.token,
+    );
+    expect(await data.claimAiRequest(USER_A, sessionId, "summary", key)).toEqual({
+      state: "done",
+      result: { summary: "new" },
+    });
+  });
+
   it("replays summaries, serializes claims, rolls back merges/summary and releases failed claims", async () => {
     process.env["DEEPSEEK_API_KEY"] = "integration-test-key";
     const sql = await getSql();
@@ -1290,7 +1492,8 @@ run("Postgres data layer (TEST_DATABASE_URL)", () => {
         };
         expect(await summariseForUser(USER_A, rollbackSetup.sessionId, rollbackKey)).toEqual({
           ok: false,
-          problem: "failed",
+          problem: "permanent",
+          detail: "The summary could not be saved.",
         });
         expect((await data.getSession(USER_A, rollbackSetup.sessionId))?.summary).toBeNull();
         const afterRollback = await data.getSessionBundle(USER_A, rollbackSetup.sessionId);

@@ -1,8 +1,12 @@
-import { checkMoment, transcribeSpeech, type AiProblem } from "../ai.functions";
+import { checkMoment, transcribeSpeech } from "../ai.functions";
+import { classifyAiError, type AiProblem } from "../ai-problems";
+import { notifyAuthExpired } from "../auth-errors";
+import { readCachedViewer } from "../viewer-cache";
 import {
   countJobs,
   deleteJob,
   getRecording,
+  hasPendingQuestionAnswers,
   hasPendingSessionCreate,
   listJobs,
   saveJob,
@@ -10,9 +14,12 @@ import {
 } from "./local-store";
 import { aiLockName, withExclusiveLock } from "./locks";
 
+const isOnline = () => (typeof navigator === "undefined" ? true : navigator.onLine !== false);
+
 /**
- * AI work waits until the session exists on the server and, for a stopped
- * recording, until finalise has uploaded the media first.
+ * AI work waits until the session exists on the server, pending question answers
+ * have been flushed (so a settled question is not overwritten/discarded) and, for a
+ * stopped recording, until finalise has uploaded the media first.
  */
 export async function aiJobsBlocked(sessionId: string): Promise<boolean> {
   try {
@@ -21,16 +28,31 @@ export async function aiJobsBlocked(sessionId: string): Promise<boolean> {
       if (recording.sessionCreated === false) return true;
       if (recording.state !== "recording" && recording.state !== "paused") return true;
     }
-    return await hasPendingSessionCreate(sessionId);
+    if (await hasPendingSessionCreate(sessionId)) return true;
+    if (await hasPendingQuestionAnswers(sessionId)) return true;
+    return false;
   } catch {
     return false;
   }
 }
 
+export function jobOwnerMismatch(
+  job: Pick<AiJob, "ownerId">,
+  currentUserId: string | null = readCachedViewer()?.userId ?? null,
+): boolean {
+  return Boolean(job.ownerId && currentUserId && job.ownerId !== currentUserId);
+}
+
+export interface JobRunResult {
+  problem: AiProblem | null;
+  detail?: string;
+  /** A thrown network/offline failure rather than an explicit server answer. */
+  transport?: boolean;
+}
+
 /** Runs one check and returns what went wrong, or null when it is done. */
-async function runJob(job: AiJob): Promise<AiProblem | null> {
+async function runJob(job: AiJob): Promise<JobRunResult> {
   try {
-    if (await aiJobsBlocked(job.sessionId)) return "failed";
     if (job.kind === "speech" && !job.transcribed) {
       const form = new FormData();
       form.set("sessionId", job.sessionId);
@@ -39,11 +61,14 @@ async function runJob(job: AiJob): Promise<AiProblem | null> {
       form.set("audio", job.audio, "speech.wav");
       if (job.jobId) form.set("clientKey", job.jobId);
       const result = await transcribeSpeech({ data: form });
-      if (!result.ok) return result.problem;
+      if (!result.ok) {
+        if (result.problem === "auth") notifyAuthExpired();
+        return { problem: result.problem, ...(result.detail ? { detail: result.detail } : {}) };
+      }
       job.transcribed = true;
       // Remember the transcript part right away so a retry does not transcribe it twice.
       if (job.id !== undefined) await saveJob(job);
-      if (!result.text) return null;
+      if (!result.text) return { problem: null };
     }
     const form = new FormData();
     form.set("sessionId", job.sessionId);
@@ -56,16 +81,27 @@ async function runJob(job: AiJob): Promise<AiProblem | null> {
     }
     if (job.jobId) form.set("clientKey", job.jobId);
     const result = await checkMoment({ data: form });
-    return result.ok ? null : result.problem;
+    if (!result.ok) {
+      if (result.problem === "auth") notifyAuthExpired();
+      return { problem: result.problem, ...(result.detail ? { detail: result.detail } : {}) };
+    }
+    return { problem: null };
   } catch (error) {
     console.error("AI check could not be sent", error);
-    return "failed";
+    const classified = classifyAiError(error);
+    if (classified.problem === "auth") notifyAuthExpired();
+    return {
+      problem: classified.problem,
+      ...(classified.detail ? { detail: classified.detail } : {}),
+      transport: classified.transport,
+    };
   }
 }
 
 /** How long to wait before trying again after `failures` problems in a row. */
 export function retryDelay(problem: AiProblem, failures: number): number {
   if (problem === "key" || problem === "balance") return 60_000;
+  if (problem === "permanent" || problem === "auth" || problem === "owner") return 60_000;
   return Math.min(30_000, 3000 * 2 ** (failures - 1));
 }
 
@@ -111,6 +147,11 @@ export class AiPipeline {
     return step;
   }
 
+  /** Resumes waiting work immediately (e.g. after a pending answer was flushed). */
+  resume(): void {
+    this.retryNow();
+  }
+
   /** Finishes what is running and stops retrying; the caller takes over what is still waiting. */
   async finish(): Promise<void> {
     this.stopped = true;
@@ -146,24 +187,34 @@ export class AiPipeline {
   }
 
   private async process(job: AiJob): Promise<void> {
+    if (this.stopped) return;
     if (Date.now() < this.restUntil) return; // Already persisted; catchUp will pick it up.
+    if (jobOwnerMismatch(job)) {
+      this.problem = "owner";
+      this.onProblem("owner");
+      this.onDone();
+      return;
+    }
     if (await aiJobsBlocked(job.sessionId)) {
       this.rest(job.sessionId, null);
       this.onDone();
       return;
     }
     const outcome = await withExclusiveLock(aiLockName(job.sessionId), async () => {
-      const problem = await runJob(job);
-      if (problem) {
+      const result = await runJob(job);
+      if (result.problem) {
+        const attempts = (job.attempts ?? 0) + 1;
         await saveJob({
           ...job,
-          attempts: (job.attempts ?? 0) + 1,
-          lastProblem: problem,
+          attempts,
+          lastProblem: result.problem,
+          lastError: result.detail ?? null,
+          ...(result.problem === "permanent" ? { permanent: true } : {}),
         });
       } else if (job.id !== undefined) {
         await deleteJob(job.id);
       }
-      return problem;
+      return result;
     });
     if (!outcome.acquired) {
       // Another tab is running checks for this session; the job stays stored for later.
@@ -171,7 +222,20 @@ export class AiPipeline {
       this.onDone();
       return;
     }
-    if (outcome.value) this.rest(job.sessionId, outcome.value);
+    const result = outcome.value;
+    if (result.problem === "permanent") {
+      this.problem = "permanent";
+      this.onProblem("permanent");
+      this.onDone();
+      return;
+    }
+    if (result.problem === "auth") {
+      this.problem = "auth";
+      this.onProblem("auth");
+      this.onDone();
+      return;
+    }
+    if (result.problem) this.rest(job.sessionId, result.problem);
     else this.recovered();
     this.onDone();
   }
@@ -184,6 +248,7 @@ export class AiPipeline {
     this.restUntil = Date.now() + delay;
     if (problem) this.onProblem(problem);
     clearTimeout(this.retry);
+    if (!isOnline()) return; // The online listener resumes; never loop while offline.
     this.retry = setTimeout(() => {
       if (this.stopped) return;
       this.queue = this.queue.then(() => this.catchUp(sessionId)).catch(reportQueueError);
@@ -193,10 +258,21 @@ export class AiPipeline {
   private async catchUp(sessionId: string) {
     if (this.stopped) return;
     this.restUntil = 0;
-    const { left, problem, busy, waiting } = await runWaitingJobs(sessionId, this.onDone);
-    if (left === 0) this.recovered();
-    else if (problem) this.rest(sessionId, problem);
-    else if (busy || waiting) this.rest(sessionId, null);
+    const result = await runWaitingJobs(sessionId, this.onDone);
+    if (result.left === 0) this.recovered();
+    else if (result.problem === "permanent" || result.problem === "auth") {
+      this.problem = result.problem;
+      this.onProblem(result.problem);
+      clearTimeout(this.retry);
+    } else if (result.offline || result.owner) {
+      if (result.owner) {
+        this.problem = "owner";
+        this.onProblem("owner");
+      }
+      clearTimeout(this.retry);
+    } else if (result.problem) this.rest(sessionId, result.problem);
+    else if (result.busy || result.waiting) this.rest(sessionId, null);
+    else if (result.retryable > 0) this.rest(sessionId, null);
     else this.recovered();
     this.onDone();
   }
@@ -211,6 +287,21 @@ export class AiPipeline {
 
 const reportQueueError = (error: unknown) => console.error("An AI check could not be kept", error);
 
+export interface WaitingJobsResult {
+  left: number;
+  problem: AiProblem | null;
+  detail?: string;
+  busy?: boolean;
+  waiting?: boolean;
+  offline?: boolean;
+  owner?: boolean;
+  auth?: boolean;
+  /** Remaining jobs that are eligible for automatic retry. */
+  retryable: number;
+  /** Remaining jobs marked permanently failed. */
+  permanent?: number;
+}
+
 /**
  * Retries stored checks once and returns how many are still waiting.
  * Guarded by a per-session lock so two tabs never run the same job.
@@ -218,40 +309,166 @@ const reportQueueError = (error: unknown) => console.error("An AI check could no
 export async function runWaitingJobs(
   sessionId: string,
   onProgress: (left: number) => void = () => undefined,
-): Promise<{ left: number; problem: AiProblem | null; busy?: boolean; waiting?: boolean }> {
-  if (await aiJobsBlocked(sessionId)) {
+): Promise<WaitingJobsResult> {
+  if (!isOnline()) {
     return {
       left: await countJobs(sessionId).catch(() => 0),
       problem: null,
+      offline: true,
+      retryable: 0,
+    };
+  }
+  if (await aiJobsBlocked(sessionId)) {
+    const left = await countJobs(sessionId).catch(() => 0);
+    return {
+      left,
+      problem: null,
       busy: false,
       waiting: true,
+      retryable: left,
     };
   }
   const locked = await withExclusiveLock(aiLockName(sessionId), async () => {
     const jobs = await listJobs(sessionId);
     let lastProblem: AiProblem | null = null;
+    let detail: string | undefined;
+    let offline = false;
+    let owner = false;
+    let auth = false;
     for (const job of jobs) {
       onProgress(await countJobs(sessionId));
-      const problem = await runJob(job);
-      if (!problem) {
+      if (jobOwnerMismatch(job)) {
+        owner = true;
+        continue;
+      }
+      if (job.permanent) {
+        if (!lastProblem) {
+          lastProblem = "permanent";
+          detail = job.lastError ?? undefined;
+        }
+        continue;
+      }
+      if (!isOnline()) {
+        offline = true;
+        break;
+      }
+      const result = await runJob(job);
+      if (!result.problem) {
         if (job.id !== undefined) await deleteJob(job.id);
         continue;
       }
+      const attempts = (job.attempts ?? 0) + 1;
+      if (result.problem === "permanent") {
+        await saveJob({
+          ...job,
+          attempts,
+          lastProblem: "permanent",
+          lastError: result.detail ?? null,
+          permanent: true,
+        });
+        lastProblem = "permanent";
+        detail = result.detail ?? detail;
+        // A bad job must not hold up the checks behind it.
+        continue;
+      }
+      if (result.problem === "auth") {
+        await saveJob({
+          ...job,
+          attempts,
+          lastProblem: "auth",
+          lastError: result.detail ?? null,
+        });
+        lastProblem = "auth";
+        detail = result.detail ?? detail;
+        auth = true;
+        break;
+      }
+      if (result.transport) {
+        await saveJob({ ...job, attempts, lastProblem: "failed" });
+        lastProblem = "failed";
+        // An outage stops the queue: later jobs keep their ordering and attempts.
+        break;
+      }
       await saveJob({
         ...job,
-        attempts: (job.attempts ?? 0) + 1,
-        lastProblem: problem,
+        attempts,
+        lastProblem: result.problem,
+        lastError: result.detail ?? null,
       });
-      lastProblem = problem;
-      // One unusable answer must not hold up the checks behind it; an outage stops them all.
-      if (problem !== "failed") break;
+      lastProblem = result.problem;
+      detail = result.detail ?? detail;
+      // One unusable answer ("failed") must not hold up the checks behind it; other
+      // problems (busy/key/balance) affect every job, so stop the queue.
+      if (result.problem !== "failed") break;
     }
-    return { left: await countJobs(sessionId), problem: lastProblem };
+    const remaining = await listJobs(sessionId);
+    const retryable =
+      offline || auth || owner
+        ? 0
+        : remaining.filter((job) => !job.permanent && !jobOwnerMismatch(job)).length;
+    return {
+      left: remaining.length,
+      problem: lastProblem,
+      ...(detail ? { detail } : {}),
+      ...(offline ? { offline: true } : {}),
+      ...(owner ? { owner: true } : {}),
+      ...(auth ? { auth: true } : {}),
+      retryable,
+      permanent: remaining.filter((job) => job.permanent).length,
+    };
   });
   if (!locked.acquired) {
-    return { left: await countJobs(sessionId).catch(() => 0), problem: null, busy: true };
+    return {
+      left: await countJobs(sessionId).catch(() => 0),
+      problem: null,
+      busy: true,
+      retryable: 0,
+    };
   }
   return locked.value;
+}
+
+/** Resets permanent/auth failure markers so a manual retry reuses the same job key. */
+export async function resetAiJobsForRetry(sessionId: string): Promise<void> {
+  for (const job of await listJobs(sessionId)) {
+    if (!job.permanent && !job.lastProblem) continue;
+    await saveJob({
+      ...job,
+      permanent: false,
+      lastProblem: undefined,
+      lastError: null,
+      attempts: 0,
+    });
+  }
+}
+
+/** Discards permanently failed checks so they no longer wait for or block summarising. */
+export async function discardFailedAiJobs(sessionId: string): Promise<number> {
+  let discarded = 0;
+  for (const job of await listJobs(sessionId)) {
+    if (!job.permanent) continue;
+    if (job.id !== undefined) await deleteJob(job.id);
+    discarded++;
+  }
+  return discarded;
+}
+
+export async function jobStatus(sessionId: string): Promise<{
+  total: number;
+  permanent: number;
+  detail: string | null;
+  owner: boolean;
+  auth: boolean;
+}> {
+  const jobs = await listJobs(sessionId);
+  const current = readCachedViewer()?.userId ?? null;
+  return {
+    total: jobs.length,
+    permanent: jobs.filter((job) => job.permanent).length,
+    detail: jobs.find((job) => job.permanent && job.lastError)?.lastError ?? null,
+    owner: jobs.some((job) => jobOwnerMismatch(job, current)),
+    auth: jobs.some((job) => !job.permanent && job.lastProblem === "auth"),
+  };
 }
 
 export const PROBLEM_TEXT: Record<AiProblem, string> = {
@@ -259,4 +476,8 @@ export const PROBLEM_TEXT: Record<AiProblem, string> = {
   balance: "Your DeepSeek balance is used up. Recording continues; the checks can run later.",
   busy: "DeepSeek is busy. Recording continues and the checks are tried again shortly.",
   failed: "A check didn't go through. Recording continues and it is tried again shortly.",
+  permanent: "A check can't be processed and won't retry automatically. Retry it or discard it.",
+  auth: "Sign in again to sync the AI checks. Everything recorded stays in this browser.",
+  owner:
+    "Saved under another account. Sign in with the account that saved this to run these AI checks.",
 };

@@ -114,7 +114,14 @@ export async function takeSessionOwnership(sessionId: string): Promise<SessionOw
       await lockPromise.catch(() => undefined);
       return null;
     }
-    await takeRecordingLease(sessionId, TAB_ID);
+    try {
+      await takeRecordingLease(sessionId, TAB_ID);
+    } catch (error) {
+      // Never leave the granted Web Lock held when the lease write fails.
+      finish();
+      await lockPromise.catch(() => undefined);
+      throw error;
+    }
     const stopHeartbeat = startRecordingHeartbeat(sessionId);
     return {
       release: async () => {
@@ -127,7 +134,12 @@ export async function takeSessionOwnership(sessionId: string): Promise<SessionOw
   }
 
   if (!(await claimLockLease(name, TAB_ID))) return null;
-  await takeRecordingLease(sessionId, TAB_ID);
+  try {
+    await takeRecordingLease(sessionId, TAB_ID);
+  } catch (error) {
+    await releaseLockLease(name, TAB_ID).catch(() => undefined);
+    throw error;
+  }
   const timer = setInterval(() => {
     void refreshLockLease(name, TAB_ID).catch(() => undefined);
     void refreshRecordingLease(sessionId, TAB_ID).catch(() => undefined);

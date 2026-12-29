@@ -37,7 +37,7 @@ import {
   type Question,
   type Region,
 } from "@/lib/domain";
-import { PROBLEM_TEXT } from "@/lib/recorder/ai-pipeline";
+import { PROBLEM_TEXT, discardFailedAiJobs, resetAiJobsForRetry } from "@/lib/recorder/ai-pipeline";
 import { createAiJobResumer, type AiJobResumer } from "@/lib/recorder/ai-resume";
 import { clearSummaryKey, countJobs, getOrCreateSummaryKey } from "@/lib/recorder/local-store";
 import { useRecovery } from "@/lib/recorder/use-recovery";
@@ -487,6 +487,8 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
   });
   const [left, setLeft] = useState<number | null>(null);
   const [problem, setProblem] = useState<AiProblem | null>(null);
+  const [detail, setDetail] = useState<string | null>(null);
+  const [permanent, setPermanent] = useState(0);
   const resumer = useRef<AiJobResumer | null>(null);
   const summarised = useRef(false);
   const active = count > 0;
@@ -496,10 +498,14 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
     summarised.current = false;
     setLeft(null);
     setProblem(null);
+    setDetail(null);
+    setPermanent(0);
     const runner = createAiJobResumer(sessionId, {
       onProgress: (remaining) => setLeft(remaining),
       onState: (state) => {
         setProblem(state.problem);
+        setDetail(state.detail ?? null);
+        setPermanent(state.permanent ?? 0);
         setLeft(state.left > 0 ? state.left : null);
       },
       onFinished: async () => {
@@ -529,13 +535,27 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
 
   if (count === 0) return null;
   const waiting = left === null;
-  const detail = !online
+  const message = !online
     ? "Waiting for a connection. The checks resume automatically when you are back online."
     : problem
-      ? PROBLEM_TEXT[problem]
+      ? `${PROBLEM_TEXT[problem]}${detail ? ` ${detail}` : ""}`
       : waiting
         ? "This will try again on its own."
         : "Keep this page open; the checks retry automatically.";
+  async function retryNow() {
+    await resetAiJobsForRetry(sessionId).catch(() => undefined);
+    setPermanent(0);
+    setDetail(null);
+    setProblem(null);
+    await resumer.current?.kick().catch(() => setLeft(null));
+  }
+  async function discardFailed() {
+    await discardFailedAiJobs(sessionId);
+    setPermanent(0);
+    setDetail(null);
+    setProblem(null);
+    await Promise.all([refetch(), onDone()]).catch(() => undefined);
+  }
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-accent px-4 py-3">
       <div>
@@ -544,17 +564,25 @@ function WaitingChecks({ sessionId, onDone }: { sessionId: string; onDone: () =>
             ? `${count} AI ${count === 1 ? "check" : "checks"} waiting to run.`
             : `Finishing AI checks, ${left} to go…`}
         </p>
-        <p className="text-xs text-muted-foreground">{detail}</p>
+        <p className="text-xs text-muted-foreground">{message}</p>
       </div>
-      {waiting && (
-        <Button
-          size="sm"
-          disabled={!online}
-          onClick={() => void resumer.current?.kick().catch(() => setLeft(null))}
-        >
-          Try again
-        </Button>
-      )}
+      <div className="flex items-center gap-2">
+        {(waiting || permanent > 0) && (
+          <Button
+            size="sm"
+            disabled={!online}
+            title={!online ? "Try again when you are back online" : undefined}
+            onClick={() => void retryNow()}
+          >
+            Try again
+          </Button>
+        )}
+        {permanent > 0 && (
+          <Button size="sm" variant="ghost" onClick={() => void discardFailed()}>
+            Discard
+          </Button>
+        )}
+      </div>
     </div>
   );
 }
