@@ -1,4 +1,5 @@
 /** Recording pieces, unfinished AI checks and leases, kept in this browser until safely stored. */
+import { readCachedViewer } from "../viewer-cache";
 import { newId } from "./id";
 
 export interface TrackInfo {
@@ -41,11 +42,13 @@ export interface LocalRecording {
    * before offline start existed; false until the `session.create` outbox item syncs.
    */
   sessionCreated?: boolean;
+  /** Viewer who started the recording; only the same account may sync it locally. */
+  ownerId?: string | null;
 }
 
 export type OutboxKind = "session.create" | "marker.add" | "question.answer";
 export type OutboxItemState = "pending" | "failed";
-export type OutboxErrorKind = "retryable" | "permanent" | "auth" | "blocked";
+export type OutboxErrorKind = "retryable" | "permanent" | "auth" | "blocked" | "owner";
 
 export interface OutboxItem {
   seq?: number;
@@ -59,6 +62,8 @@ export interface OutboxItem {
   state: OutboxItemState;
   lastError: string | null;
   errorKind: OutboxErrorKind | null;
+  /** Viewer who queued the change; only the same account may replay it. */
+  ownerId?: string | null;
 }
 
 export interface OutboxInput {
@@ -157,6 +162,7 @@ export function normalizeRecording(
     progress: input.progress ?? null,
     backupFailures: input.backupFailures ?? 0,
     sessionCreated: input.sessionCreated ?? true,
+    ownerId: input.ownerId ?? null,
   };
 }
 
@@ -528,6 +534,7 @@ export async function enqueueOutbox(input: OutboxInput): Promise<OutboxItem> {
         state: "pending",
         lastError: null,
         errorKind: null,
+        ownerId: readCachedViewer()?.userId ?? null,
       };
       const added = store.add(record);
       added.onsuccess = () => {

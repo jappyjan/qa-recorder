@@ -154,9 +154,12 @@ describe("recovery coordinator logic", () => {
       },
     );
     await scanPending("online");
-    await waitFor(async () => (await getRecording(E)) === undefined);
+    await waitFor(
+      async () =>
+        (await getRecording(E)) === undefined &&
+        !getRecoveryState().items.some((entry) => entry.sessionId === E),
+    );
     expect(finalise.finaliseRecording).toHaveBeenCalledTimes(2);
-    expect(getRecoveryState().items.some((entry) => entry.sessionId === E)).toBe(false);
   });
 
   it("allows a manual retry after a non-network failure", async () => {

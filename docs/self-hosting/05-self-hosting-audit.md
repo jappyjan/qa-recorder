@@ -606,8 +606,9 @@ secrets logs users out and invalidates signed links.
 - `public/robots.txt:1-14` allows Googlebot, Bingbot, Twitterbot, Facebook and all user agents.
   Root metadata sets `robots: noindex` (`src/routes/__root.tsx:99`), but `robots.txt` invites
   crawling of routes/assets and contradicts the private-tool intent.
-- `src/routes/__root.tsx:106-111` preconnects to and loads Google Fonts (`fonts.googleapis.com`,
-  `fonts.gstatic.com`). No analytics or other third-party trackers were found in source.
+- `src/routes/__root.tsx` previously preconnected to and loaded Google Fonts from external hosts;
+  that was removed in Phase 3 and both font families are now self-hosted under `public/fonts/`.
+  No analytics or other third-party trackers were found in source.
 - `src/lib/report/pdf.ts:39-42` loads PDF fonts locally from `/fonts/...`; those are self-hosted.
 
 **Why it matters self-hosted**

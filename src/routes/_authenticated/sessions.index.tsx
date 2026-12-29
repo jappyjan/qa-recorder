@@ -1,7 +1,7 @@
 import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, useRouter, type ErrorComponentProps } from "@tanstack/react-router";
 import { Circle, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { z } from "zod";
 import { AppHeader } from "@/components/app-header";
@@ -38,7 +38,61 @@ export const Route = createFileRoute("/_authenticated/sessions/")({
   loader: ({ context, deps }) => context.queryClient.ensureQueryData(sessionsQuery(deps.page)),
   head: () => ({ meta: [{ title: "Sessions — Snag" }] }),
   component: Sessions,
+  errorComponent: SessionsError,
 });
+
+function SessionsError({ reset }: ErrorComponentProps) {
+  const router = useRouter();
+  const { online, items, outbox } = useRecovery();
+  const pending = items.length + outbox.length;
+  const wasOffline = useRef(!online);
+
+  useEffect(() => {
+    if (!online) {
+      wasOffline.current = true;
+      return;
+    }
+    if (wasOffline.current) {
+      wasOffline.current = false;
+      void router.invalidate();
+      reset();
+    }
+  }, [online, reset, router]);
+
+  return (
+    <>
+      <AppHeader />
+      <main className="mx-auto max-w-5xl px-4 py-16 sm:px-6">
+        <h1 className="text-3xl font-semibold tracking-tight">
+          {online ? "Your sessions couldn't load" : "Your sessions need a connection"}
+        </h1>
+        <p className="mt-3 max-w-xl text-muted-foreground">
+          {online
+            ? "The sessions list couldn't be loaded right now. Please try again."
+            : "You're offline, so saved sessions can't be loaded. Review is online-only."}
+        </p>
+        <p className="mt-2 max-w-xl text-sm text-muted-foreground">
+          Recordings, marks, answers and AI checks saved on this device are safe in this browser
+          {pending > 0 ? ` (${pending} ${pending === 1 ? "item" : "items"} pending)` : ""}. They
+          stay visible in the band above and sync automatically when you are online.
+        </p>
+        <div className="mt-6 flex flex-wrap gap-2">
+          <Button
+            onClick={() => {
+              void router.invalidate();
+              reset();
+            }}
+          >
+            Try again
+          </Button>
+          <Button asChild variant="outline">
+            <Link to="/record">New recording</Link>
+          </Button>
+        </div>
+      </main>
+    </>
+  );
+}
 
 type SessionRow = SessionSummary;
 

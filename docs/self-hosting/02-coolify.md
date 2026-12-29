@@ -169,6 +169,51 @@ Nothing else changes; it must match the Domains page and the OIDC callback regis
   (so a database outage marks `app` unhealthy); it falls back to `GET /` only on a 404 from an older
   build. Keep `/healthz` reachable from inside the container.
 
+## PWA, offline shell and cache headers
+
+- **No extra setup:** the manifest, icons, self-hosted WOFF2 fonts and generated `sw.js` are built
+  into `.output/public` by `bun run build` (custom Vite plugin `src/pwa/vite-plugin.ts`); the
+  Dockerfile, compose file and environment variables are unchanged. Keep the app at the **root of
+  an HTTPS hostname**: service workers and PWA installability require a secure context (localhost is
+  the only exception), and `/sw.js`, the manifest and icons use root-relative URLs.
+- **Headers served by the app:** `/sw.js` is sent with
+  `Cache-Control: no-cache, no-store, must-revalidate`, and `/manifest.webmanifest` with
+  `Cache-Control: no-cache` and `Content-Type: application/manifest+json` (Nitro `routeRules` in
+  `vite.config.ts`). Hashed `/assets/**` files remain long-lived immutable. If you put a CDN or
+  caching proxy in front of Coolify, do not override these two routes with long TTLs (or purge
+  `/sw.js` on deploy); browsers check the worker with `updateViaCache: "none"`.
+- **Deploy/update behaviour:** every deploy produces new hashed assets and a new worker cache
+  version. An already open tab keeps running the build it loaded and shows “A new version of Snag
+  is ready” with a manual **Reload to update** button (it never auto-reloads while recording).
+  Activating the new worker keeps the current and one previous version's caches and prunes older
+  `snag-*` caches automatically. In-flight local recordings/queued changes are in IndexedDB and are
+  unaffected by a redeploy.
+- **Offline behaviour (first online visit required):** after loading Snag once online, the service
+  worker precaches the app shell, hashed JS/CSS and fonts; reloading `/record` or `/sessions`
+  offline shows the app shell, offline banner and local pending recordings/outbox band. The shell
+  is a generic unauthenticated page; no API, TUS/file, server-function or private HTML response is
+  cached. Review pages and the sessions list are online-only and show a clear offline panel with
+  **Try again** / **New recording**.
+- **Offline auth and sign-out:** the last viewer `{userId, email, cachedAt}` is cached in
+  `localStorage` for UI only (30-day TTL, no tokens/cookies); the signed HttpOnly session cookie
+  stays authoritative on the server. A cached viewer lets the authenticated shell render offline
+  and shows local recovery/outbox work. If the server rejects the session on reconnect (or returns
+  401/403), the cached viewer and in-memory query cache are cleared and the app routes to
+  `/auth?expired=true`; local recordings and queued changes in IndexedDB are preserved. Signing out
+  clears the cached viewer immediately, POSTs `/auth/logout` best-effort and replays that logout
+  when back online (pending-logout flag). Local data stays in the browser and syncs after signing
+  back in as the **same account** (new local work stores its owner and pauses for a different
+  account).
+- **Background Sync:** in Chromium, the page registers the `snag-sync` tag when pending work
+  exists; the worker only wakes open tabs, and the page's existing recovery/outbox coordinators do
+  the upload/AI work (no worker-driven uploads or mutations). Safari/Firefox and unsupported
+  environments sync on next app open/online/visibility/30 s check or via **Sync now**. Nothing
+  uploads while all Snag tabs are closed; Periodic Sync is not implemented.
+- **Smoke test for offline:** after the normal sign-in smoke test, open `/sessions` online once,
+  then set the browser to Offline in DevTools and reload `/sessions` or `/record` — the app shell
+  and offline banner should appear (local pending work, if any, stays visible in the top band).
+  Reconnect and use **Sync now** or wait for the automatic sync.
+
 ## Data, volumes and backups
 
 Both data stores are compose volumes, so Coolify does not manage database backups for you — add a

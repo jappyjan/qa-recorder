@@ -1,6 +1,8 @@
 import { Link } from "@tanstack/react-router";
+import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
+import { useAuthUiState } from "@/lib/auth-state";
 import { formatTime } from "@/lib/domain";
 import type { OutboxItem } from "@/lib/recorder/local-store";
 import {
@@ -9,6 +11,7 @@ import {
   retryAiJobs,
   retryOutboxItem,
   retryRecording,
+  syncNow,
   type RecoveryItem,
 } from "@/lib/recorder/recovery";
 import { useRecovery } from "@/lib/recorder/use-recovery";
@@ -32,6 +35,9 @@ function outboxStatus(item: OutboxItem): string {
     return item.lastError ?? "Could not sync.";
   }
   if (item.errorKind === "auth") return "Sign in again to sync.";
+  if (item.errorKind === "owner") {
+    return item.lastError ?? "Saved under another account. Sign in with that account to sync.";
+  }
   if (item.errorKind === "retryable") {
     return `${item.lastError ?? "Waiting to retry"} — tries again automatically.`;
   }
@@ -130,10 +136,28 @@ function ItemActions({ item, online }: { item: RecoveryItem; online: boolean }) 
   );
 }
 
-/** App-wide band showing unfinished local recordings, uploads and waiting AI work. */
+/** App-wide status band: offline, pending counts, syncing, sign-in required and local work. */
 export function RecoveryCoordinator() {
   const state = useRecovery();
-  if (state.items.length === 0 && state.outbox.length === 0 && state.online) return null;
+  const auth = useAuthUiState();
+  const [syncingNow, setSyncingNow] = useState(false);
+  const pendingCount = state.items.length + state.outbox.length;
+  const uploading = state.items.some((item) => item.phase === "syncing");
+  const signInRequired =
+    auth.status === "signed-out" ||
+    state.outbox.some((item) => item.errorKind === "auth") ||
+    state.items.some((item) => item.phase === "failed" && /sign in again/i.test(item.message));
+
+  if (pendingCount === 0 && !signInRequired && state.online) return null;
+
+  async function sync() {
+    setSyncingNow(true);
+    try {
+      await syncNow();
+    } finally {
+      setSyncingNow(false);
+    }
+  }
 
   return (
     <section
@@ -141,6 +165,43 @@ export function RecoveryCoordinator() {
       className="border-b bg-accent/70 px-4 py-3 text-sm sm:px-6"
     >
       <div className="mx-auto flex max-w-5xl flex-col gap-2">
+        {(pendingCount > 0 || uploading) && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p role="status" className="text-xs font-medium">
+              {uploading
+                ? "Syncing…"
+                : `${pendingCount} ${pendingCount === 1 ? "item" : "items"} waiting to sync`}
+              {!state.online ? " · Offline" : ""}
+            </p>
+            {state.online && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={syncingNow || uploading}
+                onClick={() => void sync()}
+              >
+                {syncingNow ? "Syncing…" : "Sync now"}
+              </Button>
+            )}
+          </div>
+        )}
+        {signInRequired && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-background px-3 py-2"
+          >
+            <p className="min-w-0 flex-1">
+              {state.online
+                ? "Your session has ended. Sign in again to sync. Everything saved on this device stays in this browser."
+                : "Sign in again when you are back online to sync. Everything saved on this device stays in this browser."}
+            </p>
+            <Button asChild size="sm" variant="outline">
+              <Link to="/auth" search={{ expired: true }}>
+                Sign in again
+              </Link>
+            </Button>
+          </div>
+        )}
         {!state.online && (
           <p role="status" className="font-medium">
             You are offline. You can start and record; recordings, marks and answers stay in this

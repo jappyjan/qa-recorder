@@ -13,6 +13,11 @@ import {
   type OutboxItem,
 } from "./local-store";
 import { notifyTabs, withExclusiveLock } from "./locks";
+import { notifyAuthExpired } from "../auth-errors";
+import { readCachedViewer } from "../viewer-cache";
+
+export const OWNER_MISMATCH_ERROR =
+  "Saved under another account. Sign in with the account that saved this to sync.";
 
 export const outboxLockName = () => "snag:outbox";
 
@@ -161,11 +166,25 @@ async function flushLocked(): Promise<FlushOutboxResult> {
   const now = Date.now();
   const items = await listOutbox();
   const stopped = new Set<string>();
+  const currentUserId = readCachedViewer()?.userId ?? null;
   let processed = 0;
 
   for (const item of items) {
     if (item.seq === undefined) continue;
     if (stopped.has(item.sessionId)) continue;
+    if (item.ownerId && currentUserId && item.ownerId !== currentUserId) {
+      // Local work is not encrypted per account: pause it for other signed-in viewers.
+      if (item.errorKind !== "owner" || item.state !== "pending") {
+        await updateOutboxItem(item.seq, {
+          state: "pending",
+          errorKind: "owner",
+          lastError: OWNER_MISMATCH_ERROR,
+          nextAttemptAt: 0,
+        });
+      }
+      stopped.add(item.sessionId);
+      continue;
+    }
     if (item.state === "failed") {
       if (item.kind === "session.create" || item.errorKind === "blocked")
         stopped.add(item.sessionId);
@@ -207,6 +226,7 @@ async function flushLocked(): Promise<FlushOutboxResult> {
           lastError: "Sign in again to sync.",
         });
         stopped.add(item.sessionId);
+        notifyAuthExpired();
       } else {
         await updateOutboxItem(item.seq, {
           attempts,
@@ -346,6 +366,9 @@ export async function ensureSessionCreated(
   if (!remaining) return { status: "created" };
   if (remaining.errorKind === "auth") {
     return { status: "failed", error: "Sign in again to sync." };
+  }
+  if (remaining.errorKind === "owner") {
+    return { status: "failed", error: remaining.lastError ?? OWNER_MISMATCH_ERROR };
   }
   if (remaining.state === "failed") {
     return { status: "failed", error: remaining.lastError ?? "The session could not be created." };

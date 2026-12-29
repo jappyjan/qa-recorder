@@ -1,4 +1,5 @@
 import type { AiProblem } from "../ai.functions";
+import { readCachedViewer } from "../viewer-cache";
 import { createAiJobResumer, type AiJobResumer, type AiResumeState } from "./ai-resume";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
 import {
@@ -14,6 +15,7 @@ import {
   type OutboxItem,
 } from "./local-store";
 import {
+  OWNER_MISMATCH_ERROR,
   discardOutboxEntry,
   ensureSessionCreated,
   flushOutbox,
@@ -277,6 +279,18 @@ export async function runRecovery(
   running.add(sessionId);
   try {
     const recording = await getRecording(sessionId).catch(() => undefined);
+    const currentUserId = readCachedViewer()?.userId ?? null;
+    if (recording?.ownerId && currentUserId && recording.ownerId !== currentUserId) {
+      failedSessions.add(sessionId);
+      setItem({
+        ...itemFromRecording(recording, await countJobs(sessionId).catch(() => 0)),
+        phase: "failed",
+        progress: null,
+        message: OWNER_MISMATCH_ERROR,
+        quotaError: false,
+      });
+      return { status: "failed", error: OWNER_MISMATCH_ERROR };
+    }
     if (recording) {
       const owner = await recordingOwnership(recording);
       if (owner === "other-tab") {
@@ -785,6 +799,28 @@ export async function retryAiJobs(sessionId: string): Promise<void> {
 export async function requestOutboxFlush(): Promise<void> {
   publish({ online: isOnline() });
   await syncOutbox();
+}
+
+/**
+ * Manual "Sync now" and Background Sync wake-up: reuse the coordinator's single
+ * leader/locking paths, retrying due queued changes, local recordings and waiting AI.
+ */
+export async function syncNow(): Promise<void> {
+  publish({ online: isOnline() });
+  if (!isOnline()) return;
+  failures.clear();
+  failedSessions.clear();
+  await resumeAuthPausedOutbox().catch((error: unknown) =>
+    console.error("Auth-paused changes could not be resumed", error),
+  );
+  try {
+    const queued = await listOutbox();
+    const sessionIds = new Set(queued.map((item) => item.sessionId));
+    for (const sessionId of sessionIds) await markOutboxDue(sessionId);
+  } catch (error) {
+    console.error("Queued changes could not be marked due", error);
+  }
+  await scanPending("online");
 }
 
 /** Manual retry of one queued change from the recovery band. Same idempotency key. */

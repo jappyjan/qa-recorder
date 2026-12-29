@@ -61,6 +61,83 @@ are scoped to the OIDC `sub` (`sessions.user_id` / `tracker_connections.user_id`
   a live provider in this environment; the mock-IdP test covers discovery, token exchange, PKCE,
   state/nonce and signature validation.
 
+## PWA, offline shell and tolerant auth (Phase 3)
+
+- **Manifest and icons:** `public/manifest.webmanifest` (`id`/`start_url`/`scope` `/`, `display:
+  standalone`, 192/512 `any` icons and a 512 `maskable` icon) plus `public/icons/*.png` (including a
+  180 `apple-touch-icon`). `src/routes/__root.tsx` links the manifest, icon, apple touch icon and
+  `theme-color` meta. Installation and service workers require HTTPS (or localhost).
+- **Self-hosted fonts:** Hanken Grotesk (variable 400–700) and DM Mono (400/500) are WOFF2 files
+  under `public/fonts/` declared with `@font-face` in `src/styles.css`; there are no external font
+  requests. Server-only PDF fonts `public/fonts/report-*.ttf` are untouched and excluded from the
+  offline precache.
+- **Build and precache:** `src/pwa/vite-plugin.ts` (registered in `vite.config.ts`) runs during the
+  client build and emits `.output/public/sw.js` using `src/pwa/service-worker-template.ts`. The
+  precache list (`src/pwa/precache.ts`) is every hashed client `.js`/`.css` chunk plus an explicit
+  static allowlist (manifest, favicon, `pcm-tap.js`, icons, WOFF2 fonts). Source maps, `sw.js`,
+  `report-*.ttf` and any API/file/auth/server-fn/healthz paths are rejected (the build fails on a
+  forbidden entry). No PWA package or new dependency was added.
+- **Service worker caching:** caches are versioned (`snag-precache-<UTC timestamp>-<hash>` and
+  `snag-shell-<...>`). Install precaches allowlisted assets with `credentials: "omit"` and
+  `cache: "reload"`, then fetch-runs a generic **unauthenticated** HTML shell from `/` (never stored
+  if it sets a cookie or is not HTML). Activate prunes old `snag-*` caches, keeping the current plus
+  the most recent previous version. The worker never calls `skipWaiting` on its own; the page shows
+  “A new version of Snag is ready” with a manual **Reload to update** button that sends
+  `SKIP_WAITING` and reloads after `controllerchange` (never auto-reloading while recording).
+- **Fetch policy:** same-origin `GET` only. Always bypassed (network-only, never cached):
+  `/api`/`/api/*`, `/files`/`/files/*` (TUS), `/auth/*` raw login/logout/callback endpoints (`/auth`
+  itself is the SPA page and is allowed), `/_serverFn`/`/_serverFn/*`, `/healthz` and `/sw.js`.
+  Navigations are **network-first and never cached**; offline they fall back to the cached generic
+  shell, then a minimal inline offline page. Allowlisted static paths are cache-first with a
+  previous-version fallback. Everything else is network-only — no API, file, server-function or
+  private HTML response is ever stored. Navigation responses with `Set-Cookie` are never cached
+  because no navigation response is cached at all.
+- **Registration and headers:** `src/pwa/register.ts` registers `/sw.js` with scope `/` and
+  `updateViaCache: "none"` only in production builds; development unregisters a leftover worker.
+  Nitro `routeRules` in `vite.config.ts` send `Cache-Control: no-cache, no-store, must-revalidate`
+  for `/sw.js`, and `no-cache` + `Content-Type: application/manifest+json` for
+  `/manifest.webmanifest`; hashed `/assets/**` stays immutable.
+- **Offline-tolerant viewer:** `src/lib/viewer-cache.ts` stores only `{userId, email, cachedAt}` in
+  `localStorage["snag.viewer.v1"]` (30-day TTL matching the session cookie; never tokens or
+  cookies). `src/lib/viewer-resolver.ts` calls `getViewer()`: a non-null viewer refreshes the cache
+  and authenticates online; server `null` clears the cache and is a definitive sign-out (marks
+  `expired` if a cached viewer existed); thrown 401/403 clears the cache; network failure, offline
+  or 5xx falls back to a valid cached viewer (`source: "cache"`, offline) or `offline-no-viewer`.
+  The signed HttpOnly cookie remains the **sole authorization** for server functions and files.
+- **Route guards and auth watcher:** pure decisions in `src/lib/auth-routing.ts` are used by `/`,
+  `/auth` and `_authenticated`. `/` and protected routes redirect to `/auth` (`?expired=true` or
+  `?offline=true`) when no viewer exists; `/auth` accepts `problem`, `expired` and `offline` truthy
+  flags (`src/lib/auth-search.ts`), shows an offline/connect-to-sign-in notice, and never redirects
+  back for the same unauthenticated state (no loop). `src/components/offline/auth-watcher.tsx`
+  (mounted in `__root.tsx`) re-resolves the viewer on mount, `online`/`offline`, visibility and the
+  `snag:auth-expired` event. QueryCache/MutationCache `onError` dispatch that event for 401/403
+  (including serialized `Error("Unauthorized")`), and outbox auth failures do too. On definitive
+  sign-out it clears cached viewer + in-memory React Query data and routes to `/auth`; IndexedDB
+  recordings, pieces, AI jobs and outbox are never cleared.
+- **Sign-out:** `src/lib/sign-out.ts` clears the cached viewer and query cache immediately and POSTs
+  `/auth/logout` best-effort. Offline or failed POST sets `snag.logoutPending.v1`, replayed on the
+  next online resolution (`flushPendingLogout`) before reading the viewer; a fresh sign-in clears
+  the flag. Local data stays in the browser and syncs after signing back in as the same account:
+  new local recordings/outbox items store the owner's OIDC `sub` (`ownerId`) and are paused
+  (`errorKind: "owner"`) while another account is signed in. Local data is not encrypted and is
+  tied to this browser profile.
+- **Online-only review and status UI:** `/sessions` and `/sessions/$sessionId` remain online-only
+  and show route error panels when offline/network requests fail (Try again + New recording / All
+  sessions), keeping not-found distinct. Queries use `networkMode: "always"` with fail-fast retry so
+  panels appear immediately offline. The app-wide recovery band shows offline state, pending counts,
+  syncing/uploading/waiting-AI/local-only phases, **Sync now** when online, and a sign-in-required
+  prompt if the session ends.
+- **Background Sync (best-effort, wake-only):** `src/pwa/background-sync.ts` and
+  `src/components/offline/sync-bridge.tsx` register tag `snag-sync` when pending recordings,
+  outbox changes or AI checks exist (unsupported browsers / permission errors are swallowed). The
+  worker's `sync` handler only messages open window clients with `{type: "snag:sync"}`; the page
+  calls the existing Phase 1/2 `syncNow()` coordinator (locks/single leader unchanged). No SW-driven
+  uploads, AI calls or mutations. Fallback triggers remain app open, `online`, visibility, the
+  coordinator's 30 s check and manual **Sync now** (Safari/Firefox/others). Periodic Sync is not
+  implemented; nothing syncs while all tabs are closed.
+- **No new environment variables, no schema migrations and no Docker/compose changes** — the build
+  output already ships `manifest.webmanifest`, icons, fonts and `sw.js` inside `.output/public`.
+
 ## File routes
 
 - **TUS resumable upload** (final recording, `tus-js-client`): endpoint `/files` (POST/HEAD/PATCH/

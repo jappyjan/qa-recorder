@@ -64,7 +64,8 @@ describe("signed session cookie", () => {
       userId: "user-123",
       email: "owner@example.com",
     });
-    await expect(verifySessionToken(`${token.replace(/.$/, "x")}`)).resolves.toBeNull();
+    const tampered = `${token.slice(0, -1)}${token.endsWith("x") ? "y" : "x"}`;
+    await expect(verifySessionToken(tampered)).resolves.toBeNull();
     process.env["SESSION_SECRET"] = "another-secret-that-is-long-enough-for-hs256";
     await expect(verifySessionToken(token)).resolves.toBeNull();
   });
@@ -137,6 +138,9 @@ describe("auth routing and sign-in failure search", () => {
     expect(normalizeAuthSearch({ problem: true })).toEqual({ problem: true });
     expect(normalizeAuthSearch({})).toEqual({});
     expect(normalizeAuthSearch({ problem: "false" })).toEqual({});
+    expect(normalizeAuthSearch({ expired: "1" })).toEqual({ expired: true });
+    expect(normalizeAuthSearch({ offline: "true" })).toEqual({ offline: true });
+    expect(normalizeAuthSearch({ expired: "false" })).toEqual({});
   });
 });
 

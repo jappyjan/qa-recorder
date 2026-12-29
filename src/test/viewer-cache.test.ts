@@ -1,0 +1,377 @@
+// @vitest-environment node
+import { QueryClient } from "@tanstack/react-query";
+import { describe, expect, it, vi } from "vitest";
+import { errorStatus, isUnauthorizedError } from "@/lib/auth-errors";
+import { shouldRetryQuery } from "@/lib/query-retry";
+import { signOut } from "@/lib/sign-out";
+import {
+  LOGOUT_PENDING_KEY,
+  VIEWER_CACHE_KEY,
+  VIEWER_CACHE_TTL_MS,
+  clearCachedViewer,
+  clearPendingLogout,
+  isLogoutPending,
+  readCachedViewer,
+  setPendingLogout,
+  writeCachedViewer,
+} from "@/lib/viewer-cache";
+import { flushPendingLogout, resolveViewer } from "@/lib/viewer-resolver";
+
+class MemoryStorage implements Storage {
+  private data = new Map<string, string>();
+  get length(): number {
+    return this.data.size;
+  }
+  clear(): void {
+    this.data.clear();
+  }
+  getItem(key: string): string | null {
+    return this.data.get(key) ?? null;
+  }
+  key(index: number): string | null {
+    return [...this.data.keys()][index] ?? null;
+  }
+  removeItem(key: string): void {
+    this.data.delete(key);
+  }
+  setItem(key: string, value: string): void {
+    this.data.set(key, value);
+  }
+  raw(key: string): string | null {
+    return this.data.get(key) ?? null;
+  }
+}
+
+const VIEWER = { userId: "user-1", email: "qa@example.com" };
+const NOW = 1_800_000_000_000;
+const online = () => true;
+const offline = () => false;
+
+function freshWith(cache?: { userId: string; email: string; cachedAt: number }) {
+  const storage = new MemoryStorage();
+  if (cache) storage.setItem(VIEWER_CACHE_KEY, JSON.stringify(cache));
+  return storage;
+}
+
+describe("viewer cache", () => {
+  it("round-trips only userId, email and cachedAt — never tokens or cookies", () => {
+    const storage = new MemoryStorage();
+    writeCachedViewer(
+      { ...VIEWER, token: "secret", cookie: "snag_session=secret" } as typeof VIEWER,
+      storage,
+      NOW,
+    );
+    const raw = storage.raw(VIEWER_CACHE_KEY);
+    expect(raw).toBeTruthy();
+    expect(Object.keys(JSON.parse(raw!)).sort()).toEqual(["cachedAt", "email", "userId"]);
+    expect(raw).not.toMatch(/token|secret|cookie|snag_session/i);
+    expect(readCachedViewer(storage, NOW + 1000)).toEqual(VIEWER);
+  });
+
+  it("expires and removes entries older than the TTL", () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    expect(readCachedViewer(storage, NOW + VIEWER_CACHE_TTL_MS)).toEqual(VIEWER);
+    expect(readCachedViewer(storage, NOW + VIEWER_CACHE_TTL_MS + 1)).toBeNull();
+    expect(storage.raw(VIEWER_CACHE_KEY)).toBeNull();
+  });
+
+  it("rejects and removes malformed, incomplete or non-object cache entries", () => {
+    for (const value of [
+      "{not json",
+      "null",
+      "[]",
+      JSON.stringify({ userId: "", email: "a@b.c", cachedAt: NOW }),
+      JSON.stringify({ userId: "u", email: 12, cachedAt: NOW }),
+      JSON.stringify({ userId: "u", email: "a@b.c", cachedAt: "now" }),
+      JSON.stringify({ userId: "u", email: "a@b.c", cachedAt: -1 }),
+      JSON.stringify({ userId: "u", email: "a@b.c" }),
+    ]) {
+      const storage = new MemoryStorage();
+      storage.setItem(VIEWER_CACHE_KEY, value);
+      expect(readCachedViewer(storage, NOW), value).toBeNull();
+      expect(storage.raw(VIEWER_CACHE_KEY), value).toBeNull();
+    }
+  });
+
+  it("clears the cached viewer and tracks a pending logout flag", () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    clearCachedViewer(storage);
+    expect(readCachedViewer(storage, NOW)).toBeNull();
+    expect(isLogoutPending(storage)).toBe(false);
+    setPendingLogout(storage, NOW);
+    expect(storage.raw(LOGOUT_PENDING_KEY)).toContain(String(NOW));
+    expect(isLogoutPending(storage)).toBe(true);
+    clearPendingLogout(storage);
+    expect(isLogoutPending(storage)).toBe(false);
+  });
+
+  it("is a safe no-op without storage access", () => {
+    expect(readCachedViewer(undefined, NOW)).toBeNull();
+    expect(() => writeCachedViewer(VIEWER, undefined, NOW)).not.toThrow();
+    expect(() => clearCachedViewer(undefined)).not.toThrow();
+    expect(() => setPendingLogout(undefined, NOW)).not.toThrow();
+    expect(isLogoutPending(undefined)).toBe(false);
+  });
+});
+
+describe("resolveViewer", () => {
+  it("returns a fresh server viewer and caches its identity", async () => {
+    const storage = new MemoryStorage();
+    const result = await resolveViewer({
+      storage,
+      isOnline: online,
+      now: () => NOW,
+      fetchViewer: async () => VIEWER,
+    });
+    expect(result).toEqual({
+      status: "authenticated",
+      viewer: VIEWER,
+      source: "server",
+      offline: false,
+    });
+    expect(readCachedViewer(storage, NOW)).toEqual(VIEWER);
+  });
+
+  it("treats a definitive server null as signed out, clears the cache and flags expiry", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    const result = await resolveViewer({
+      storage,
+      isOnline: online,
+      now: () => NOW,
+      fetchViewer: async () => null,
+    });
+    expect(result).toEqual({ status: "signed-out", offline: false, expired: true });
+    expect(readCachedViewer(storage, NOW)).toBeNull();
+
+    const fresh = new MemoryStorage();
+    await expect(
+      resolveViewer({ storage: fresh, isOnline: online, fetchViewer: async () => null }),
+    ).resolves.toEqual({ status: "signed-out", offline: false, expired: false });
+  });
+
+  it("uses the cached viewer when the network fetch fails, including 5xx errors", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    const network = await resolveViewer({
+      storage,
+      isOnline: online,
+      now: () => NOW,
+      fetchViewer: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    expect(network).toEqual({
+      status: "authenticated",
+      viewer: VIEWER,
+      source: "cache",
+      offline: true,
+    });
+    expect(readCachedViewer(storage, NOW)).toEqual(VIEWER);
+
+    const serverError = await resolveViewer({
+      storage,
+      isOnline: online,
+      now: () => NOW,
+      fetchViewer: async () => {
+        throw Object.assign(new Error("Server error"), { statusCode: 503 });
+      },
+    });
+    expect(serverError.status).toBe("authenticated");
+    if (serverError.status === "authenticated") expect(serverError.source).toBe("cache");
+  });
+
+  it("returns offline-no-viewer when fetch fails and no valid cache exists", async () => {
+    const storage = new MemoryStorage();
+    await expect(
+      resolveViewer({
+        storage,
+        isOnline: online,
+        fetchViewer: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+      }),
+    ).resolves.toEqual({ status: "offline-no-viewer" });
+    // Expired cache is not trusted either.
+    const expired = freshWith({ ...VIEWER, cachedAt: NOW - VIEWER_CACHE_TTL_MS - 1 });
+    await expect(
+      resolveViewer({
+        storage: expired,
+        isOnline: online,
+        now: () => NOW,
+        fetchViewer: async () => {
+          throw new TypeError("Failed to fetch");
+        },
+      }),
+    ).resolves.toEqual({ status: "offline-no-viewer" });
+  });
+
+  it("clears the cache on a thrown 401/403 instead of trusting it", async () => {
+    for (const error of [
+      new Response("Unauthorized", { status: 401 }),
+      Object.assign(new Error("Forbidden"), { statusCode: 403 }),
+      Object.assign(new Error("Unauthorized"), { status: 401 }),
+    ]) {
+      const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+      const fetchViewer = vi.fn(async () => {
+        throw error;
+      });
+      const result = await resolveViewer({
+        storage,
+        isOnline: online,
+        now: () => NOW,
+        fetchViewer,
+      });
+      expect(errorStatus(error)).toBeGreaterThanOrEqual(401);
+      expect(isUnauthorizedError(error)).toBe(true);
+      expect(result).toEqual({ status: "signed-out", offline: false, expired: true });
+      expect(readCachedViewer(storage, NOW)).toBeNull();
+    }
+  });
+
+  it("never calls the network while offline and serves the cached viewer or offline-no-viewer", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    const fetchViewer = vi.fn(async () => VIEWER);
+    const cached = await resolveViewer({
+      storage,
+      isOnline: offline,
+      now: () => NOW,
+      fetchViewer,
+    });
+    expect(cached).toEqual({
+      status: "authenticated",
+      viewer: VIEWER,
+      source: "cache",
+      offline: true,
+    });
+    expect(fetchViewer).not.toHaveBeenCalled();
+
+    await expect(
+      resolveViewer({ storage: new MemoryStorage(), isOnline: offline, fetchViewer }),
+    ).resolves.toEqual({ status: "offline-no-viewer" });
+    expect(fetchViewer).not.toHaveBeenCalled();
+  });
+
+  it("replays a pending logout online before resolving the viewer", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    setPendingLogout(storage, NOW);
+    const logout = vi.fn(async () => new Response(null, { status: 204 }));
+    const fetchViewer = vi.fn(async () => VIEWER);
+    const result = await resolveViewer({
+      storage,
+      isOnline: online,
+      now: () => NOW,
+      logout,
+      fetchViewer,
+    });
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(fetchViewer).not.toHaveBeenCalled();
+    expect(result).toEqual({ status: "signed-out", offline: false, expired: false });
+    expect(isLogoutPending(storage)).toBe(false);
+    expect(readCachedViewer(storage, NOW)).toBeNull();
+  });
+
+  it("keeps the pending logout while offline and on network failure", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    setPendingLogout(storage, NOW);
+    const logout = vi.fn(async (): Promise<Response> => {
+      throw new TypeError("Failed to fetch");
+    });
+    await expect(
+      resolveViewer({
+        storage,
+        isOnline: offline,
+        logout,
+        fetchViewer: async () => {
+          throw new Error("should not run");
+        },
+      }),
+    ).resolves.toEqual({ status: "offline-no-viewer" });
+    expect(logout).not.toHaveBeenCalled();
+    expect(isLogoutPending(storage)).toBe(true);
+
+    await expect(
+      resolveViewer({
+        storage,
+        isOnline: online,
+        logout,
+        fetchViewer: async () => {
+          throw new Error("should not run");
+        },
+      }),
+    ).resolves.toEqual({ status: "signed-out", offline: false, expired: false });
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(isLogoutPending(storage)).toBe(true);
+
+    await expect(flushPendingLogout({ storage, isOnline: offline, logout })).resolves.toBe(
+      "offline",
+    );
+    await expect(flushPendingLogout({ storage, isOnline: online, logout })).resolves.toBe("failed");
+    logout.mockImplementation(async (): Promise<Response> => new Response(null, { status: 204 }));
+    await expect(flushPendingLogout({ storage, isOnline: online, logout })).resolves.toBe(
+      "flushed",
+    );
+    expect(isLogoutPending(storage)).toBe(false);
+    await expect(flushPendingLogout({ storage, isOnline: online, logout })).resolves.toBe("none");
+  });
+});
+
+describe("signOut and auth error helpers", () => {
+  it("clears cached viewer and query cache immediately, and replays logout when offline", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(["sessions", 1], { sessions: [{ id: "local-data" }] });
+    const logout = vi.fn(async () => new Response(null, { status: 204 }));
+    const result = await signOut(queryClient, { storage, isOnline: offline, logout });
+    expect(result).toEqual({ pendingLogout: true });
+    expect(queryClient.getQueryData(["sessions", 1])).toBeUndefined();
+    expect(readCachedViewer(storage, NOW)).toBeNull();
+    expect(isLogoutPending(storage)).toBe(true);
+    expect(logout).not.toHaveBeenCalled();
+  });
+
+  it("sets the pending logout flag when the online POST fails, and clears nothing else", async () => {
+    const storage = freshWith({ ...VIEWER, cachedAt: NOW });
+    const queryClient = new QueryClient();
+    const result = await signOut(queryClient, {
+      storage,
+      isOnline: online,
+      logout: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    expect(result).toEqual({ pendingLogout: true });
+    expect(isLogoutPending(storage)).toBe(true);
+
+    const ok = await signOut(new QueryClient(), {
+      storage: freshWith({ ...VIEWER, cachedAt: NOW }),
+      isOnline: online,
+      logout: async () => new Response(null, { status: 303 }),
+    });
+    expect(ok).toEqual({ pendingLogout: false });
+  });
+
+  it("recognizes 401/403 errors across Response and server-function shapes", () => {
+    expect(isUnauthorizedError(new Response("no", { status: 401 }))).toBe(true);
+    expect(isUnauthorizedError({ status: 403 })).toBe(true);
+    expect(isUnauthorizedError({ statusCode: 401 })).toBe(true);
+    expect(isUnauthorizedError({ response: { status: 401 } })).toBe(true);
+    expect(isUnauthorizedError({ originalResponse: { getStatus: () => 401 } })).toBe(true);
+    // Server functions serialize plain errors with only their message.
+    expect(isUnauthorizedError(new Error("Unauthorized"))).toBe(true);
+    expect(isUnauthorizedError(new Error("not signed in"))).toBe(true);
+    expect(isUnauthorizedError(new Error("Failed to fetch"))).toBe(false);
+    expect(isUnauthorizedError(new Error("DeepSeek Unauthorized request"))).toBe(false);
+    expect(errorStatus(null)).toBeNull();
+  });
+
+  it("fails fast on offline/4xx and retries transient online errors", () => {
+    vi.stubGlobal("navigator", { onLine: false });
+    expect(shouldRetryQuery(0, new TypeError("Failed to fetch"))).toBe(false);
+    vi.stubGlobal("navigator", { onLine: true });
+    expect(shouldRetryQuery(0, new TypeError("Failed to fetch"))).toBe(true);
+    expect(shouldRetryQuery(3, new TypeError("Failed to fetch"))).toBe(false);
+    expect(shouldRetryQuery(0, new Response("no", { status: 401 }))).toBe(false);
+    expect(shouldRetryQuery(0, new Response("bad", { status: 400 }))).toBe(false);
+    expect(shouldRetryQuery(0, new Response("err", { status: 503 }))).toBe(true);
+    vi.unstubAllGlobals();
+  });
+});

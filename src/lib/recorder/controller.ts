@@ -1,6 +1,7 @@
 import { speakQuestion, summarise, type AiProblem } from "../ai.functions";
 import { OTHER_LANGUAGE, type Issue, type Question } from "../domain";
 import { getLiveState, setSessionStatus } from "../session.functions";
+import { readCachedViewer } from "../viewer-cache";
 import { AiPipeline, runWaitingJobs } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
@@ -296,6 +297,7 @@ export class RecorderController {
         progress: null,
         backupFailures: 0,
         sessionCreated: false,
+        ownerId: readCachedViewer()?.userId ?? null,
       } satisfies LocalRecording);
       // Durable before capture starts; session sync is attempted in the background.
       await enqueueOutbox({
