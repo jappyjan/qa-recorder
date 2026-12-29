@@ -168,19 +168,19 @@ CREATE TRIGGER tracker_connections_touch BEFORE UPDATE ON tracker_connections
   {
     id: "0002_offline_idempotency",
     sql: `
-ALTER TABLE markers ADD COLUMN client_key uuid;
-CREATE UNIQUE INDEX markers_session_client_key_idx ON markers (session_id, client_key)
+ALTER TABLE markers ADD COLUMN IF NOT EXISTS client_key uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS markers_session_client_key_idx ON markers (session_id, client_key)
   WHERE client_key IS NOT NULL;
 
-ALTER TABLE issues ADD COLUMN client_key uuid;
-CREATE UNIQUE INDEX issues_session_client_key_idx ON issues (session_id, client_key)
+ALTER TABLE issues ADD COLUMN IF NOT EXISTS client_key uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS issues_session_client_key_idx ON issues (session_id, client_key)
   WHERE client_key IS NOT NULL;
 
-ALTER TABLE transcript_segments ADD COLUMN client_key uuid;
-CREATE UNIQUE INDEX transcript_segments_session_client_key_idx ON transcript_segments (session_id, client_key)
+ALTER TABLE transcript_segments ADD COLUMN IF NOT EXISTS client_key uuid;
+CREATE UNIQUE INDEX IF NOT EXISTS transcript_segments_session_client_key_idx ON transcript_segments (session_id, client_key)
   WHERE client_key IS NOT NULL;
 
-CREATE TABLE ai_requests (
+CREATE TABLE IF NOT EXISTS ai_requests (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   session_id uuid NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   client_key uuid NOT NULL,
@@ -192,13 +192,92 @@ CREATE TABLE ai_requests (
   completed_at timestamptz,
   UNIQUE (session_id, kind, client_key)
 );
-CREATE INDEX ai_requests_session_idx ON ai_requests (session_id);
+CREATE INDEX IF NOT EXISTS ai_requests_session_idx ON ai_requests (session_id);
 `,
   },
   {
     id: "0003_ai_request_claim_token",
     sql: `
 ALTER TABLE ai_requests ADD COLUMN IF NOT EXISTS claim_token uuid NOT NULL DEFAULT gen_random_uuid();
+`,
+  },
+  {
+    id: "0002_mcp_oauth",
+    sql: `
+CREATE TABLE oauth_clients (
+  client_id text PRIMARY KEY,
+  client_name text NOT NULL,
+  redirect_uris jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE oauth_authorization_codes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  code_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  redirect_uri text NOT NULL,
+  code_challenge text NOT NULL,
+  scope text NOT NULL,
+  resource text,
+  expires_at timestamptz NOT NULL,
+  used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_authorization_codes_expires_idx ON oauth_authorization_codes (expires_at);
+
+CREATE TABLE oauth_access_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  scope text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  last_used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_access_tokens_user_client_idx ON oauth_access_tokens (user_id, client_id);
+
+CREATE TABLE oauth_refresh_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  token_hash text NOT NULL UNIQUE,
+  client_id text NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+  user_id text NOT NULL,
+  scope text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  authorized_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX oauth_refresh_tokens_user_client_idx ON oauth_refresh_tokens (user_id, client_id);
+`,
+  },
+  {
+    id: "0003_drop_mcp_tokens",
+    sql: `
+DROP TABLE IF EXISTS mcp_tokens;
+`,
+  },
+  {
+    id: "0002_linear_settings",
+    sql: `
+ALTER TABLE tracker_connections
+  ADD COLUMN IF NOT EXISTS linear_settings jsonb NOT NULL DEFAULT '{}'::jsonb;
+COMMENT ON COLUMN tracker_connections.linear_settings IS 'Per-user Linear AI toggle and per-team field defaults, normalized when read.';
+`,
+  },
+  {
+    id: "0004_voice_answer_revisions",
+    sql: `
+ALTER TABLE questions
+  ADD COLUMN answered_by text NOT NULL DEFAULT 'user'
+    CHECK (answered_by IN ('user','voice','ai')),
+  ADD COLUMN issue_created boolean NOT NULL DEFAULT false;
+
+ALTER TABLE issue_sightings
+  ADD COLUMN question_id uuid REFERENCES questions(id) ON DELETE SET NULL;
+CREATE INDEX issue_sightings_question_idx ON issue_sightings (question_id);
 `,
   },
 ];

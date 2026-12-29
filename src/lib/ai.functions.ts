@@ -144,6 +144,16 @@ export const answerQuestion = createServerFn({ method: "POST" })
     return answerQuestionForUser(context.user.id, data.questionId, data.verdict, data.clientKey);
   });
 
+export const voiceAnswerQuestion = createServerFn({ method: "POST" })
+  .middleware([requireUser])
+  .inputValidator((input) =>
+    z.object({ questionId: z.uuid(), verdict: z.enum(["yes", "no", "skipped"]) }).parse(input),
+  )
+  .handler(async ({ data, context }) => {
+    const { answerVoiceQuestion } = await import("./ai.server");
+    return answerVoiceQuestion(context.user.id, data.questionId, data.verdict);
+  });
+
 export const speakQuestion = createServerFn({ method: "POST" })
   .middleware([requireUser])
   .inputValidator((input) => z.object({ questionId: z.uuid() }).parse(input))

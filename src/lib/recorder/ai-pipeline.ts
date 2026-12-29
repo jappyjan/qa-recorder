@@ -1,4 +1,4 @@
-import { checkMoment, transcribeSpeech } from "../ai.functions";
+import { checkMoment, transcribeSpeech, voiceAnswerQuestion } from "../ai.functions";
 import { classifyAiError, type AiProblem } from "../ai-problems";
 import { notifyAuthExpired } from "../auth-errors";
 import { readCachedViewer } from "../viewer-cache";
@@ -13,6 +13,7 @@ import {
   type AiJob,
 } from "./local-store";
 import { aiLockName, withExclusiveLock } from "./locks";
+import { isExplicitVoiceCorrection, parseVoiceAnswer, type VoiceVerdict } from "./voice-answer";
 
 const isOnline = () => (typeof navigator === "undefined" ? true : navigator.onLine !== false);
 
@@ -58,9 +59,23 @@ export interface JobRunResult {
   outage?: boolean;
 }
 
+export interface AiPipelineHooks {
+  /** Called when a clip aimed at a question did not contain a clear yes, no or skip. */
+  onVoiceUnclear?: (questionId: string) => void;
+  /** Called when a spoken answer settled, revised or confirmed a question. */
+  onVoiceAnswered?: (answer: {
+    questionId: string;
+    verdict: VoiceVerdict;
+    revised: boolean;
+  }) => void;
+  /** Called when a clip's target question was already answered elsewhere or is gone. */
+  onVoiceAlreadyAnswered?: (questionId: string) => void;
+}
+
 /** Runs one check and returns what went wrong, or null when it is done. */
-async function runJob(job: AiJob): Promise<JobRunResult> {
+async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<JobRunResult> {
   try {
+    let unclearQuestionId: string | undefined;
     if (job.kind === "speech" && !job.transcribed) {
       const form = new FormData();
       form.set("sessionId", job.sessionId);
@@ -78,9 +93,46 @@ async function runJob(job: AiJob): Promise<JobRunResult> {
         };
       }
       job.transcribed = true;
+      job.text = result.text;
       // Remember the transcript part right away so a retry does not transcribe it twice.
       if (job.id !== undefined) await saveJob(job);
-      if (!result.text) return { problem: null };
+    }
+    if (job.kind === "speech" && typeof job.text === "string") {
+      // Older queued jobs may be transcribed without saved text; they keep the old path.
+      const text = job.text;
+      if (job.answerQuestionId || job.reviseQuestionId) {
+        const verdict = parseVoiceAnswer(text);
+        if (verdict) {
+          let target: string;
+          if (!job.answerQuestionId) target = job.reviseQuestionId!;
+          else if (job.reviseQuestionId && isExplicitVoiceCorrection(text)) {
+            target = job.reviseQuestionId;
+          } else target = job.answerQuestionId;
+          let outcome: Awaited<ReturnType<typeof voiceAnswerQuestion>>["outcome"];
+          try {
+            ({ outcome } = await voiceAnswerQuestion({ data: { questionId: target, verdict } }));
+          } catch (error) {
+            console.error("A voice answer could not be saved", error);
+            return { problem: "failed" };
+          }
+          if (outcome === "answered" || outcome === "revised" || outcome === "unchanged") {
+            hooks.onVoiceAnswered?.({
+              questionId: target,
+              verdict,
+              revised: outcome === "revised",
+            });
+          } else {
+            hooks.onVoiceAlreadyAnswered?.(target);
+          }
+          // The utterance settled or revised the question; do not analyse the moment again.
+          return { problem: null };
+        }
+        if (!text) {
+          if (job.answerQuestionId) hooks.onVoiceUnclear?.(job.answerQuestionId);
+          return { problem: null };
+        }
+        if (job.answerQuestionId) unclearQuestionId = job.answerQuestionId;
+      } else if (!text) return { problem: null };
     }
     const form = new FormData();
     form.set("sessionId", job.sessionId);
@@ -101,6 +153,7 @@ async function runJob(job: AiJob): Promise<JobRunResult> {
         ...(result.outage ? { outage: true } : {}),
       };
     }
+    if (unclearQuestionId) hooks.onVoiceUnclear?.(unclearQuestionId);
     return { problem: null };
   } catch (error) {
     console.error("AI check could not be sent", error);
@@ -143,6 +196,7 @@ export class AiPipeline {
   constructor(
     private readonly onDone: () => void,
     private readonly onProblem: (problem: AiProblem | null) => void,
+    private readonly hooks: AiPipelineHooks = {},
   ) {
     if (typeof window !== "undefined") window.addEventListener("online", this.online);
     if (typeof document !== "undefined") {
@@ -229,7 +283,7 @@ export class AiPipeline {
       return;
     }
     const outcome = await withExclusiveLock(aiLockName(job.sessionId), async () => {
-      const result = await runJob(job);
+      const result = await runJob(job, this.hooks);
       if (result.problem) {
         const attempts = (job.attempts ?? 0) + 1;
         await saveJob({
@@ -284,7 +338,7 @@ export class AiPipeline {
   private async catchUp(sessionId: string) {
     if (this.stopped || this.hardStop) return;
     this.restUntil = 0;
-    const result = await runWaitingJobs(sessionId, this.onDone);
+    const result = await runWaitingJobs(sessionId, this.onDone, this.hooks);
     if (this.stopped || this.hardStop) {
       this.onDone();
       return;
@@ -298,7 +352,7 @@ export class AiPipeline {
       clearTimeout(this.retry);
     } else if (result.problem) this.rest(sessionId, result.problem);
     else if (result.busy || result.waiting) this.rest(sessionId, null);
-    else if (result.retryable > 0) this.rest(sessionId, null);
+    else if ((result.retryable ?? 0) > 0) this.rest(sessionId, null);
     else this.recovered();
     this.onDone();
   }
@@ -324,7 +378,7 @@ export interface WaitingJobsResult {
   owner?: boolean;
   auth?: boolean;
   /** Remaining jobs that are eligible for automatic retry. */
-  retryable: number;
+  retryable?: number;
   /** Remaining jobs marked permanently failed. */
   permanent?: number;
 }
@@ -336,6 +390,7 @@ export interface WaitingJobsResult {
 export async function runWaitingJobs(
   sessionId: string,
   onProgress: (left: number) => void = () => undefined,
+  hooks: AiPipelineHooks = {},
 ): Promise<WaitingJobsResult> {
   if (!isOnline()) {
     return {
@@ -362,6 +417,7 @@ export async function runWaitingJobs(
     let offline = false;
     let owner = false;
     let auth = false;
+    const deletedIds = new Set<number>();
     for (const job of jobs) {
       onProgress(await countJobs(sessionId));
       if (jobOwnerMismatch(job)) {
@@ -379,12 +435,16 @@ export async function runWaitingJobs(
         offline = true;
         break;
       }
-      const result = await runJob(job);
+      const result = await runJob(job, hooks);
       if (!result.problem) {
-        if (job.id !== undefined) await deleteJob(job.id);
+        if (job.id !== undefined) {
+          await deleteJob(job.id);
+          deletedIds.add(job.id);
+        }
         continue;
       }
       const attempts = (job.attempts ?? 0) + 1;
+      const voiceAnswer = job.kind === "speech" && !!(job.answerQuestionId || job.reviseQuestionId);
       if (result.problem === "permanent") {
         await saveJob({
           ...job,
@@ -430,24 +490,24 @@ export async function runWaitingJobs(
       });
       lastProblem = result.problem;
       detail = result.detail ?? detail;
-      // One unusable answer ("failed") must not hold up the checks behind it; other
-      // problems (busy/key/balance) affect every job, so stop the queue.
-      if (result.problem !== "failed") break;
+      // A pending voice answer must be retried before later corrections can run, or a retry
+      // of an earlier answer could flip the verdict the tester already corrected.
+      // One unusable answer ("failed") must not hold up other checks; other problems
+      // (busy/key/balance) affect every job, so stop the queue.
+      if (voiceAnswer || result.problem !== "failed") break;
     }
-    const remaining = await listJobs(sessionId);
-    const retryable =
-      offline || auth || owner
-        ? 0
-        : remaining.filter((job) => !job.permanent && !jobOwnerMismatch(job)).length;
+    const remaining = (await listJobs(sessionId)).filter(
+      (job) => !(job.id !== undefined && deletedIds.has(job.id)),
+    );
+    const permanent = remaining.filter((job) => job.permanent).length;
     return {
       left: remaining.length,
       problem: lastProblem,
       ...(detail ? { detail } : {}),
-      ...(offline ? { offline: true } : {}),
-      ...(owner ? { owner: true } : {}),
+      ...(offline ? { offline: true, retryable: 0 } : {}),
+      ...(owner ? { owner: true, retryable: 0 } : {}),
       ...(auth ? { auth: true } : {}),
-      retryable,
-      permanent: remaining.filter((job) => job.permanent).length,
+      ...(permanent > 0 ? { permanent } : {}),
     };
   });
   if (!locked.acquired) {
@@ -472,6 +532,31 @@ export async function resetAiJobsForRetry(sessionId: string): Promise<void> {
       lastError: null,
       attempts: 0,
     });
+  }
+}
+
+/** Keeps trying for up to a minute, unless only the owner can solve the problem. */
+export async function finishWaitingJobs(
+  sessionId: string,
+  onProgress?: (left: number) => void,
+  hooks: AiPipelineHooks = {},
+): Promise<WaitingJobsResult> {
+  for (let failures = 1; ; failures++) {
+    const result = await runWaitingJobs(sessionId, onProgress, hooks);
+    const { problem, left } = result;
+    if (
+      !problem ||
+      left === 0 ||
+      problem === "key" ||
+      problem === "balance" ||
+      problem === "permanent" ||
+      problem === "auth" ||
+      problem === "owner" ||
+      failures === 5
+    ) {
+      return result;
+    }
+    await new Promise((resolve) => setTimeout(resolve, retryDelay(problem, failures)));
   }
 }
 

@@ -173,6 +173,8 @@ const question = (sessionId: string): Question => ({
   status: "open",
   answer: "",
   issue_id: null,
+  answered_by: "user",
+  issue_created: false,
   created_at: "2026-01-01T00:00:00.000Z",
 });
 

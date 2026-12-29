@@ -1,7 +1,9 @@
 import {
   ANALYST_PROMPT,
+  LINEAR_SUGGEST_PROMPT,
   SAME_PROMPT,
   SUMMARY_PROMPT,
+  linearSuggestionText,
   momentText,
   sameText,
   summaryText,
@@ -10,6 +12,7 @@ import {
   analysisSchema,
   answerSchema,
   findingSchema,
+  linearSuggestionSchema,
   modelCost,
   parseEach,
   planFinding,
@@ -26,6 +29,7 @@ import {
   assertSessionOwned,
   claimAiRequest,
   claimQuestion,
+  claimVoiceAnswer,
   completeAiRequest,
   createIssueRecord,
   getQuestionRecordForUser,
@@ -33,6 +37,7 @@ import {
   insertTranscriptSegment,
   linkQuestionToIssue,
   mergeIssueRecords,
+  reopenQuestion,
   releaseAiRequest,
   updateIssueRecord,
   type DbExecutor,
@@ -47,6 +52,7 @@ import {
   type AiProblem,
 } from "./ai-problems";
 import type { Issue, Json, Region } from "./domain";
+import { validateLinearSuggestion, type LinearTeamMetadata } from "./linear-fields";
 import { writeRecordingFile } from "./storage.server";
 
 export type { AiProblem } from "./ai-problems";
@@ -186,7 +192,8 @@ interface SettleOptions {
   issueId?: string;
   /** The moment that confirmed the question (AI speech/picture check), if any. */
   confirmation?: ConfirmationMoment;
-  /** Existing transaction from a caller (checkMoment); avoid starting a nested one. */
+  answeredBy?: "user" | "voice" | "ai";
+  /** Existing transaction from a caller (analyseMoment); avoid starting a nested one. */
   tx?: DbExecutor;
 }
 
@@ -207,6 +214,121 @@ function sameMoment(a: MomentPlace, b: MomentPlace): boolean {
   );
 }
 
+/** Applies a claimed question's issue side effects, linking sightings to the question. */
+async function applySettledQuestion(
+  userId: string,
+  question: {
+    id: string;
+    candidate: Json;
+    at_ms: number;
+    session_id: string;
+    region: Json | null;
+    screenshot_path: string | null;
+  },
+  verdict: "yes" | "no" | "skipped",
+  options: SettleOptions = {},
+  exec?: DbExecutor,
+): Promise<string | null> {
+  if (verdict !== "yes") return null;
+  const db = exec ?? (await getSql());
+  const questionId = question.id;
+  const candidate = question.candidate as Candidate;
+  const finding = findingSchema.parse(candidate);
+  const source: "speech" | "picture" = candidate.source === "speech" ? "speech" : "picture";
+  const questionMoment: MomentPlace = {
+    source,
+    atMs: question.at_ms,
+    quote: candidate.quote ?? "",
+    region: (question.region as Region | null) ?? null,
+    screenshotPath: question.screenshot_path ?? null,
+  };
+  const confirmation = options.confirmation;
+  const findingNote = `${finding.title}\n${finding.description}`.trim();
+  const sessionId = question.session_id;
+  let issueId =
+    options.issueId ?? (await findSameIssue(userId, sessionId, finding, questionMoment.atMs, db));
+  const createdIssue = !issueId;
+  if (issueId) {
+    const sightings: Parameters<typeof addSightingRecords>[1] = [];
+    if (confirmation && sameMoment(questionMoment, confirmation)) {
+      // The question and its confirmation are the same moment: record it once.
+      sightings.push({
+        sessionId,
+        issueId,
+        source: confirmation.source,
+        atMs: confirmation.atMs,
+        quote: confirmation.quote,
+        note: confirmation.note || findingNote,
+        region: confirmation.region as Json | null,
+        screenshotPath: confirmation.screenshotPath,
+        questionId,
+      });
+    } else {
+      sightings.push({
+        sessionId,
+        issueId,
+        source,
+        atMs: questionMoment.atMs,
+        quote: questionMoment.quote,
+        note: findingNote,
+        region: questionMoment.region as Json | null,
+        screenshotPath: questionMoment.screenshotPath,
+        questionId,
+      });
+      if (confirmation) {
+        sightings.push({
+          sessionId,
+          issueId,
+          source: confirmation.source,
+          atMs: confirmation.atMs,
+          quote: confirmation.quote,
+          note: confirmation.note || findingNote,
+          region: confirmation.region as Json | null,
+          screenshotPath: confirmation.screenshotPath,
+          questionId,
+        });
+      }
+    }
+    await addSightingRecords(userId, sightings, db);
+  } else {
+    const created = await createIssueRecord(
+      userId,
+      {
+        sessionId,
+        ...issueFields(finding),
+        source,
+        quote: questionMoment.quote,
+        atMs: questionMoment.atMs,
+        region: questionMoment.region as Json | null,
+        screenshotPath: questionMoment.screenshotPath,
+      },
+      db,
+    );
+    issueId = created.id;
+    if (confirmation && !sameMoment(questionMoment, confirmation)) {
+      await addSightingRecords(
+        userId,
+        [
+          {
+            sessionId,
+            issueId,
+            source: confirmation.source,
+            atMs: confirmation.atMs,
+            quote: confirmation.quote,
+            note: confirmation.note || findingNote,
+            region: confirmation.region as Json | null,
+            screenshotPath: confirmation.screenshotPath,
+            questionId,
+          },
+        ],
+        db,
+      );
+    }
+  }
+  await linkQuestionToIssue(userId, questionId, issueId, createdIssue, true, db);
+  return issueId;
+}
+
 /**
  * Closes a question inside one transaction and returns the canonical answer.
  * Claiming the row first means concurrent answers serialize: the winner creates the
@@ -220,7 +342,14 @@ export async function settleQuestionResult(
   options: SettleOptions = {},
 ): Promise<AnswerResult> {
   return within(options.tx, async (db) => {
-    const question = await claimQuestion(userId, questionId, verdict, options.answer ?? "", db);
+    const question = await claimQuestion(
+      userId,
+      questionId,
+      verdict,
+      options.answer ?? "",
+      options.answeredBy ?? "user",
+      db,
+    );
     if (!question) {
       const existing = await getQuestionRecordForUser(userId, questionId, db);
       if (!existing) throw notFound();
@@ -235,96 +364,7 @@ export async function settleQuestionResult(
     if (verdict !== "yes") {
       return { questionId, status, issueId: null, replayed: false };
     }
-
-    const candidate = question.candidate as Candidate;
-    const finding = findingSchema.parse(candidate);
-    const source: "speech" | "picture" = candidate.source === "speech" ? "speech" : "picture";
-    const questionMoment: MomentPlace = {
-      source,
-      atMs: question.at_ms,
-      quote: candidate.quote ?? "",
-      region: (question.region as Region | null) ?? null,
-      screenshotPath: question.screenshot_path ?? null,
-    };
-    const confirmation = options.confirmation;
-    const findingNote = `${finding.title}\n${finding.description}`.trim();
-    const sessionId = question.session_id;
-    let issueId =
-      options.issueId ?? (await findSameIssue(userId, sessionId, finding, questionMoment.atMs, db));
-    if (issueId) {
-      const sightings: Parameters<typeof addSightingRecords>[1] = [];
-      if (confirmation && sameMoment(questionMoment, confirmation)) {
-        // The question and its confirmation are the same moment: record it once.
-        sightings.push({
-          sessionId,
-          issueId,
-          source: confirmation.source,
-          atMs: confirmation.atMs,
-          quote: confirmation.quote,
-          note: confirmation.note || findingNote,
-          region: confirmation.region as Json | null,
-          screenshotPath: confirmation.screenshotPath,
-        });
-      } else {
-        sightings.push({
-          sessionId,
-          issueId,
-          source,
-          atMs: questionMoment.atMs,
-          quote: questionMoment.quote,
-          note: findingNote,
-          region: questionMoment.region as Json | null,
-          screenshotPath: questionMoment.screenshotPath,
-        });
-        if (confirmation) {
-          sightings.push({
-            sessionId,
-            issueId,
-            source: confirmation.source,
-            atMs: confirmation.atMs,
-            quote: confirmation.quote,
-            note: confirmation.note || findingNote,
-            region: confirmation.region as Json | null,
-            screenshotPath: confirmation.screenshotPath,
-          });
-        }
-      }
-      await addSightingRecords(userId, sightings, db);
-    } else {
-      const created = await createIssueRecord(
-        userId,
-        {
-          sessionId,
-          ...issueFields(finding),
-          source,
-          quote: questionMoment.quote,
-          atMs: questionMoment.atMs,
-          region: questionMoment.region as Json | null,
-          screenshotPath: questionMoment.screenshotPath,
-        },
-        db,
-      );
-      issueId = created.id;
-      if (confirmation && !sameMoment(questionMoment, confirmation)) {
-        await addSightingRecords(
-          userId,
-          [
-            {
-              sessionId,
-              issueId,
-              source: confirmation.source,
-              atMs: confirmation.atMs,
-              quote: confirmation.quote,
-              note: confirmation.note || findingNote,
-              region: confirmation.region as Json | null,
-              screenshotPath: confirmation.screenshotPath,
-            },
-          ],
-          db,
-        );
-      }
-    }
-    await linkQuestionToIssue(userId, questionId, issueId, db);
+    const issueId = await applySettledQuestion(userId, question, verdict, options, db);
     return { questionId, status, issueId, replayed: false };
   });
 }
@@ -346,6 +386,54 @@ export async function answerQuestionForUser(
   _clientKey?: string,
 ): Promise<AnswerResult> {
   return settleQuestionResult(userId, questionId, verdict);
+}
+
+export type VoiceAnswerOutcome = "answered" | "revised" | "unchanged" | "already-answered";
+
+export interface VoiceAnswerResult {
+  outcome: VoiceAnswerOutcome;
+  verdict: "yes" | "no" | "skipped";
+}
+
+// One in-process lock per question so claim/reverse and issue side effects cannot interleave.
+const questionAnswerLocks = new Map<string, Promise<unknown>>();
+
+async function withQuestionAnswerLock<T>(questionId: string, work: () => Promise<T>): Promise<T> {
+  const previous = questionAnswerLocks.get(questionId) ?? Promise.resolve();
+  const run = previous.then(() => work());
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  questionAnswerLocks.set(questionId, tail);
+  try {
+    return await run;
+  } finally {
+    if (questionAnswerLocks.get(questionId) === tail) questionAnswerLocks.delete(questionId);
+  }
+}
+
+/** Applies a spoken verdict, revising a previous voice answer when needed. */
+export async function answerVoiceQuestion(
+  userId: string,
+  questionId: string,
+  verdict: "yes" | "no" | "skipped",
+): Promise<VoiceAnswerResult> {
+  return withQuestionAnswerLock(questionId, async () => {
+    const claim = await claimVoiceAnswer(userId, questionId, verdict);
+    if (claim.outcome === "already-answered") {
+      const current = claim.status && claim.status !== "open" ? claim.status : verdict;
+      return { outcome: "already-answered", verdict: current };
+    }
+    if (claim.outcome === "unchanged") return { outcome: "unchanged", verdict };
+    try {
+      await applySettledQuestion(userId, claim.question, verdict, { answeredBy: "voice" });
+    } catch (failure) {
+      await reopenQuestion(userId, questionId);
+      throw failure;
+    }
+    return { outcome: claim.outcome, verdict };
+  });
 }
 
 function issueFields(finding: Finding) {
@@ -565,6 +653,7 @@ export async function analyseMoment(
         const where = await place(region);
         await settleQuestion(userId, entry.id, "yes", {
           answer: note,
+          answeredBy: "ai",
           tx,
           confirmation: {
             source: where.source,
@@ -584,7 +673,11 @@ export async function analyseMoment(
           if (answer.verdict === "yes") await confirm(entry, answer.note, null);
           else {
             settled.add(entry.ref);
-            await settleQuestion(userId, entry.id, "no", { answer: answer.note, tx });
+            await settleQuestion(userId, entry.id, "no", {
+              answer: answer.note,
+              answeredBy: "ai",
+              tx,
+            });
           }
         }
       }
@@ -915,4 +1008,42 @@ export async function summariseForUser(
     );
   }
   return outcome;
+}
+
+export interface LinearSuggestion {
+  projectId: string | null;
+  labelIds: string[];
+  priority: number | null;
+}
+
+type SuggestIssue = Pick<
+  Issue,
+  | "session_id"
+  | "title"
+  | "description"
+  | "steps"
+  | "expected"
+  | "actual"
+  | "notes"
+  | "type"
+  | "severity"
+>;
+
+/** Asks DeepSeek for Linear fields and keeps only ids the team actually has. */
+export async function suggestLinearIssueFields(
+  userId: string,
+  issue: SuggestIssue,
+  sessionTitle: string,
+  metadata: LinearTeamMetadata,
+): Promise<LinearSuggestion> {
+  const parsed = await askChecked(
+    userId,
+    issue.session_id,
+    "deepseek-flash",
+    LINEAR_SUGGEST_PROMPT,
+    linearSuggestionText(issue, sessionTitle, metadata),
+    (value) => linearSuggestionSchema.safeParse(value).data ?? null,
+  );
+  const valid = validateLinearSuggestion(parsed, metadata);
+  return { projectId: valid.projectId, labelIds: valid.labelIds, priority: valid.priority };
 }

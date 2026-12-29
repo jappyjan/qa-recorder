@@ -9,7 +9,9 @@ import { formatTime, parseRegion, type Question } from "@/lib/domain";
 import { PROBLEM_TEXT } from "@/lib/recorder/ai-pipeline";
 import { useRecovery } from "@/lib/recorder/use-recovery";
 import {
+  VOICE_CORRECTION_WINDOW_MS,
   WARNING_AT_MS,
+  type LastVoiceAnswer,
   type RecorderController,
   type RecorderState,
 } from "@/lib/recorder/controller";
@@ -25,6 +27,22 @@ function useRecordingTime(controller: RecorderController) {
   return time;
 }
 
+function lastVoiceAnswerText(answer: LastVoiceAnswer, anotherOpen: boolean): string {
+  const word = answer.verdict === "skipped" ? "skip" : answer.verdict;
+  const changeText = () => {
+    if (answer.verdict === "skipped") {
+      return anotherOpen
+        ? "Say “I meant yes” or “I meant no” to change it."
+        : "Say yes or no to change it.";
+    }
+    const other = answer.verdict === "yes" ? "no" : "yes";
+    return anotherOpen ? `Say “I meant ${other}” to change it.` : `Say “${other}” to change it.`;
+  };
+  if (answer.revised) return `Answer changed to ${word}. ${changeText()}`;
+  if (answer.verdict === "skipped") return `Skipped by voice. ${changeText()}`;
+  return `Answered ${answer.verdict} by voice. ${changeText()}`;
+}
+
 /** Everything needed while testing; shown in the floating window and on the recording page. */
 export function RecordingPanel({
   controller,
@@ -37,8 +55,28 @@ export function RecordingPanel({
   const [marked, setMarked] = useState(false);
   const { online, outbox, items } = useRecovery();
   const waiting = outbox.length + items.length;
+  const lastAnswer = state.lastVoiceAnswer;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    if (!lastAnswer) return;
+    const remaining = lastAnswer.at + VOICE_CORRECTION_WINDOW_MS - Date.now();
+    if (remaining < 0) return;
+    const timer = setTimeout(() => setNow(Date.now()), remaining + 1);
+    return () => clearTimeout(timer);
+  }, [lastAnswer]);
   const paused = state.phase === "paused";
   const question = state.questions[0];
+  const anotherOpen = lastAnswer
+    ? state.questions.some((item) => item.id !== lastAnswer.questionId)
+    : false;
+  const lastAnswerNote =
+    state.voiceAnswers &&
+    state.phase === "recording" &&
+    lastAnswer &&
+    now - lastAnswer.at <= VOICE_CORRECTION_WINDOW_MS
+      ? lastVoiceAnswerText(lastAnswer, anotherOpen)
+      : null;
 
   async function mark() {
     try {
@@ -106,6 +144,11 @@ export function RecordingPanel({
           {state.backupWarning}
         </p>
       )}
+      {lastAnswerNote && (
+        <p role="status" className="border-b bg-secondary px-4 py-2 text-xs">
+          {lastAnswerNote}
+        </p>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {question && (
@@ -113,6 +156,11 @@ export function RecordingPanel({
             key={question.id}
             question={question}
             waiting={state.questions.length - 1}
+            voiceAnswers={state.voiceAnswers}
+            reading={state.readingQuestion}
+            answerCheck={
+              state.answerCheck?.questionId === question.id ? state.answerCheck.status : null
+            }
             onAnswer={(verdict) => controller.answer(question.id, verdict)}
           />
         )}
@@ -164,13 +212,28 @@ export function RecordingPanel({
 function QuestionCard({
   question,
   waiting,
+  voiceAnswers,
+  reading,
+  answerCheck,
   onAnswer,
 }: {
   question: Question;
   waiting: number;
+  voiceAnswers: boolean;
+  reading: boolean;
+  answerCheck: "checking" | "unclear" | null;
   onAnswer: (verdict: "yes" | "no" | "skipped") => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
+  const voiceHint = reading
+    ? "Reading the question aloud…"
+    : !voiceAnswers
+      ? "Use the buttons to answer."
+      : answerCheck === "checking"
+        ? "Checking your answer…"
+        : answerCheck === "unclear"
+          ? "Didn't catch a yes or no — tap Yes or No."
+          : "Listening for your answer… Say yes, no, or skip.";
   async function answer(verdict: "yes" | "no" | "skipped") {
     setBusy(true);
     try {
@@ -203,8 +266,8 @@ function QuestionCard({
           Skip
         </Button>
       </div>
-      <p className="text-xs text-muted-foreground">
-        You can also just say your answer.
+      <p role="status" className="text-xs text-muted-foreground">
+        {voiceHint}
         {waiting > 0 && ` ${waiting} more after this.`}
       </p>
     </section>

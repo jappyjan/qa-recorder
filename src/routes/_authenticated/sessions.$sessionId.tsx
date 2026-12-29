@@ -7,7 +7,7 @@ import {
   type ErrorComponentProps,
 } from "@tanstack/react-router";
 import { Bookmark, Download, Plus, Send } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { z } from "zod";
 import { AppHeader } from "@/components/app-header";
@@ -169,6 +169,10 @@ async function captureFrame(video: HTMLVideoElement): Promise<Blob | null> {
   return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.88));
 }
 
+function isScrollContainer(node: HTMLElement | null) {
+  return node !== null && getComputedStyle(node).overflowY === "auto";
+}
+
 function Review({ data }: { data: SessionBundle }) {
   const { session, issues, questions, markers, transcript, media, exports } = data;
   const search = Route.useSearch();
@@ -194,6 +198,71 @@ function Review({ data }: { data: SessionBundle }) {
     : undefined;
   const selectedRegion = parseRegion(shownPlace?.region);
 
+  const panel = useRef<HTMLElement>(null);
+  const listScroll = useRef(0);
+  const listWindowScroll = useRef<number | null>(null);
+  const listHeading = useRef<HTMLHeadingElement>(null);
+  const returnFocus = useRef<string | null>(selected?.id ?? null);
+  const editing = draft !== null || selected !== undefined;
+  const editingIssueId = selected?.id ?? null;
+  const editorKey = draft ? `new-${draft.atMs}` : editingIssueId;
+  const wasEditing = useRef(editing);
+
+  useLayoutEffect(() => {
+    if (editing) returnFocus.current = editingIssueId;
+  }, [editing, editingIssueId]);
+
+  useLayoutEffect(() => {
+    if (!editorKey || !panel.current) return;
+    panel.current.scrollTop = 0;
+  }, [editorKey]);
+
+  useLayoutEffect(() => {
+    const was = wasEditing.current;
+    wasEditing.current = editing;
+    if (editing) {
+      if (!was && panel.current && !isScrollContainer(panel.current)) {
+        panel.current.scrollIntoView({ block: "start" });
+      }
+      return;
+    }
+    if (!was) return;
+    const target = returnFocus.current;
+    const cached = queryClient.getQueryData<SessionBundle>(sessionQuery(session.id).queryKey);
+    const exists = cached
+      ? cached.issues.some((issue) => issue.id === target && issue.status === view)
+      : shown.some((issue) => issue.id === target);
+    const found = !!target && exists;
+    if (isScrollContainer(panel.current)) {
+      if (panel.current) panel.current.scrollTop = found ? listScroll.current : 0;
+      if (!found) listHeading.current?.focus({ preventScroll: true });
+    } else {
+      const saved = listWindowScroll.current;
+      if (saved !== null) {
+        window.scrollTo({ top: saved, left: 0 });
+        if (!found) {
+          const heading = listHeading.current;
+          const rect = heading?.getBoundingClientRect();
+          const visible = !!rect && rect.top >= 0 && rect.bottom <= window.innerHeight;
+          (visible ? heading : panel.current)?.focus({ preventScroll: true });
+        }
+      } else if (found) {
+        const focused = document.activeElement;
+        if (focused instanceof HTMLElement && panel.current?.contains(focused)) {
+          focused.scrollIntoView({ block: "nearest" });
+        } else {
+          panel.current?.scrollIntoView({ block: "start" });
+          listHeading.current?.focus({ preventScroll: true });
+        }
+      } else {
+        panel.current?.scrollIntoView({ block: "start" });
+        listHeading.current?.focus({ preventScroll: true });
+      }
+    }
+    listWindowScroll.current = null;
+    returnFocus.current = null;
+  }, [editing, shown, view, queryClient, session.id]);
+
   const refresh = useCallback(
     () => queryClient.invalidateQueries({ queryKey: ["session", session.id] }),
     [queryClient, session.id],
@@ -205,6 +274,10 @@ function Review({ data }: { data: SessionBundle }) {
   }
 
   function select(issue: FullIssue | null, atMs = issue?.at_ms ?? 0) {
+    if (issue && !draft && !selected) {
+      if (panel.current) listScroll.current = panel.current.scrollTop;
+      listWindowScroll.current = isScrollContainer(panel.current) ? null : window.scrollY;
+    }
     setDraft(null);
     if (issue) {
       video.current?.pause();
@@ -218,10 +291,11 @@ function Review({ data }: { data: SessionBundle }) {
     });
   }
 
-  async function attempt(work: () => Promise<void>, failure: string) {
+  async function attempt(work: () => Promise<void>, failure: string, after?: () => void) {
     try {
       await work();
       await refresh();
+      after?.();
     } catch (error) {
       console.error(error);
       if (isUnauthorizedError(error)) {
@@ -236,6 +310,8 @@ function Review({ data }: { data: SessionBundle }) {
   async function startIssue() {
     const player = video.current;
     player?.pause();
+    if (panel.current) listScroll.current = panel.current.scrollTop;
+    listWindowScroll.current = isScrollContainer(panel.current) ? null : window.scrollY;
     void navigate({ to: ".", search: {}, replace: true, resetScroll: false });
     const atMs = Math.round(player ? player.currentTime * 1000 : time);
     setDraft({ atMs, shot: player ? await captureFrame(player) : null, region: null });
@@ -280,13 +356,16 @@ function Review({ data }: { data: SessionBundle }) {
     }, "The changes could not be saved. Please try again.");
 
   const setStatus = (list: FullIssue[], status: "open" | "dismissed") =>
-    attempt(async () => {
-      await setIssueStatus({
-        data: { issueIds: list.map((issue) => issue.id), status },
-      });
-      setPicked(new Set());
-      select(null);
-    }, "The issues could not be changed. Please try again.");
+    attempt(
+      async () => {
+        await setIssueStatus({
+          data: { issueIds: list.map((issue) => issue.id), status },
+        });
+        setPicked(new Set());
+      },
+      "The issues could not be changed. Please try again.",
+      () => select(null),
+    );
 
   const merge = () =>
     attempt(async () => {
@@ -376,7 +455,12 @@ function Review({ data }: { data: SessionBundle }) {
           <Transcript segments={transcript} time={time} onSeek={seek} />
         </div>
 
-        <aside className="min-w-0 space-y-5" aria-label="Issues">
+        <aside
+          ref={panel}
+          tabIndex={0}
+          className="min-w-0 space-y-5 break-words focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring lg:sticky lg:top-6 lg:max-h-[calc(100dvh-5rem)] lg:self-start lg:overflow-y-auto lg:pt-2 lg:pr-2 lg:pb-2 lg:pl-2 lg:[scrollbar-gutter:stable]"
+          aria-label="Issues"
+        >
           {draft ? (
             <IssueEditor
               key={`new-${draft.atMs}`}
@@ -410,7 +494,11 @@ function Review({ data }: { data: SessionBundle }) {
               </Button>
               <OpenQuestions questions={waitingQuestions} onSeek={seek} onAnswer={answer} />
               <div className="flex items-center justify-between gap-3">
-                <h2 className="text-lg font-semibold tracking-tight">
+                <h2
+                  ref={listHeading}
+                  tabIndex={-1}
+                  className="text-lg font-semibold tracking-tight focus:outline-hidden"
+                >
                   {view === "open"
                     ? `${open.length} ${open.length === 1 ? "issue" : "issues"}`
                     : "Dismissed"}
@@ -465,6 +553,7 @@ function Review({ data }: { data: SessionBundle }) {
                   issues={shown}
                   exports={exports}
                   picked={picked}
+                  focusId={returnFocus.current}
                   onPick={(id, on) =>
                     setPicked((old) => {
                       const next = new Set(old);

@@ -91,7 +91,11 @@ export function createAiJobResumer(
           offline: result.offline ?? false,
           owner: result.owner ?? false,
           auth: result.auth ?? false,
-          retryable: result.retryable,
+          retryable:
+            result.retryable ??
+            (result.problem === "permanent"
+              ? Math.max(0, result.left - (result.permanent ?? 0))
+              : result.left),
           permanent: result.permanent ?? 0,
         };
       } catch (error) {

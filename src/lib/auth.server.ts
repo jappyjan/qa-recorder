@@ -32,7 +32,7 @@ function requireEnv(name: string): string {
   return value;
 }
 
-function sessionSecret(): Uint8Array {
+export function sessionSecret(): Uint8Array {
   const secret = process.env["SESSION_SECRET"]?.trim();
   if (!secret) throw new ConfigError("SESSION_SECRET is not set");
   const bytes = new TextEncoder().encode(secret);
@@ -40,6 +40,28 @@ function sessionSecret(): Uint8Array {
     throw new ConfigError("SESSION_SECRET must be at least 32 bytes long");
   }
   return bytes;
+}
+
+/**
+ * Only allow an explicit same-origin relative path to the OAuth authorize page as the
+ * post-login destination; anything else falls back to /sessions (never an open redirect).
+ */
+export function safeAuthNext(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  if (value.length === 0 || value.length > 2000) return null;
+  if (!value.startsWith("/") || value.startsWith("//")) return null;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f || value[index] === "\\") return null;
+  }
+  try {
+    const parsed = new URL(value, "https://snag.invalid");
+    if (parsed.origin !== "https://snag.invalid") return null;
+    if (parsed.pathname !== "/oauth/authorize") return null;
+    return value;
+  } catch {
+    return null;
+  }
 }
 
 function isSecure(): boolean {
@@ -195,7 +217,6 @@ function sameOrigin(request: Request): boolean {
 /* ---------- OIDC (authorization code + PKCE, state, nonce) ---------- */
 
 const FAILED_SIGN_IN = "/auth?problem=true";
-const SIGNED_IN_REDIRECT = "/sessions";
 
 let cached: { key: string; config: Promise<client.Configuration> } | undefined;
 
@@ -258,7 +279,7 @@ function loginError(error: unknown): Response {
   return plain(502, "Your sign-in provider could not be reached. Please try again.");
 }
 
-async function startLogin(): Promise<Response> {
+async function startLogin(next: string | null): Promise<Response> {
   const configuredCallback = callbackPath();
   if (configuredCallback === "/auth/login" || configuredCallback === "/auth/logout") {
     throw new ConfigError("OIDC_REDIRECT_URI must not use /auth/login or /auth/logout");
@@ -278,7 +299,7 @@ async function startLogin(): Promise<Response> {
     nonce,
   });
   const stateToken = await signToken(
-    { purpose: "oidc", state, verifier, nonce },
+    { purpose: "oidc", state, verifier, nonce, next },
     undefined,
     OIDC_SECONDS,
   );
@@ -313,7 +334,10 @@ async function handleCallback(url: URL, cookieHeaderValue: string | null): Promi
       email: typeof claims["email"] === "string" ? claims["email"] : "",
     };
     const session = await createSessionToken(viewer);
-    return redirect(SIGNED_IN_REDIRECT, [
+    const next = safeAuthNext(
+      typeof statePayload["next"] === "string" ? statePayload["next"] : null,
+    );
+    return redirect(next ?? "/sessions", [
       clearState,
       cookieHeader(SESSION_COOKIE, session, SESSION_SECONDS),
       cookieHeader(SIGNED_IN_COOKIE, "1", SIGNED_IN_MARKER_MAX_AGE, SIGNED_IN_COOKIE_PATH, false),
@@ -334,7 +358,7 @@ export async function handleAuthRequest(request: Request, url: URL): Promise<Res
     if (request.method !== "GET" && request.method !== "HEAD")
       return plain(405, "Method not allowed");
     try {
-      return await startLogin();
+      return await startLogin(safeAuthNext(url.searchParams.get("next")));
     } catch (error) {
       return loginError(error);
     }
