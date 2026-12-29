@@ -10,6 +10,7 @@ export interface AiPipelineHooks {
 /** Runs one check and returns what went wrong, or null when it is done. */
 async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<AiProblem | null> {
   try {
+    let unclearQuestionId: string | undefined;
     if (job.kind === "speech") {
       if (!job.transcribed) {
         const form = new FormData();
@@ -22,22 +23,28 @@ async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<AiProble
         job.transcribed = true;
         job.text = result.text;
       }
-      const text = job.text ?? "";
-      if (job.answerQuestionId) {
-        const verdict = parseVoiceAnswer(text);
-        if (verdict) {
-          try {
-            await answerQuestion({ data: { questionId: job.answerQuestionId, verdict } });
-          } catch (error) {
-            console.error("A voice answer could not be saved", error);
-            return "failed";
+      // Older queued jobs may be transcribed without saved text; they keep the old path.
+      if (typeof job.text === "string") {
+        const text = job.text;
+        if (job.answerQuestionId) {
+          const verdict = parseVoiceAnswer(text);
+          if (verdict) {
+            try {
+              await answerQuestion({ data: { questionId: job.answerQuestionId, verdict } });
+            } catch (error) {
+              console.error("A voice answer could not be saved", error);
+              return "failed";
+            }
+            // The utterance settled the question; no need to analyse the same moment again.
+            return null;
           }
-          // The utterance settled the question; no need to analyse the same moment again.
-          return null;
-        }
-        hooks.onVoiceUnclear?.(job.answerQuestionId);
+          if (!text) {
+            hooks.onVoiceUnclear?.(job.answerQuestionId);
+            return null;
+          }
+          unclearQuestionId = job.answerQuestionId;
+        } else if (!text) return null;
       }
-      if (!text) return null;
     }
     const form = new FormData();
     form.set("sessionId", job.sessionId);
@@ -49,7 +56,9 @@ async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<AiProble
       form.set("cropRegion", job.cropRegion ?? "");
     }
     const result = await checkMoment({ data: form });
-    return result.ok ? null : result.problem;
+    if (!result.ok) return result.problem;
+    if (unclearQuestionId) hooks.onVoiceUnclear?.(unclearQuestionId);
+    return null;
   } catch (error) {
     console.error("AI check could not be sent", error);
     return "failed";

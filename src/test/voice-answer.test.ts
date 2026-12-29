@@ -10,6 +10,13 @@ describe("parseVoiceAnswer", () => {
     "Yes it is.",
     "yes, it's a defect",
     "Yes it's a bug.",
+    "yes, that's correct",
+    "yes that is correct",
+    "yes, definitely",
+    "yes of course",
+    "of course it is",
+    "of course it's a defect",
+    "that's correct",
     "that's a bug",
     "That is definitely a defect.",
     "it is an issue",
@@ -29,6 +36,9 @@ describe("parseVoiceAnswer", () => {
     "no it is not",
     "no that's not a bug",
     "no it isn't",
+    "no that isn't a bug",
+    "no, that isn't a defect",
+    "that isn't a bug",
     "that's expected",
     "That's expected.",
     "working as expected",
@@ -45,9 +55,7 @@ describe("parseVoiceAnswer", () => {
     "Skip this one.",
     "skip it",
     "skip this question please",
-    "pass",
-    "pass on this one",
-    "next question",
+    "skip it please",
     "never mind",
   ])("reads %j as skipped", (text) => {
     expect(parseVoiceAnswer(text)).toBe("skipped");
@@ -68,6 +76,11 @@ describe("parseVoiceAnswer", () => {
     "The bug is in the checkout flow.",
     "skip the intro and test",
     "yes or no?",
+    "next",
+    "next question",
+    "the next screen looks fine",
+    "pass",
+    "pass on this one",
   ])("ignores %j", (text) => {
     expect(parseVoiceAnswer(text)).toBeNull();
   });

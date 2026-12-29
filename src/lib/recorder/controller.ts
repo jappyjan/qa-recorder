@@ -46,7 +46,7 @@ export interface RecorderState {
   spokenQuestions: boolean;
   problem: AiProblem | null;
   progress: FinaliseProgress | null;
-  /** A voice source is on and the chosen language can be transcribed. */
+  /** A voice source is on, the language is English, and speech can be transcribed. */
   voiceAnswers: boolean;
   readingQuestion: boolean;
   answerCheck: VoiceAnswerCheck | null;
@@ -99,6 +99,7 @@ export class RecorderController {
   private grabs = new Map<number, (full: Blob | null) => void>();
   private grabId = 0;
   private detector: SpeechDetector | null = null;
+  private language: string | null = null;
   private watched: MediaStreamVideoTrack | null = null;
   private playingQuestion = false;
   private asking = false;
@@ -109,7 +110,7 @@ export class RecorderController {
   constructor(private readonly onWriteProblem: (message: string) => void) {
     this.pipeline = new AiPipeline(
       () => void this.refresh(),
-      (problem) => this.set({ problem }),
+      (problem) => this.set({ problem, ...(problem ? { answerCheck: null } : {}) }),
       {
         onVoiceUnclear: (questionId) => this.setAnswerCheck(questionId, "unclear"),
       },
@@ -117,7 +118,7 @@ export class RecorderController {
   }
 
   private voiceReady(): boolean {
-    return this.detector !== null && !!this.sources.get("voice")?.info.on;
+    return this.language === "en" && this.detector !== null && !!this.sources.get("voice")?.info.on;
   }
 
   private setAnswerCheck(questionId: string, status: VoiceAnswerCheck["status"]) {
@@ -251,6 +252,7 @@ export class RecorderController {
       tracks: tracks.map((track) => track.info),
     });
 
+    this.language = details.language;
     if (details.language === OTHER_LANGUAGE) this.detector = null;
     else this.detector = new SpeechDetector(audio.sampleRate);
     this.startWatching(picture);
@@ -372,6 +374,7 @@ export class RecorderController {
     this.state.screen?.stream.getTracks().forEach((track) => track.stop());
     [...this.sources.keys()].forEach((id) => this.disconnect(id));
     this.detector = null;
+    this.language = null;
     this.worker?.terminate();
     this.worker = null;
     this.watched?.stop();

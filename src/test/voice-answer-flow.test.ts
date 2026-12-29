@@ -72,7 +72,42 @@ describe("voice answers in the AI pipeline", () => {
 
     expect(result).toEqual({ left: 0, problem: null });
     expect(answerQuestion).not.toHaveBeenCalled();
+    expect(checkMoment).toHaveBeenCalledTimes(1);
     expect(onVoiceUnclear).toHaveBeenCalledWith("question-1");
+    expect(vi.mocked(checkMoment).mock.invocationCallOrder[0]).toBeLessThan(
+      onVoiceUnclear.mock.invocationCallOrder[0]!,
+    );
+    expect(deleteJob).toHaveBeenCalledWith(7);
+  });
+
+  it("does not report unclear before a failing fallback check succeeds", async () => {
+    vi.mocked(listJobs).mockResolvedValue([speechJob()]);
+    vi.mocked(transcribeSpeech).mockResolvedValue({
+      ok: true,
+      text: "Maybe the yes button is broken",
+    });
+    vi.mocked(checkMoment).mockResolvedValue({ ok: false, problem: "failed" });
+    const onVoiceUnclear = vi.fn();
+    vi.mocked(countJobs).mockResolvedValue(1);
+
+    const result = await runWaitingJobs("session-1", undefined, { onVoiceUnclear });
+
+    expect(result).toEqual({ left: 1, problem: "failed" });
+    expect(checkMoment).toHaveBeenCalledTimes(1);
+    expect(onVoiceUnclear).not.toHaveBeenCalled();
+    expect(saveJob).toHaveBeenCalled();
+  });
+
+  it("keeps the old check path for a legacy transcribed job without saved text", async () => {
+    const legacy = speechJob({ transcribed: true });
+    expect("text" in legacy).toBe(false);
+    vi.mocked(listJobs).mockResolvedValue([legacy]);
+
+    const result = await runWaitingJobs("session-1");
+
+    expect(result).toEqual({ left: 0, problem: null });
+    expect(transcribeSpeech).not.toHaveBeenCalled();
+    expect(answerQuestion).not.toHaveBeenCalled();
     expect(checkMoment).toHaveBeenCalledTimes(1);
     expect(deleteJob).toHaveBeenCalledWith(7);
   });

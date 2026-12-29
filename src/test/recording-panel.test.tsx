@@ -58,6 +58,16 @@ describe("QuestionCard voice hints", () => {
     expect(hint).not.toHaveTextContent(/say your answer|Listening/i);
   });
 
+  it("still shows reading aloud when voice answers are unavailable", () => {
+    render(
+      <RecordingPanel
+        controller={controller()}
+        state={state({ voiceAnswers: false, readingQuestion: true })}
+      />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Reading the question aloud…");
+  });
+
   it("shows reading, checking and unclear states", () => {
     const view = render(
       <RecordingPanel controller={controller()} state={state({ readingQuestion: true })} />,

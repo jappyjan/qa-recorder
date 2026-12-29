@@ -31,10 +31,6 @@ const NO_WORDS = new Set(["no", "nope", "nah", "nay", "negative"]);
 
 const SKIP_WORDS = new Set([
   "skip",
-  "pass",
-  "next",
-  "next one",
-  "next question",
   "skip it",
   "skip this",
   "skip this one",
@@ -46,10 +42,6 @@ const SKIP_WORDS = new Set([
   "skip please",
   "skip it please",
   "skip this one please",
-  "pass this",
-  "pass this one",
-  "pass on this",
-  "pass on this one",
   "never mind",
   "nevermind",
 ]);
@@ -57,13 +49,17 @@ const SKIP_WORDS = new Set([
 const THING = "bug|defect|issue|problem|error";
 
 const YES_PATTERNS = [
-  // "yes", "yes it is", "yes it's a defect", "yes that is a bug"
+  // "yes", "yes it is", "yes it's a defect", "yes that is correct", "yes definitely"
   new RegExp(
-    `^(?:yes|yeah|yep|yup)(?:\\s+(?:it|that|this)(?:s|\\s+(?:is|was)))?(?:\\s+(?:a|an)\\s+(?:${THING}))?$`,
+    `^(?:yes|yeah|yep|yup)(?:\\s+(?:(?:it|that|this)(?:s|\\s+(?:is|was))|of course|definitely|absolutely|certainly|correct|right|true))*(?:\\s+(?:a|an)\\s+(?:${THING}))?$`,
   ),
-  // "that's a bug", "it is a defect", "that's definitely a bug"
+  // "of course it is", "definitely a bug", "absolutely correct"
   new RegExp(
-    `^(?:thats|that is|that was|it is|it was|its|this is|this was)(?:\\s+(?:definitely|clearly|obviously|really|actually|indeed))?\\s+(?:a|an)?\\s*(?:${THING})$`,
+    `^(?:of course|absolutely|definitely|certainly|sure)(?:\\s+(?:it|that|this)(?:s|\\s+(?:is|was)))?(?:\\s+(?:a|an)\\s+(?:${THING}))?$`,
+  ),
+  // "that's a bug", "it is a defect", "that's definitely a bug", "that's correct"
+  new RegExp(
+    `^(?:thats|that is|that was|it is|it was|its|this is|this was)(?:\\s+(?:definitely|clearly|obviously|really|actually|indeed))?\\s+(?:(?:a|an)?\\s*(?:${THING})|correct|right|true)$`,
   ),
 ];
 
@@ -72,11 +68,13 @@ const NO_PATTERNS = [
   new RegExp(
     `^(?:no|nope|nah|nay)(?:\\s+(?:it|that|this)(?:s|\\s+(?:is|was)))?(?:\\s+not)?(?:\\s+(?:a|an)\\s+(?:${THING}))?$`,
   ),
-  // "no it isn't", "no that wasn't"
-  /^(?:no|nope|nah|nay)\s+(?:it|that|this)\s+(?:isnt|wasnt)$/,
-  // "it's not a defect", "that is not a bug", "it isn't a bug"
+  // "no that isn't a bug", "no it isn't", "no that wasn't a defect"
   new RegExp(
-    `^(?:its|it is|it was|thats|that is|that was|this is|this was)\\s+(?:not|isnt|wasnt)\\s+(?:a|an)?\\s*(?:${THING})$`,
+    `^(?:no|nope|nah|nay)\\s+(?:it|that|this)\\s+(?:isnt|wasnt)(?:\\s+(?:a|an)\\s+(?:${THING}))?$`,
+  ),
+  // "it's not a defect", "that is not a bug", "it isn't a bug", "that isn't a bug"
+  new RegExp(
+    `^(?:it|that|this|its|thats)(?:\\s+(?:is|was))?\\s+(?:not|isnt|wasnt)\\s+(?:a|an)?\\s*(?:${THING})$`,
   ),
   // "not a defect", "not an issue"
   new RegExp(`^not\\s+(?:a|an)?\\s*(?:${THING})$`),
@@ -88,7 +86,6 @@ const NO_PATTERNS = [
 
 const SKIP_PATTERNS = [
   /^skip(?:\s+(?:it|this|that|this one|that one|the question|this question|for now|please|it please|this one please))*$/,
-  /^pass(?:\s+(?:on this|on this one|this|this one|for now|please))*$/,
 ];
 
 /** Returns "yes", "no" or "skipped" only when the whole utterance is a clear answer. */

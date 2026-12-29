@@ -167,10 +167,10 @@ function QuestionCard({
   onAnswer: (verdict: "yes" | "no" | "skipped") => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
-  const voiceHint = !voiceAnswers
-    ? "Use the buttons to answer."
-    : reading
-      ? "Reading the question aloud…"
+  const voiceHint = reading
+    ? "Reading the question aloud…"
+    : !voiceAnswers
+      ? "Use the buttons to answer."
       : answerCheck === "checking"
         ? "Checking your answer…"
         : answerCheck === "unclear"
