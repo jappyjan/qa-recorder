@@ -1,4 +1,6 @@
+import { HISTORY_FRAMES, HISTORY_MAX_SIDE, pickHistory, type HistoryFrame } from "./frame-history";
 import {
+  MIN_CHANGED,
   THUMB_HEIGHT,
   THUMB_WIDTH,
   compareThumbs,
@@ -15,8 +17,20 @@ export type FrameCommand =
   | { type: "grab"; id: number };
 
 export type FrameMessage =
-  | { type: "frame"; full: Blob; crop: Blob | null; cropRegion: string | null }
-  | { type: "grabbed"; id: number; full: Blob | null };
+  | {
+      type: "frame";
+      full: Blob;
+      crop: Blob | null;
+      cropRegion: string | null;
+      history: HistoryFrame[];
+    }
+  | { type: "grabbed"; id: number; full: Blob | null; history: HistoryFrame[] };
+
+interface Snapshot {
+  at: number;
+  thumb: Uint8Array;
+  image: Promise<Blob | null>;
+}
 
 let latest: VideoFrame | null = null;
 let watching = false;
@@ -24,6 +38,12 @@ let busy = false;
 let lastSentAt = 0;
 let sentThumb: Uint8Array | null = null;
 let previousThumb: Uint8Array | null = null;
+
+const snapshots: Snapshot[] = [];
+const MAX_SNAPSHOTS = 8;
+const SNAPSHOT_INTERVAL_MS = 400;
+const SNAPSHOT_CHANGE = 0.002;
+let snapshotEncoding = false;
 
 const thumbCanvas = new OffscreenCanvas(THUMB_WIDTH, THUMB_HEIGHT);
 const thumbContext = thumbCanvas.getContext("2d", { willReadFrequently: true });
@@ -61,11 +81,44 @@ const whole = (frame: VideoFrame) => ({
   h: frame.displayHeight,
 });
 
-async function send(source: VideoFrame, change: Change) {
+function remember(source: VideoFrame, grey: Uint8Array, at: number) {
+  if (snapshotEncoding) return;
+  const frame = source.clone();
+  snapshotEncoding = true;
+  const image = encode(frame, whole(frame), HISTORY_MAX_SIDE)
+    .catch((error: unknown) => {
+      console.error("Could not read an earlier picture", error);
+      return null;
+    })
+    .finally(() => {
+      frame.close();
+      snapshotEncoding = false;
+    });
+  snapshots.push({ at, thumb: grey, image });
+  if (snapshots.length > MAX_SNAPSHOTS) snapshots.splice(0, snapshots.length - MAX_SNAPSHOTS);
+}
+
+async function earlierFrames(now: number, current: Uint8Array): Promise<HistoryFrame[]> {
+  const earlier = snapshots.filter(
+    (snapshot) => snapshot.at < now && compareThumbs(snapshot.thumb, current).ratio >= MIN_CHANGED,
+  );
+  const chosen = pickHistory(earlier, HISTORY_FRAMES);
+  const frames = await Promise.all(
+    chosen.map(async (snapshot) => {
+      const full = await snapshot.image;
+      return full ? { full, beforeMs: Math.max(0, Math.round(now - snapshot.at)) } : null;
+    }),
+  );
+  return frames.filter((frame): frame is HistoryFrame => frame !== null);
+}
+
+async function send(source: VideoFrame, change: Change, currentThumb: Uint8Array) {
   const frame = source.clone();
   try {
+    const triggerAt = performance.now();
     const crop = cropFor(change.box, frame.displayWidth, frame.displayHeight);
-    const [full, detail] = await Promise.all([
+    const [history, full, detail] = await Promise.all([
+      earlierFrames(triggerAt, currentThumb),
       encode(frame, whole(frame), 1920),
       crop ? encode(frame, crop, 1400) : null,
     ]);
@@ -77,11 +130,21 @@ async function send(source: VideoFrame, change: Change) {
       cropRegion: crop
         ? `[${share(crop.x, frame.displayWidth)}, ${share(crop.y, frame.displayHeight)}, ${share(crop.w, frame.displayWidth)}, ${share(crop.h, frame.displayHeight)}]`
         : null,
+      history,
     });
   } finally {
     frame.close();
   }
 }
+
+// A faster, lightweight timeline so motion between the one-second checks is not missed.
+setInterval(() => {
+  if (!latest || !watching) return;
+  const current = thumb(latest);
+  const last = snapshots[snapshots.length - 1];
+  if (last && compareThumbs(last.thumb, current).ratio < SNAPSHOT_CHANGE) return;
+  remember(latest, current, performance.now());
+}, SNAPSHOT_INTERVAL_MS);
 
 setInterval(() => {
   if (!latest || !watching) return;
@@ -95,7 +158,7 @@ setInterval(() => {
   busy = true;
   lastSentAt = now;
   sentThumb = current;
-  send(latest, change).catch((error: unknown) => {
+  send(latest, change, current).catch((error: unknown) => {
     console.error("Could not read the picture", error);
     busy = false;
   });
@@ -114,13 +177,20 @@ async function read(readable: ReadableStream<VideoFrame>) {
 self.onmessage = async (event: MessageEvent<FrameCommand>) => {
   const command = event.data;
   if (command.type === "start") void read(command.readable);
-  else if (command.type === "watch") watching = command.on;
-  else if (command.type === "next") busy = false;
+  else if (command.type === "watch") {
+    watching = command.on;
+    if (!watching) snapshots.length = 0;
+  } else if (command.type === "next") busy = false;
   else {
     const frame = latest?.clone() ?? null;
+    const triggerAt = performance.now();
+    const currentThumb = latest ? thumb(latest) : null;
     try {
-      const full = frame ? await encode(frame, whole(frame), 1920) : null;
-      post({ type: "grabbed", id: command.id, full });
+      const [full, history] = await Promise.all([
+        frame ? encode(frame, whole(frame), 1920) : Promise.resolve(null),
+        currentThumb ? earlierFrames(triggerAt, currentThumb) : Promise.resolve([]),
+      ]);
+      post({ type: "grabbed", id: command.id, full, history });
     } finally {
       frame?.close();
     }

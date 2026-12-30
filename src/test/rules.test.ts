@@ -9,6 +9,7 @@ import {
 } from "@/lib/ai-rules";
 import { decideResend, validTrackerDestination } from "@/lib/export-rules";
 import { RecordingClock } from "@/lib/recorder/clock";
+import { pickHistory } from "@/lib/recorder/frame-history";
 import { compareThumbs, shouldCheck, THUMB_HEIGHT, THUMB_WIDTH } from "@/lib/recorder/frame-rules";
 import { SpeechDetector } from "@/lib/recorder/speech";
 
@@ -103,6 +104,15 @@ describe("picture checks", () => {
     expect(shouldCheck(60_000, compareThumbs(before, before).ratio, 0)).toBe(false);
     expect(shouldCheck(3_000, change, 0)).toBe(false);
     expect(shouldCheck(4_000, change, 0)).toBe(true);
+  });
+});
+
+describe("earlier picture frames", () => {
+  it("spreads at most three frames from the oldest to the newest, in time order", () => {
+    expect(pickHistory([1, 2, 3])).toEqual([1, 2, 3]);
+    expect(pickHistory([1, 2, 3, 4, 5, 6, 7])).toEqual([1, 4, 7]);
+    expect(pickHistory([1, 2, 3, 4], 2)).toEqual([1, 4]);
+    expect(pickHistory([])).toEqual([]);
   });
 });
 

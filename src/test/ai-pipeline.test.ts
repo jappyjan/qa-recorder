@@ -141,6 +141,30 @@ describe("AI job persistence and resume", () => {
     expect(ai.checkMoment).toHaveBeenCalledTimes(2);
   });
 
+  it("sends earlier frames with their age before the trigger", async () => {
+    ai.checkMoment.mockResolvedValue({ ok: true });
+    const pipeline = new AiPipeline(
+      () => undefined,
+      () => undefined,
+    );
+    const first = new Blob(["first"], { type: "image/jpeg" });
+    const second = new Blob(["second"], { type: "image/jpeg" });
+    await pipeline.add({
+      ...pictureJob(),
+      history: [
+        { full: first, beforeMs: 1500 },
+        { full: second, beforeMs: 400 },
+      ],
+    });
+    pipeline.dispose();
+    const form = ai.checkMoment.mock.calls[0]?.[0]?.data as FormData;
+    const frames = form.getAll("history");
+    expect(frames).toHaveLength(2);
+    expect(await (frames[0] as Blob).text()).toBe("first");
+    expect(await (frames[1] as Blob).text()).toBe("second");
+    expect(form.getAll("historyMs")).toEqual(["1500", "400"]);
+  });
+
   it("remembers a finished transcript across retries", async () => {
     ai.transcribeSpeech.mockResolvedValue({ ok: true, text: "the button does nothing" });
     ai.checkMoment.mockResolvedValue({ ok: false, problem: "failed" });

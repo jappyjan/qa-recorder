@@ -7,6 +7,7 @@ import { readCachedViewer } from "../viewer-cache";
 import { AiPipeline, finishWaitingJobs, type AiPipelineHooks } from "./ai-pipeline";
 import { RecordingClock } from "./clock";
 import { finaliseRecording, type FinaliseProgress } from "./finalise";
+import type { HistoryFrame } from "./frame-history";
 import type { FrameCommand, FrameMessage } from "./frame-worker";
 import { newId } from "./id";
 import {
@@ -170,7 +171,10 @@ export class RecorderController {
   private disposed = false;
   private disposal: Promise<void> | null = null;
   private worker: Worker | null = null;
-  private grabs = new Map<number, (full: Blob | null) => void>();
+  private grabs = new Map<
+    number,
+    (frame: { full: Blob | null; history: HistoryFrame[] }) => void
+  >();
   private grabId = 0;
   private detector: SpeechDetector | null = null;
   private language: string | null = null;
@@ -758,7 +762,7 @@ export class RecorderController {
     this.worker = null;
     this.watched?.stop();
     this.watched = null;
-    this.grabs.forEach((resolve) => resolve(null));
+    this.grabs.forEach((resolve) => resolve({ full: null, history: [] }));
     this.grabs.clear();
     void this.audio?.close();
     this.audio = null;
@@ -1041,7 +1045,7 @@ export class RecorderController {
     this.worker = new Worker(new URL("./frame-worker.ts", import.meta.url), { type: "module" });
     this.worker.addEventListener("message", ({ data }: MessageEvent<FrameMessage>) => {
       if (data.type === "grabbed") {
-        this.grabs.get(data.id)?.(data.full);
+        this.grabs.get(data.id)?.({ full: data.full, history: data.history });
         this.grabs.delete(data.id);
         return;
       }
@@ -1055,6 +1059,7 @@ export class RecorderController {
           full: data.full,
           crop: data.crop,
           cropRegion: data.cropRegion,
+          history: data.history,
         })
         .finally(() => this.command({ type: "next" }));
     });
@@ -1063,8 +1068,8 @@ export class RecorderController {
     this.command({ type: "start", readable }, [readable]);
   }
 
-  private grab(): Promise<Blob | null> {
-    if (!this.worker) return Promise.resolve(null);
+  private grab(): Promise<{ full: Blob | null; history: HistoryFrame[] }> {
+    if (!this.worker) return Promise.resolve({ full: null, history: [] });
     const id = ++this.grabId;
     return new Promise((resolve) => {
       this.grabs.set(id, resolve);
@@ -1107,7 +1112,7 @@ export class RecorderController {
         ? last.questionId
         : undefined;
     if (answerQuestionId) this.setAnswerCheck(answerQuestionId, "checking");
-    const full = await this.grab();
+    const { full, history } = await this.grab();
     void this.getPipeline().add({
       sessionId,
       kind: "speech",
@@ -1115,6 +1120,7 @@ export class RecorderController {
       endMs: at(clip.endedAgoMs),
       audio: toWav(clip.samples),
       full,
+      history,
       transcribed: false,
       ...(answerQuestionId ? { answerQuestionId } : {}),
       ...(reviseQuestionId ? { reviseQuestionId } : {}),
