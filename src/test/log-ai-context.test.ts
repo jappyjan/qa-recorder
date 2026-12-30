@@ -322,6 +322,27 @@ describe("prompt integration", () => {
     expect(withSummaryLogs.endsWith(`\n\n${summaryLogs.text}`)).toBe(true);
   });
 
+  it("describes an ordered sequence of earlier frames and tells the model scrolling is not clipping", () => {
+    const withHistory = momentText(momentContext, "picture", 5000, null, [
+      { beforeMs: 2000 },
+      { beforeMs: 800 },
+      { beforeMs: 300 },
+    ]);
+    expect(withHistory).toContain(
+      "3 earlier frames of the screen came first, oldest first, taken 2.0s, 0.8s, 0.3s before the trigger.",
+    );
+    expect(withHistory).toContain("The last image is the whole screen at the trigger.");
+    const withCrop = momentText(momentContext, "picture", 5000, "[0.1, 0.2, 0.3, 0.4]", [
+      { beforeMs: 500 },
+    ]);
+    expect(withCrop).toContain("1 earlier frame of the screen came first");
+    expect(withCrop).toContain("followed by a sharper cut-out");
+    expect(ANALYST_PROMPT).toContain("Treat them as motion");
+    expect(ANALYST_PROMPT).toContain("do not ask whether an element is cut off");
+    expect(ANALYST_PROMPT).toContain("cut off at the left or right edge");
+    expect(ANALYST_PROMPT).toContain("clipped by their own card or container");
+  });
+
   it("labels log excerpts as untrusted data in the system prompts only when logs are used", () => {
     expect(ANALYST_PROMPT).toContain(LOG_AI_UNTRUSTED_RULE);
     expect(SUMMARY_PROMPT).toContain(LOG_AI_UNTRUSTED_RULE);

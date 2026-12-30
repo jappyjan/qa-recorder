@@ -3,7 +3,7 @@ import type { Region } from "../domain";
 export const THUMB_WIDTH = 96;
 export const THUMB_HEIGHT = 54;
 const PIXEL_THRESHOLD = 16;
-const MIN_CHANGED = 0.0015;
+export const MIN_CHANGED = 0.0015;
 const CHECK_INTERVAL_MS = 4000;
 const RESTLESS_INTERVAL_MS = 8000;
 

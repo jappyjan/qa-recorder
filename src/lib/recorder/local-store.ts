@@ -1,6 +1,7 @@
 /** Recording pieces, unfinished AI checks and leases, kept in this browser until safely stored. */
 import type { SessionClockData } from "../log-clock";
 import { readCachedViewer } from "../viewer-cache";
+import type { HistoryFrame } from "./frame-history";
 import { newId } from "./id";
 
 export interface TrackInfo {
@@ -114,6 +115,8 @@ export type AiJob = AiJobMeta &
         full: Blob;
         crop: Blob | null;
         cropRegion: string | null;
+        /** Earlier frames of the screen, oldest first, for motion context. */
+        history?: HistoryFrame[];
       }
     | {
         sessionId: string;
@@ -122,6 +125,8 @@ export type AiJob = AiJobMeta &
         endMs: number;
         audio: Blob;
         full: Blob | null;
+        /** Earlier frames of the screen, oldest first, for motion context. */
+        history?: HistoryFrame[];
         transcribed: boolean;
         /** Transcript text kept so a retried job does not need to transcribe again. */
         text?: string;

@@ -24,6 +24,9 @@ Rules for findings
 - same_as: the name of the known entry, such as I3 or Q1, when your finding is the same problem, otherwise null.
 - When same_as is an issue, write title, description, steps, expected and actual for the combined problem, using both what was said and what is seen.
 - Never report anything marked as not a defect or dismissed, also not in other words.
+- When several whole-screen frames are given, they are a short sequence in time order, oldest first and the screen at the trigger last. Treat them as motion, not as separate screens: compare the frames to see what scrolled, loaded, opened or settled in between. The last whole-screen frame is the screen after that movement has settled.
+- Scrolling: a row, card or text partly cut off at the top or bottom edge in the direction the content scrolls (earlier frames show it moving up or down) is normal. Do not report it as cut off and do not ask whether an element is cut off just because of that.
+- Everything else stays a defect even when earlier frames show scrolling: content cut off at the left or right edge, text or buttons clipped by their own card or container or cut off mid-word, or a fixed dialog, sheet or bar cut off by the viewport edge while the page scrolls behind it. Report those when they remain visible in the last whole-screen frame.
 
 When the trigger is PICTURE
 - Look for visible defects: overlapping or cut-off text, broken images, broken layout, unreadable contrast, error messages, placeholder or debug text, wrong or garbled data, loading that clearly hangs.
@@ -122,12 +125,28 @@ interface MomentContext {
 
 const list = (lines: string[], empty: string) => lines.join("\n") || `- ${empty}`;
 
+function imageText(crop: string | null, history: { beforeMs: number }[]): string {
+  if (history.length === 0) {
+    return crop
+      ? `The first image is the whole screen. The second image is a sharper cut-out of the part that just changed, at ${crop} of the first image.`
+      : "The image is the whole screen.";
+  }
+  const offsets = history
+    .map((frame) => `${(Math.max(0, frame.beforeMs) / 1000).toFixed(1)}s`)
+    .join(", ");
+  const earlier = `${history.length} earlier frame${history.length === 1 ? "" : "s"} of the screen came first, oldest first, taken ${offsets} before the trigger.`;
+  return crop
+    ? `${earlier} Then comes the whole screen at the trigger, followed by a sharper cut-out of the part that just changed, at ${crop} of that whole-screen image.`
+    : `${earlier} The last image is the whole screen at the trigger.`;
+}
+
 /** Fixed parts come first, because DeepSeek charges far less for a repeated beginning. */
 export function momentText(
   context: MomentContext,
   trigger: Trigger,
   atMs: number,
   crop: string | null,
+  history: { beforeMs: number }[] = [],
 ): string {
   const open = context.known.filter((entry) => entry.kind === "question" && !entry.closed);
   const known = context.known.filter((entry) => !open.includes(entry));
@@ -148,9 +167,7 @@ export function momentText(
   if (logs) sections.push(logs);
   sections.push(
     `Trigger: ${trigger.toUpperCase()} at ${formatTime(atMs)}.`,
-    crop
-      ? `The first image is the whole screen. The second image is a sharper cut-out of the part that just changed, at ${crop} of the first image.`
-      : "The image is the whole screen.",
+    imageText(crop, history),
   );
   return sections.join("\n\n");
 }

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { classifyAiError, type AiFailure, type AiProblem } from "./ai-problems";
 import { TEXT_TO_SPEECH_USD_PER_CHARACTER } from "./ai-rules";
 import { requireUser } from "./auth-middleware";
+import { HISTORY_FRAMES, type HistoryFrame } from "./recorder/frame-history";
 
 export type { AiProblem } from "./ai-problems";
 export type AiResult<T> = ({ ok: true } & T) | AiFailure;
@@ -24,6 +25,8 @@ function readForm(input: unknown): Record<string, FormDataEntryValue> {
 }
 
 const image = z.instanceof(Blob).refine((blob) => blob.size < 8_000_000);
+const historyImage = z.instanceof(Blob).refine((blob) => blob.size > 0 && blob.size <= 2_000_000);
+const historyMs = z.coerce.number().int().min(0).max(600_000);
 const clientKey = z
   .uuid()
   .transform((value) => value.toLowerCase())
@@ -100,8 +103,8 @@ export const transcribeSpeech = createServerFn({ method: "POST" })
 
 export const checkMoment = createServerFn({ method: "POST" })
   .middleware([requireUser])
-  .inputValidator((input: FormData) =>
-    z
+  .inputValidator((input: FormData) => {
+    const data = z
       .object({
         sessionId: z.uuid(),
         trigger: z.enum(["picture", "speech"]),
@@ -111,8 +114,18 @@ export const checkMoment = createServerFn({ method: "POST" })
         cropRegion: z.string().max(100).optional(),
         clientKey,
       })
-      .parse(readForm(input)),
-  )
+      .parse(readForm(input));
+    const blobs = input.getAll("history");
+    const offsets = input.getAll("historyMs");
+    if (blobs.length !== offsets.length) throw new Error("Each history frame needs a timestamp");
+    const count = Math.min(blobs.length, HISTORY_FRAMES);
+    const start = blobs.length - count;
+    const history: HistoryFrame[] = Array.from({ length: count }, (_, index) => ({
+      full: historyImage.parse(blobs[start + index]),
+      beforeMs: historyMs.parse(offsets[start + index]),
+    }));
+    return { ...data, history };
+  })
   .handler(async ({ data, context }) =>
     safely(async () => {
       const { checkMomentForUser } = await import("./ai.server");
@@ -123,6 +136,7 @@ export const checkMoment = createServerFn({ method: "POST" })
         full: data.full ?? null,
         crop: data.crop ?? null,
         cropRegion: data.cropRegion ?? null,
+        history: data.history,
         ...(data.clientKey ? { clientKey: data.clientKey } : {}),
       });
     }),

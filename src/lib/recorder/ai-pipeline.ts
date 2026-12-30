@@ -139,6 +139,10 @@ async function runJob(job: AiJob, hooks: AiPipelineHooks = {}): Promise<JobRunRe
     form.set("trigger", job.kind);
     form.set("atMs", String(job.kind === "speech" ? job.startMs : job.atMs));
     if (job.full) form.set("full", job.full, "screen.jpg");
+    for (const [index, frame] of (job.history ?? []).entries()) {
+      form.append("history", frame.full, `earlier-${index + 1}.jpg`);
+      form.append("historyMs", String(Math.max(0, Math.round(frame.beforeMs))));
+    }
     if (job.kind === "picture" && job.crop) {
       form.set("crop", job.crop, "detail.jpg");
       form.set("cropRegion", job.cropRegion ?? "");

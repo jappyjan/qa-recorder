@@ -149,8 +149,9 @@ Nothing else changes; it must match the Domains page and the OIDC callback regis
 
 ## Ingress requirements (Coolify/Traefik)
 
-- **Request body ≥ 24 MB.** AI picture/speech checks post up to two `< 8 MB` images / one `8 MB` audio
-  blob as multipart to `/_serverFn/`. Coolify's Traefik sets no body limit by default, so nothing needs
+- **Request body ≥ 24 MB.** AI picture/speech checks post up to two `< 8 MB` images, up to three
+  `≤ 2 MB` earlier frames, or one `8 MB` audio blob as multipart to `/_serverFn/`. Coolify's Traefik
+  sets no body limit by default, so nothing needs
   changing there. If you add a Traefik `buffering` middleware, a CDN, or a WAF in front, raise its limit
   to at least 24 MB (`maxRequestBodyBytes: 26214400`). Recordings do **not** pass through a single giant
   request: the TUS uploader sends 6 MB chunks to `/files`, and small files use `/api/files/*`, so no

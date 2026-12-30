@@ -60,7 +60,7 @@ Official docs (`https://api-docs.deepseek.com`) confirm the exact contract the a
 
 | App call | DeepSeek endpoint | Notes |
 | --- | --- | --- |
-| picture/speech checks (vision) | `POST /chat/completions` | model `deepseek-flash` (V4.1-Flash, vision supported), `thinking: {type:"disabled"}`, `response_format: {type:"json_object"}`, usage has `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` / `completion_tokens` |
+| picture/speech checks (vision) | `POST /chat/completions` | model `deepseek-flash` (V4.1-Flash, vision supported), `thinking: {type:"disabled"}`, `response_format: {type:"json_object"}`, usage has `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` / `completion_tokens`; checks include up to three earlier whole-screen frames (oldest first) so scrolling and other motion are visible |
 | final summary / merge | `POST /chat/completions` | model `deepseek-v4-pro` (text only, no vision — matches usage) |
 | duplicate comparison | `POST /chat/completions` | model `deepseek-flash` |
 | speech to text | `POST /v1/tools/asr` | multipart `file` (16-bit PCM WAV or Ogg Opus) → `{text, duration_ms}` |

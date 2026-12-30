@@ -57,6 +57,7 @@ import {
 } from "./ai-problems";
 import type { Issue, Json, Region } from "./domain";
 import { validateLinearSuggestion, type LinearTeamMetadata } from "./linear-fields";
+import type { HistoryFrame } from "./recorder/frame-history";
 import { writeRecordingFile } from "./storage.server";
 
 export type { AiProblem } from "./ai-problems";
@@ -140,6 +141,8 @@ export interface Moment {
   full: Blob | null;
   crop: Blob | null;
   cropRegion: string | null;
+  /** Earlier whole-screen frames, oldest first, for motion context. */
+  history?: HistoryFrame[];
 }
 
 type Candidate = Partial<Finding> & { source?: string; quote?: string };
@@ -636,9 +639,13 @@ export async function analyseMoment(
         trigger,
         atMs,
         moment.crop ? moment.cropRegion : null,
+        moment.history ?? [],
       ),
     },
   ];
+  for (const frame of moment.history ?? []) {
+    content.push({ type: "image_url", image_url: { url: await toDataUrl(frame.full) } });
+  }
   for (const image of [moment.full, moment.crop]) {
     if (image) content.push({ type: "image_url", image_url: { url: await toDataUrl(image) } });
   }
@@ -1000,6 +1007,7 @@ export async function checkMomentForUser(
         full: input.full,
         crop: input.crop,
         cropRegion: input.cropRegion,
+        history: input.history ?? [],
       },
       claimed && input.clientKey && claimToken ? { clientKey: input.clientKey, claimToken } : {},
     );
